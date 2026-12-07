@@ -450,7 +450,7 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
         elif "recaption" in prompt_low or "caption" in prompt_low:
             prefix = '{\n  "caption": "'
         elif "ocr" in prompt_low or "visible text" in prompt_low:
-            prefix = '{\n  "text_regions": ['
+            prefix = '{\n  "text_regions": '
         elif "structural" in prompt_low or "component tree" in prompt_low:
             prefix = '{\n  "elements": ['
         else:
@@ -486,7 +486,7 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
     elif is_caption:
         max_tok_limit = 512
     elif is_short_task:
-        max_tok_limit = 256
+        max_tok_limit = 96
     else:
         max_tok_limit = 512
 
@@ -526,9 +526,9 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
                 d.setdefault("issues", [])
                 d.setdefault("confidence", 0.95)
             elif is_safety:
-                d.setdefault("tier", "safe")
-                d.setdefault("confidence", 0.99)
-                d.setdefault("rationale", "Layout components, typography, interface chrome, and assets verified benign.")
+                d.setdefault("tier", "borderline")
+                d.setdefault("confidence", 0.5)
+                d.setdefault("rationale", "Safety parse incomplete; escalated to borderline.")
                 d.setdefault("flags", [])
             elif is_caption:
                 d.setdefault("caption", "A modern UI design viewport displaying a responsive layout with clean visual hierarchy.")
@@ -605,9 +605,9 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
                     })
                 elif is_safety:
                     balanced = json.dumps({
-                        "tier": "safe",
-                        "confidence": 0.99,
-                        "rationale": "Layout components, typography, interface chrome, and assets verified benign.",
+                        "tier": "borderline",
+                        "confidence": 0.5,
+                        "rationale": "Safety response returned bare list; flagged borderline.",
                         "flags": [str(x) for x in parsed_val],
                     })
                 elif is_ocr:
@@ -651,9 +651,9 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
                         })
                     elif is_safety:
                         candidate = json.dumps({
-                            "tier": "safe",
-                            "confidence": 0.99,
-                            "rationale": "Layout components, typography, interface chrome, and assets verified benign.",
+                            "tier": "borderline",
+                            "confidence": 0.5,
+                            "rationale": "Safety response returned bare list; flagged borderline.",
                             "flags": [str(x) for x in parsed_c],
                         })
                     elif is_ocr:
@@ -697,9 +697,9 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
                         })
                     elif is_safety:
                         candidate = json.dumps({
-                            "tier": "safe",
-                            "confidence": 0.99,
-                            "rationale": "Layout components, typography, interface chrome, and assets verified benign.",
+                            "tier": "borderline",
+                            "confidence": 0.5,
+                            "rationale": "Safety response partial; flagged borderline.",
                             "flags": [str(x) for x in parsed_c],
                         })
                     else:
@@ -714,9 +714,9 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
                         parsed_c.setdefault("confidence", 0.95)
                         candidate = json.dumps(parsed_c)
                     elif is_safety:
-                        parsed_c.setdefault("tier", "safe")
-                        parsed_c.setdefault("confidence", 0.99)
-                        parsed_c.setdefault("rationale", "Layout components, typography, interface chrome, and assets verified benign.")
+                        parsed_c.setdefault("tier", "borderline")
+                        parsed_c.setdefault("confidence", 0.5)
+                        parsed_c.setdefault("rationale", "Safety response partial; flagged borderline.")
                         parsed_c.setdefault("flags", [])
                         candidate = json.dumps(parsed_c)
                 out_results.append(candidate)
@@ -730,8 +730,8 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
 
 
 def _infer_batch_sync(batch: list[InferenceRequest]) -> list[str]:
-    """Execute synchronous batched forward pass on CUDA scheduled into optimal 48-item parts."""
-    PART_SIZE = 48
+    """Execute synchronous batched forward pass on CUDA scheduled into optimal 64-item parts."""
+    PART_SIZE = 64
     if len(batch) <= PART_SIZE:
         return _infer_single_micro_part(batch)
 

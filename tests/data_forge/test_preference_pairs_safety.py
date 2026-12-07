@@ -246,3 +246,92 @@ class TestPreferencePairsSafetyGate:
         assert result.records_processed == 1
         # pair_inverted and pair_degenerate are both counted in dropped_duplicate (2 dropped)
         assert result.metadata["dropped_duplicate"] == 2
+
+    async def test_s01_6_dedups_vlm_by_sha_and_resumes_cleanly(self, config, manifest):
+        """Duplicate images across pairs reuse cached VLM safety calls and resume with 0 VLM retries."""
+        pref_root = config.resolved_paths["preference_pairs"]
+        _configure_preference_source(config, "hpdv2")
+        # Two pairs sharing image_a pixels (red) vs distinct image_b (green, blue) -> only 3 unique images!
+        _write_pair(pref_root, "hpdv2", "h1", color_a=(255, 0, 0), color_b=(0, 255, 0))
+        _write_pair(pref_root, "hpdv2", "h2", color_a=(255, 0, 0), color_b=(0, 0, 255))
+
+        captured_calls: list[tuple[int, str | None]] = []
+
+        async def _fake_batch(paths, **kwargs):
+            captured_calls.append((len(paths), kwargs.get("prompt_key")))
+            return [_FakeSafety("safe") for _ in paths]
+
+        with patch("data_forge.stages.s01_6_preference_pairs.Tier1Engine") as MockTier1:
+            instance = MockTier1.return_value
+            instance.batch_classify_safety = AsyncMock(side_effect=_fake_batch)
+            stage = PreferencePairsStage()
+            res1 = await stage.run(manifest, config, [], engine=object())
+
+        assert res1.records_processed == 2
+        assert sum(cnt for cnt, _ in captured_calls) == 3
+        assert all(pk == "safety_classification_general" for _, pk in captured_calls)
+
+        # Resume pass must skip all already-vetted pairs with zero VLM calls
+        captured_calls.clear()
+        with patch("data_forge.stages.s01_6_preference_pairs.Tier1Engine") as MockTier1:
+            instance = MockTier1.return_value
+            instance.batch_classify_safety = AsyncMock(side_effect=_fake_batch)
+            res2 = await PreferencePairsStage().run(manifest, config, [], engine=object())
+
+        assert res2.records_processed == 2
+        assert captured_calls == []
+
+    async def test_s01_7_dedups_ocr_by_sha_and_resumes_cleanly(self, config, manifest):
+        """s01_7 deduplicates OCR across shared image bytes, redacts prompt PII, and skips resumed pairs."""
+        from data_forge.stages.s01_7_preference_pair_pii import PreferencePairPIIStage
+
+        pref_root = config.resolved_paths["preference_pairs"]
+        _configure_preference_source(config, "hpdv2")
+        config.stages["s01_7_preference_pair_pii"] = {"batch_size": 128}
+        config.stages["s05_5_pii_text_redact"] = {
+            "redaction_token": "[REDACTED]",
+            "regex_patterns": {"email": r"[\w.+-]+@[\w-]+\.[\w.]+"},
+        }
+        _write_pair(pref_root, "hpdv2", "p1", color_a=(10, 20, 30), color_b=(40, 50, 60))
+        _write_pair(pref_root, "hpdv2", "p2", color_a=(10, 20, 30), color_b=(70, 80, 90))
+        for pid in ("p1", "p2"):
+            mp = pref_root / "hpdv2" / f"{pid}.json"
+            d = json.loads(mp.read_text(encoding="utf-8"))
+            d["prompt"] = "contact test@example.com for details"
+            d["dedup_status"] = "unique"
+            d["safety_tier"] = "safe"
+            d["pii_scrubbed"] = True
+            mp.write_text(json.dumps(d), encoding="utf-8")
+
+        @dataclass
+        class _FakeOCR:
+            text_regions: list
+
+            def model_dump(self):
+                return {"text_regions": self.text_regions}
+
+        ocr_calls: list[int] = []
+
+        async def _fake_batch_ocr(paths):
+            ocr_calls.append(len(paths))
+            return [_FakeOCR([]) for _ in paths]
+
+        with patch("data_forge.stages.s01_7_preference_pair_pii.OCREngine") as MockOCR:
+            MockOCR.return_value.batch_extract_text = AsyncMock(side_effect=_fake_batch_ocr)
+            res1 = await PreferencePairPIIStage().run(manifest, config, [], engine=object())
+
+        assert res1.records_processed == 2
+        assert res1.records_failed == 0
+        assert sum(ocr_calls) == 3  # shared color_a OCR'd only once
+        d1 = json.loads((pref_root / "hpdv2" / "p1.json").read_text(encoding="utf-8"))
+        assert d1["text_pii_scrubbed"] is True
+        assert "[REDACTED]" in d1["prompt"] and "test@example.com" not in d1["prompt"]
+
+        # Second run skips already scrubbed pairs cleanly
+        ocr_calls.clear()
+        with patch("data_forge.stages.s01_7_preference_pair_pii.OCREngine") as MockOCR:
+            MockOCR.return_value.batch_extract_text = AsyncMock(side_effect=_fake_batch_ocr)
+            res2 = await PreferencePairPIIStage().run(manifest, config, [], engine=object())
+
+        assert res2.records_processed == 0
+        assert ocr_calls == []

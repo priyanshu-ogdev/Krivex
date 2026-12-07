@@ -185,15 +185,18 @@ class Tier1Engine:
         return [r if isinstance(r, QualityOutput) else None for r in results]
 
     async def batch_classify_safety(
-        self, image_paths: list[Path]
+        self,
+        image_paths: list[Path],
+        prompt_key: str = "safety_classification",
+        max_tokens: int = 512,
     ) -> list[SafetyOutput | None]:
-        prompt = self._config.get_prompt("safety_classification")
+        prompt = self._config.get_prompt(prompt_key)
         items = [{"_image_path": str(p), "_id": str(p)} for p in image_paths]
         results = await self._client.complete_batch(
             items=items,
             prompt_template=prompt,
             schema=SafetyOutput,
-            max_tokens=512,
+            max_tokens=max_tokens,
         )
         return [r if isinstance(r, SafetyOutput) else None for r in results]
 

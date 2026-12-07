@@ -700,3 +700,23 @@ def test_fast_clip_prefetch_matches_reference_processor(tmp_path: Path) -> None:
     ref_feats = model.get_image_features(pixel_values=ref_pv)
     ref_feats = (ref_feats / ref_feats.norm(p=2, dim=-1, keepdim=True)).numpy()
     np.testing.assert_allclose(fast_emb, ref_feats, atol=1e-6)
+
+
+def test_black_loading_screen_with_status_bar_flagged_blank(tmp_path: Path) -> None:
+    """Solid dark mobile loading screen with top-left/top-right status icons must trigger blank check."""
+    from data_forge.stages.s03_quality import _has_excessive_uniform_border
+
+    p = tmp_path / "mobile_loading.png"
+    im = Image.new("RGB", (540, 1200), (14, 14, 14))
+    # Tiny clock on top-left and battery on top-right spanning top bar
+    for x in range(18, 42):
+        for y in range(10, 22):
+            im.putpixel((x, y), (220, 220, 220))
+    for x in range(495, 522):
+        for y in range(10, 22):
+            im.putpixel((x, y), (220, 220, 220))
+    im.save(p)
+    is_void, bg_frac, bbox_area = _has_excessive_uniform_border(p)
+    assert bg_frac >= 0.985
+    assert bbox_area == 0.0
+    assert is_void is False

@@ -71,9 +71,10 @@ def _has_excessive_uniform_border(path: Path) -> tuple[bool, float, float]:
 
     dist = np.max(np.abs(arr - med), axis=2)
     bg_frac = float(np.mean(dist <= 10))
+    arr_std = float(arr.std())
     ys, xs = np.where(dist > 10)
-    if len(xs) == 0:
-        return False, 1.0, 0.0
+    if len(xs) == 0 or (bg_frac >= 0.985 and arr_std < 15.0):
+        return False, bg_frac, 0.0
     bbox_area_frac = float(((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1)) / (128 * 128))
     is_excessive = bg_frac >= 0.65 and 0.01 <= bbox_area_frac <= 0.36
     return is_excessive, bg_frac, bbox_area_frac
@@ -218,7 +219,7 @@ class QualityStage(Stage):
                 is_void, bg_frac, bbox_area = await asyncio.to_thread(_has_excessive_uniform_border, img_path)
             except Exception:
                 is_void, bg_frac, bbox_area = False, 0.0, 1.0
-            is_blank = bg_frac >= 0.99 and bbox_area < 0.01 and quality_out.aesthetic_score <= 0.85
+            is_blank = bg_frac >= 0.985 and bbox_area < 0.01 and quality_out.aesthetic_score <= 0.85
             if is_blank or (is_void and rec.source_dataset not in ("figma_slides", "crello")):
                 return {
                     "id": rec.id,

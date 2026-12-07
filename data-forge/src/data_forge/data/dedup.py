@@ -434,11 +434,15 @@ class DedupEngine:
         return ip
 
     @staticmethod
-    def _preprocess_clip_fast_worker(args: tuple[int, Path, Any]) -> tuple[int, Any, str | None]:
+    def _preprocess_clip_fast_worker(args: tuple[Any, ...]) -> tuple[int, Any, str | None]:
         """Parallel worker: decode + alpha composite -> exact Torchvision CLIP uint8 CHW crop."""
         import torch
 
-        orig_idx, p, ip = args
+        if len(args) == 5:
+            orig_idx, local_idx, p, ip, dst_buf = args
+        else:
+            orig_idx, p, ip = args
+            local_idx, dst_buf = -1, None
         try:
             rgb = DedupEngine._load_rgb_image(p)
             try:
@@ -447,6 +451,9 @@ class DedupEngine:
                 rgb.close()
             t = ip.resize(t, size=ip.size, resample=getattr(ip, "resample", None))
             t = ip.center_crop(t, size=ip.crop_size)
+            if dst_buf is not None:
+                dst_buf[local_idx].copy_(t)
+                return orig_idx, local_idx, None
             return orig_idx, t.contiguous(), None
         except Exception as e:
             return orig_idx, None, str(e)
@@ -542,33 +549,67 @@ class DedupEngine:
                         continue
                 return False
 
+            crop_sz = getattr(fast_ip, "crop_size", None)
+            ch = int(crop_sz["height"] if isinstance(crop_sz, dict) else getattr(crop_sz, "height", 0) or 0)
+            cw = int(crop_sz["width"] if isinstance(crop_sz, dict) else getattr(crop_sz, "width", 0) or 0)
+            ring_bufs: list[Any] | None = None
+            if ch > 0 and cw > 0 and image_paths:
+                slot_rows = min(actual_batch_size, len(image_paths))
+                ring_bufs = [
+                    (
+                        torch.empty((slot_rows, 3, ch, cw), dtype=torch.uint8).pin_memory()
+                        if is_cuda
+                        else torch.empty((slot_rows, 3, ch, cw), dtype=torch.uint8)
+                    )
+                    for _ in range(4)
+                ]
+
             def _producer() -> None:
                 try:
                     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                        for batch_start in range(0, len(image_paths), actual_batch_size):
+                        for batch_idx, batch_start in enumerate(range(0, len(image_paths), actual_batch_size)):
                             if stop_event.is_set():
                                 break
                             batch_slice = image_paths[batch_start : batch_start + actual_batch_size]
-                            indexed_slice = [
-                                (batch_start + offset, p, fast_ip)
-                                for offset, p in enumerate(batch_slice)
-                            ]
+                            slot_buf = ring_bufs[batch_idx % 4] if ring_bufs is not None else None
+                            indexed_slice = (
+                                [
+                                    (batch_start + offset, offset, p, fast_ip, slot_buf)
+                                    for offset, p in enumerate(batch_slice)
+                                ]
+                                if slot_buf is not None
+                                else [
+                                    (batch_start + offset, p, fast_ip)
+                                    for offset, p in enumerate(batch_slice)
+                                ]
+                            )
                             results = list(
                                 executor.map(DedupEngine._preprocess_clip_fast_worker, indexed_slice)
                             )
 
                             batch_tensors: list[Any] = []
+                            valid_offsets: list[int] = []
                             batch_valid_idx: list[int] = []
                             batch_failed: list[tuple[int, str | None]] = []
-                            for orig_idx, tensor_chw, err in results:
-                                if tensor_chw is not None:
-                                    batch_tensors.append(tensor_chw)
+                            for orig_idx, payload, err in results:
+                                if payload is not None:
+                                    if slot_buf is not None:
+                                        valid_offsets.append(int(payload))
+                                    else:
+                                        batch_tensors.append(payload)
                                     batch_valid_idx.append(orig_idx)
                                 else:
                                     batch_failed.append((orig_idx, err))
 
                             stacked_u8 = None
-                            if batch_tensors:
+                            if slot_buf is not None and valid_offsets:
+                                if len(valid_offsets) == len(batch_slice):
+                                    stacked_u8 = slot_buf[: len(batch_slice)]
+                                else:
+                                    stacked_u8 = slot_buf[valid_offsets]
+                                    if is_cuda:
+                                        stacked_u8 = stacked_u8.pin_memory()
+                            elif batch_tensors:
                                 stacked_u8 = torch.stack(batch_tensors, dim=0)
                                 del batch_tensors
                                 if is_cuda:

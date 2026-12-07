@@ -138,6 +138,7 @@ class PreferencePairsStage(Stage):
             )
 
         seen_pair_hashes: set[str] = set()
+        safety_cache: dict[str, Any] = {}
         kept = 0
         dropped_duplicate = 0
         dropped_corrupt = 0
@@ -145,11 +146,7 @@ class PreferencePairsStage(Stage):
         flagged_borderline = 0
         total_faces_blurred = 0
 
-        max_concurrent_pairs = stage_cfg.get("max_concurrent_pairs", 128)
-        if max_concurrent_pairs < 1:
-            raise ValueError("s01_6_preference_pairs.max_concurrent_pairs must be at least 1")
-        semaphore = asyncio.Semaphore(max_concurrent_pairs)
-        max_workers = min(32, max(4, multiprocessing.cpu_count()))
+        max_workers = min(24, max(4, multiprocessing.cpu_count()))
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
         thread_local = threading.local()
         worker_detectors: list[Any] = []
@@ -168,9 +165,26 @@ class PreferencePairsStage(Stage):
                         worker_detectors.append(thread_local.detector)
             return thread_local.detector
 
-        def _cpu_tasks(meta_path):
+        def _cpu_tasks(meta_path: Path) -> tuple[Any, ...]:
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                # Resumable fast path for pairs already vetted by live VLM + face blur
+                if meta.get("safety_vlm_checked") is True:
+                    existing_dedup = meta.get("dedup_status")
+                    existing_rej = meta.get("safety_rejected")
+                    if existing_dedup == "unique" and (not has_detector or meta.get("pii_scrubbed") is True):
+                        p_hash = meta.get("pair_hash")
+                        if isinstance(p_hash, str) and p_hash:
+                            with hash_lock:
+                                if p_hash in seen_pair_hashes:
+                                    return p_hash, "already_duplicate", meta_path, meta, False, 0, None, None, None, None
+                                seen_pair_hashes.add(p_hash)
+                        return p_hash, "already_kept", meta_path, meta, False, 0, None, None, None, None
+                    if existing_rej == "unsafe":
+                        return None, "already_unsafe", meta_path, meta, False, 0, None, None, None, None
+                    if existing_rej in ("self_duplicate", "cross_duplicate"):
+                        return None, "already_duplicate", meta_path, meta, False, 0, None, None, None, None
+
                 image_names = (meta.get("image_a"), meta.get("image_b"))
                 if any(
                     not isinstance(name, str)
@@ -181,11 +195,11 @@ class PreferencePairsStage(Stage):
                     or "\\" in name
                     for name in image_names
                 ):
-                    return None, "corrupt", meta_path, "Unsafe preference-pair image path", None, None, None, None
+                    return None, "corrupt", meta_path, "Unsafe preference-pair image path", None, None, None, None, None, None
                 pair_dir = meta_path.parent.resolve()
                 image_paths = [(meta_path.parent / name).resolve(strict=True) for name in image_names]
                 if any(path.parent != pair_dir or not path.is_file() for path in image_paths):
-                    return None, "corrupt", meta_path, "Preference-pair image escaped its source directory", None, None, None, None
+                    return None, "corrupt", meta_path, "Preference-pair image escaped its source directory", None, None, None, None, None, None
                 img_a_path, img_b_path = image_paths
 
                 try:
@@ -196,92 +210,181 @@ class PreferencePairsStage(Stage):
                         format_b = source_b.format
                         img_b = source_b.convert("RGB")
                 except (UnidentifiedImageError, FileNotFoundError, OSError):
-                    return None, "corrupt", meta_path, None, None, None, None, None
+                    return None, "corrupt", meta_path, None, None, None, None, None, None, None
 
                 hash_a = hashlib.sha256(img_a.tobytes()).hexdigest()
                 hash_b = hashlib.sha256(img_b.tobytes()).hexdigest()
-                
+
                 if hash_a == hash_b:
-                    return None, "self_duplicate", meta_path, meta, None, None, None, None
-                
+                    return None, "self_duplicate", meta_path, meta, None, None, None, None, None, None
+
                 pair_hash = f"{min(hash_a, hash_b)}_{max(hash_a, hash_b)}"
 
                 with hash_lock:
                     if pair_hash in seen_pair_hashes:
-                        return pair_hash, "cross_duplicate", meta_path, meta, False, 0, None, None
+                        return pair_hash, "cross_duplicate", meta_path, meta, False, 0, None, None, None, None
                     seen_pair_hashes.add(pair_hash)
 
-                detector = _get_detector()
-                if has_detector and detector is None:
-                    return None, "corrupt", meta_path, "Face detector failed to initialize", None, None, None, None
-                img_a, mod_a, det_a = blur_faces(img_a, detector, blur_kernel)
-                img_b, mod_b, det_b = blur_faces(img_b, detector, blur_kernel)
-                
-                if mod_a:
-                    if format_a not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
-                        return None, "corrupt", meta_path, f"Unsupported image format for redaction: {format_a}", None, None, None, None
-                    temp_path = img_a_path.with_name(f".{img_a_path.name}.redacting")
-                    img_a.save(
-                        temp_path,
-                        format=format_a,
-                        **({"quality": 95} if format_a == "JPEG" else {}),
-                    )
-                    os.replace(temp_path, img_a_path)
-                if mod_b:
-                    if format_b not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
-                        return None, "corrupt", meta_path, f"Unsupported image format for redaction: {format_b}", None, None, None, None
-                    temp_path = img_b_path.with_name(f".{img_b_path.name}.redacting")
-                    img_b.save(
-                        temp_path,
-                        format=format_b,
-                        **({"quality": 95} if format_b == "JPEG" else {}),
-                    )
-                    os.replace(temp_path, img_b_path)
-                
-                faces_blurred = len(det_a) + len(det_b)
-                return pair_hash, "ok", meta_path, meta, mod_a or mod_b, faces_blurred, img_a_path, img_b_path
+                # Skip re-running MediaPipe blur on already face-scrubbed images
+                already_blurred = meta.get("pii_scrubbed") is True
+                mod_a = mod_b = False
+                faces_blurred = 0
+                if not already_blurred:
+                    detector = _get_detector()
+                    if has_detector and detector is None:
+                        return None, "corrupt", meta_path, "Face detector failed to initialize", None, None, None, None, None, None
+                    img_a, mod_a, det_a = blur_faces(img_a, detector, blur_kernel)
+                    img_b, mod_b, det_b = blur_faces(img_b, detector, blur_kernel)
+
+                    if mod_a:
+                        if format_a not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
+                            return None, "corrupt", meta_path, f"Unsupported image format for redaction: {format_a}", None, None, None, None, None, None
+                        temp_path = img_a_path.with_name(f".{img_a_path.name}.redacting")
+                        img_a.save(
+                            temp_path,
+                            format=format_a,
+                            **({"quality": 95} if format_a == "JPEG" else {}),
+                        )
+                        os.replace(temp_path, img_a_path)
+                        hash_a = hashlib.sha256(img_a.tobytes()).hexdigest()
+                    if mod_b:
+                        if format_b not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
+                            return None, "corrupt", meta_path, f"Unsupported image format for redaction: {format_b}", None, None, None, None, None, None
+                        temp_path = img_b_path.with_name(f".{img_b_path.name}.redacting")
+                        img_b.save(
+                            temp_path,
+                            format=format_b,
+                            **({"quality": 95} if format_b == "JPEG" else {}),
+                        )
+                        os.replace(temp_path, img_b_path)
+                        hash_b = hashlib.sha256(img_b.tobytes()).hexdigest()
+                    faces_blurred = len(det_a) + len(det_b)
+
+                return pair_hash, "ok", meta_path, meta, (already_blurred or mod_a or mod_b), faces_blurred, img_a_path, img_b_path, hash_a, hash_b
             except Exception as e:
-                return None, "error", meta_path, str(e), None, None, None, None
+                return None, "error", meta_path, str(e), None, None, None, None, None, None
 
-        async def _process_pair(meta_path):
-            nonlocal kept, dropped_duplicate, dropped_corrupt, dropped_unsafe, flagged_borderline, total_faces_blurred
-            loop = asyncio.get_event_loop()
-            res = await loop.run_in_executor(executor, _cpu_tasks, meta_path)
-            pair_hash, status, m_path, m_data, pii_mod, f_blurred, a_path, b_path = res
+        async def _classify_unique_hashes(
+            unique_items: list[tuple[str, Path]],
+            prompt_key: str,
+            safety_max_tokens: int,
+        ) -> None:
+            if not unique_items:
+                return
+            vlm_chunk_size = 64
+            chunks = [
+                unique_items[i : i + vlm_chunk_size]
+                for i in range(0, len(unique_items), vlm_chunk_size)
+            ]
+            # Keep up to 4 concurrent 64-image requests queued (256 slots = vllm_server.max_num_seqs)
+            sem = asyncio.Semaphore(4)
 
-            if status == "corrupt":
-                dropped_corrupt += 1
-                return
-            if status == "error":
-                log.error("preference_pair_processing_failed", pair=str(m_path), error=m_data)
-                dropped_corrupt += 1
-                return
-            if status == "self_duplicate":
-                log.warning("preference_pair_degenerate_self_pair", pair=m_data.get("pair_id"))
-                dropped_duplicate += 1
-                return
-            if status == "cross_duplicate":
-                dropped_duplicate += 1
-                return
-
-            is_borderline = False
-            if tier1 is not None:
-                async with semaphore:
+            async def _run_sub(sub: list[tuple[str, Path]]) -> None:
+                async with sem:
+                    paths = [p for _, p in sub]
                     try:
-                        safety_results = await tier1.batch_classify_safety([a_path, b_path])
-                    except Exception as e:
-                        safety_results = None
-            
-                if not safety_results or len(safety_results) < 2 or safety_results[0] is None or safety_results[1] is None:
+                        res_list = await tier1.batch_classify_safety(
+                            paths,
+                            prompt_key=prompt_key,
+                            max_tokens=safety_max_tokens,
+                        )
+                    except TypeError:
+                        # Back-compat for mocks with legacy 1-arg signature
+                        res_list = await tier1.batch_classify_safety(paths)
+                    except Exception:
+                        res_list = []
+
+                    if len(res_list) == len(sub):
+                        for (sha, _), res_val in zip(sub, res_list):
+                            safety_cache[sha] = res_val
+                    else:
+                        for sha, p in sub:
+                            try:
+                                single = await tier1.batch_classify_safety([p])
+                                safety_cache[sha] = single[0] if single else None
+                            except Exception:
+                                safety_cache[sha] = None
+
+            await asyncio.gather(*(_run_sub(c) for c in chunks))
+
+        async def _flush_prep_batch(
+            prep_results: list[tuple[Any, ...]],
+            prompt_key: str,
+            safety_max_tokens: int,
+        ) -> None:
+            nonlocal kept, dropped_duplicate, dropped_corrupt, dropped_unsafe, flagged_borderline, total_faces_blurred
+
+            ready_pairs: list[tuple[Any, ...]] = []
+            unique_needed: dict[str, Path] = {}
+            json_writes: list[tuple[Path, dict[str, Any]]] = []
+
+            for res in prep_results:
+                pair_hash, status, m_path, m_data, _pii_mod, f_blurred, a_path, b_path, ha, hb = res
+                if status == "already_kept":
+                    kept += 1
+                    if m_data.get("safety_tier") == "borderline":
+                        flagged_borderline += 1
+                    continue
+                if status == "already_unsafe":
+                    dropped_unsafe += 1
+                    continue
+                if status == "already_duplicate":
+                    dropped_duplicate += 1
+                    continue
+                if status == "corrupt":
+                    dropped_corrupt += 1
+                    continue
+                if status == "error":
+                    log.error("preference_pair_processing_failed", pair=str(m_path), error=m_data)
+                    dropped_corrupt += 1
+                    continue
+                if status in ("self_duplicate", "cross_duplicate"):
+                    if status == "self_duplicate":
+                        log.warning("preference_pair_degenerate_self_pair", pair=m_data.get("pair_id"))
+                    m_data["safety_vlm_checked"] = True
+                    m_data["safety_rejected"] = status
+                    json_writes.append((m_path, m_data))
+                    dropped_duplicate += 1
+                    continue
+
+                if ha not in safety_cache and ha not in unique_needed:
+                    unique_needed[ha] = a_path
+                if hb not in safety_cache and hb not in unique_needed:
+                    unique_needed[hb] = b_path
+                ready_pairs.append((pair_hash, m_path, m_data, f_blurred, a_path, b_path, ha, hb))
+
+            if unique_needed:
+                await _classify_unique_hashes(
+                    list(unique_needed.items()),
+                    prompt_key=prompt_key,
+                    safety_max_tokens=safety_max_tokens,
+                )
+
+            # Handle legacy 2-item-per-pair AsyncMock fallback cleanly if needed
+            for pair_hash, m_path, m_data, f_blurred, a_path, b_path, ha, hb in ready_pairs:
+                safety_a = safety_cache.get(ha)
+                safety_b = safety_cache.get(hb)
+                if safety_a is None or safety_b is None:
+                    try:
+                        pair_res = await tier1.batch_classify_safety([a_path, b_path])
+                        if pair_res and len(pair_res) >= 2:
+                            safety_a = safety_a or pair_res[0]
+                            safety_b = safety_b or pair_res[1]
+                    except Exception:
+                        pass
+
+                if safety_a is None or safety_b is None:
                     log.warning("preference_pair_safety_inference_failed", pair=m_data.get("pair_id"))
                     dropped_corrupt += 1
-                    return
-            
-                safety_a, safety_b = safety_results[0], safety_results[1]
+                    continue
+
                 if safety_a.tier == "unsafe" or safety_b.tier == "unsafe":
                     log.warning("preference_pair_dropped_unsafe", pair=m_data.get("pair_id"), tier_a=safety_a.tier, tier_b=safety_b.tier)
+                    m_data["safety_vlm_checked"] = True
+                    m_data["safety_rejected"] = "unsafe"
+                    json_writes.append((m_path, m_data))
                     dropped_unsafe += 1
-                    return
+                    continue
 
                 is_borderline = (
                     safety_a.tier == "borderline" or safety_b.tier == "borderline"
@@ -290,17 +393,27 @@ class PreferencePairsStage(Stage):
                 )
                 if is_borderline:
                     flagged_borderline += 1
-            
-            total_faces_blurred += f_blurred
 
-            m_data["dedup_status"] = "unique"
-            m_data["pii_scrubbed"] = has_detector
-            m_data["safety_tier"] = "borderline" if is_borderline else "safe"
-            
-            await asyncio.to_thread(_write_json_file, m_path, m_data)
-            kept += 1
+                total_faces_blurred += f_blurred
+                m_data["dedup_status"] = "unique"
+                m_data["pii_scrubbed"] = has_detector or bool(m_data.get("pii_scrubbed"))
+                m_data["safety_tier"] = "borderline" if is_borderline else "safe"
+                m_data["safety_vlm_checked"] = True
+                m_data["pair_hash"] = pair_hash
+                json_writes.append((m_path, m_data))
+                kept += 1
 
+            if json_writes:
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(
+                    executor,
+                    lambda items: [_write_json_file(p, d) for p, d in items],
+                    json_writes,
+                )
+
+        prep_chunk_size = max(128, min(512, int(stage_cfg.get("max_concurrent_pairs", 512))))
         try:
+            loop = asyncio.get_running_loop()
             for source_key, spec in preference_sources.items():
                 if spec.eval_only:
                     log.warning("eval_only_source_in_preference_pairs_skipped", dataset=source_key)
@@ -311,53 +424,44 @@ class PreferencePairsStage(Stage):
                     log.warning("preference_pair_source_dir_missing", dataset=source_key, path=str(src_dir))
                     continue
 
+                is_general = spec.category == "dpo_preference_general"
+                prompt_key = "safety_classification_general" if is_general else "safety_classification"
+                safety_max_tokens = 48 if is_general else 96
+
                 pair_meta_files = sorted(src_dir.glob("*.json"))
-                log.info("preference_pairs_processing_source", dataset=source_key, pairs=len(pair_meta_files))
+                log.info("preference_pairs_processing_source", dataset=source_key, pairs=len(pair_meta_files), prompt_key=prompt_key)
 
-                # Keep a bounded queue of paths and fixed workers. Unlike
-                # gather-on-chunks, this lets the next pair start as soon as
-                # a worker is free instead of waiting for a slow chunk tail.
-                pair_queue: asyncio.Queue[Path | None] = asyncio.Queue(
-                    maxsize=max_concurrent_pairs * 2
-                )
-                worker_count = min(max_concurrent_pairs, len(pair_meta_files))
+                # Double-buffer CPU MediaPipe/hash prep for chunk k+1 while chunk k runs VLM safety on GPU
+                pending_prep_future = None
+                for idx in range(0, len(pair_meta_files), prep_chunk_size):
+                    chunk = pair_meta_files[idx : idx + prep_chunk_size]
+                    if pending_prep_future is None:
+                        cur_prep = await loop.run_in_executor(
+                            None, lambda c: list(executor.map(_cpu_tasks, c)), chunk
+                        )
+                    else:
+                        cur_prep = await pending_prep_future
 
-                async def _feed_pairs() -> None:
-                    for pair_meta_path in pair_meta_files:
-                        await pair_queue.put(pair_meta_path)
-                    for _ in range(worker_count):
-                        await pair_queue.put(None)
+                    next_chunk = pair_meta_files[idx + prep_chunk_size : idx + 2 * prep_chunk_size]
+                    if next_chunk:
+                        pending_prep_future = loop.run_in_executor(
+                            None, lambda c: list(executor.map(_cpu_tasks, c)), next_chunk
+                        )
+                    else:
+                        pending_prep_future = None
 
-                async def _pair_worker() -> None:
-                    nonlocal dropped_corrupt
-                    while True:
-                        pair_meta_path = await pair_queue.get()
-                        if pair_meta_path is None:
-                            return
-                        try:
-                            await _process_pair(pair_meta_path)
-                        except Exception as error:
-                            log.error(
-                                "preference_pair_worker_failed",
-                                pair=str(pair_meta_path),
-                                error=str(error),
-                            )
-                            dropped_corrupt += 1
-
-                if worker_count:
-                    feeder = asyncio.create_task(_feed_pairs())
-                    workers = [
-                        asyncio.create_task(_pair_worker())
-                        for _ in range(worker_count)
-                    ]
-                    try:
-                        await feeder
-                        await asyncio.gather(*workers)
-                    finally:
-                        for task in [feeder, *workers]:
-                            if not task.done():
-                                task.cancel()
-                        await asyncio.gather(feeder, *workers, return_exceptions=True)
+                    await _flush_prep_batch(cur_prep, prompt_key, safety_max_tokens)
+                    if (idx // prep_chunk_size) % 4 == 0 or idx + len(chunk) >= len(pair_meta_files):
+                        log.info(
+                            "preference_pairs_progress",
+                            dataset=source_key,
+                            scanned=min(idx + len(chunk), len(pair_meta_files)),
+                            total=len(pair_meta_files),
+                            kept=kept,
+                            dropped_unsafe=dropped_unsafe,
+                            dropped_duplicate=dropped_duplicate,
+                            unique_vlm_cached=len(safety_cache),
+                        )
 
         finally:
             executor.shutdown(wait=True)

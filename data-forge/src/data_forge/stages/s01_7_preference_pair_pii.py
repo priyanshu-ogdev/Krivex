@@ -106,9 +106,7 @@ class PreferencePairPIIStage(Stage):
             raise ValueError("Preference-pair PII scrub requires at least one configured detection pattern")
 
         ocr = OCREngine(engine, config)
-        concurrency = max(1, min(int(stage_cfg.get("max_concurrent_pairs", 32)), 64))
-        semaphore = asyncio.Semaphore(concurrency)
-        image_locks = [asyncio.Lock() for _ in range(256)]
+        ocr_cache: dict[str, Any] = {}
         processed = failed = 0
 
         def _safe_path(directory: Path, name: str) -> Path | None:
@@ -139,79 +137,155 @@ class PreferencePairPIIStage(Stage):
                 return {key: _sanitize(item) for key, item in value.items()}
             return value
 
-        async def _process_pair(meta_path: Path) -> tuple[bool, str | None]:
+        def _prepare_pair_chunk(meta_path: Path) -> tuple[str, Path, dict[str, Any] | None, Path | None, Path | None, str | None, str | None, str | None]:
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 if (
-                    meta.get("dedup_status") != "unique"
+                    meta.get("text_pii_scrubbed") is True
+                    or meta.get("dedup_status") != "unique"
                     or meta.get("safety_tier") != "safe"
                     or meta.get("pii_scrubbed") is not True
                 ):
-                    return False, None
-                paths = [
-                    _safe_path(meta_path.parent, meta.get("image_a")),
-                    _safe_path(meta_path.parent, meta.get("image_b")),
-                ]
-                if any(path is None for path in paths):
-                    raise ValueError("Preference pair image path is missing or unsafe")
+                    return "skip", meta_path, None, None, None, None, None, None
+                pa = _safe_path(meta_path.parent, meta.get("image_a"))
+                pb = _safe_path(meta_path.parent, meta.get("image_b"))
+                if pa is None or pb is None:
+                    return "err", meta_path, meta, None, None, None, None, "Preference pair image path is missing or unsafe"
+                import hashlib
+                ha = hashlib.sha256(pa.read_bytes()).hexdigest()
+                hb = hashlib.sha256(pb.read_bytes()).hexdigest()
+                return "ok", meta_path, meta, pa, pb, ha, hb, None
+            except Exception as err:
+                return "err", meta_path, None, None, None, None, None, str(err)
 
+        def _write_meta_atomic(meta_path: Path, meta: dict[str, Any]) -> None:
+            temp_meta = meta_path.with_name(f".{meta_path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                temp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                os.replace(temp_meta, meta_path)
+            finally:
+                if temp_meta.exists():
+                    temp_meta.unlink()
+
+        def _finalize_pair(
+            meta_path: Path,
+            meta: dict[str, Any],
+            pa: Path,
+            pb: Path,
+            regions_a: list[dict[str, Any]],
+            regions_b: list[dict[str, Any]],
+        ) -> tuple[bool, str | None]:
+            try:
                 detections: list[str] = []
-                async with semaphore:
-                    for image_path in paths:
-                        assert image_path is not None
-                        lock = image_locks[hash(str(image_path)) % len(image_locks)]
-                        async with lock:
-                            ocr_result = await ocr.extract_text(image_path)
-                            if ocr_result is None:
-                                raise RuntimeError("OCR returned no structured result")
-                            success, found = await asyncio.to_thread(
-                                _redact_image,
-                                image_path,
-                                ocr_result.model_dump().get("text_regions", []),
-                                patterns,
-                            )
-                            if not success:
-                                raise RuntimeError("PII was detected without a valid redaction region")
-                            detections.extend(found)
-
-                meta = _sanitize(meta)
-                meta["pii_detections"] = sorted(set(detections))
-                meta["text_pii_scrubbed"] = True
-                temp_meta = meta_path.with_name(f".{meta_path.name}.{uuid.uuid4().hex}.tmp")
-                try:
-                    temp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-                    os.replace(temp_meta, meta_path)
-                finally:
-                    if temp_meta.exists():
-                        temp_meta.unlink()
+                for image_path, regs in ((pa, regions_a), (pb, regions_b)):
+                    success, found = _redact_image(image_path, regs, patterns)
+                    if not success:
+                        raise RuntimeError("PII was detected without a valid redaction region")
+                    detections.extend(found)
+                sanitized = _sanitize(meta)
+                sanitized["pii_detections"] = sorted(set(detections))
+                sanitized["text_pii_scrubbed"] = True
+                _write_meta_atomic(meta_path, sanitized)
                 return True, None
             except Exception as error:
                 log.error("preference_pair_pii_failed", metadata=str(meta_path), error=str(error))
                 try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    meta["text_pii_scrubbed"] = False
-                    temp_meta = meta_path.with_name(f".{meta_path.name}.{uuid.uuid4().hex}.tmp")
-                    try:
-                        temp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-                        os.replace(temp_meta, meta_path)
-                    finally:
-                        if temp_meta.exists():
-                            temp_meta.unlink()
+                    failed_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    failed_meta["text_pii_scrubbed"] = False
+                    _write_meta_atomic(meta_path, failed_meta)
                 except Exception as write_error:
                     log.error("preference_pair_pii_status_write_failed", metadata=str(meta_path), error=str(write_error))
                 return False, str(error)
 
-        batch_size = max(concurrency, int(stage_cfg.get("batch_size", 64)))
+        import concurrent.futures
+
+        batch_size = max(128, int(stage_cfg.get("batch_size", 128)))
         meta_paths = sorted(root.glob("*/*.json"))
-        for start in range(0, len(meta_paths), batch_size):
-            results = await asyncio.gather(*(
-                _process_pair(path) for path in meta_paths[start : start + batch_size]
-            ))
-            for was_processed, error in results:
-                if was_processed:
-                    processed += 1
-                elif error:
-                    failed += 1
+        max_workers = min(24, max(4, os.cpu_count() or 4))
+        loop = asyncio.get_running_loop()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            pending_prep = None
+            for start in range(0, len(meta_paths), batch_size):
+                chunk = meta_paths[start : start + batch_size]
+                if pending_prep is None:
+                    prep = await loop.run_in_executor(None, lambda c: list(executor.map(_prepare_pair_chunk, c)), chunk)
+                else:
+                    prep = await pending_prep
+
+                next_chunk = meta_paths[start + batch_size : start + 2 * batch_size]
+                pending_prep = (
+                    loop.run_in_executor(None, lambda c: list(executor.map(_prepare_pair_chunk, c)), next_chunk)
+                    if next_chunk
+                    else None
+                )
+
+                unique_ocr_needed: dict[str, Path] = {}
+                ready_pairs: list[tuple[Path, dict[str, Any], Path, Path, str, str]] = []
+                for status, m_path, meta, pa, pb, ha, hb, err in prep:
+                    if status == "skip":
+                        continue
+                    if status == "err":
+                        failed += 1
+                        log.error("preference_pair_pii_failed", metadata=str(m_path), error=err)
+                        if meta is not None:
+                            try:
+                                meta["text_pii_scrubbed"] = False
+                                await loop.run_in_executor(executor, _write_meta_atomic, m_path, meta)
+                            except Exception:
+                                pass
+                        continue
+                    if ha not in ocr_cache and ha not in unique_ocr_needed:
+                        unique_ocr_needed[ha] = pa
+                    if hb not in ocr_cache and hb not in unique_ocr_needed:
+                        unique_ocr_needed[hb] = pb
+                    ready_pairs.append((m_path, meta, pa, pb, ha, hb))
+
+                if unique_ocr_needed:
+                    ocr_items = list(unique_ocr_needed.items())
+                    sem = asyncio.Semaphore(4)
+
+                    async def _run_ocr_sub(sub: list[tuple[str, Path]]) -> None:
+                        async with sem:
+                            try:
+                                outs = await ocr.batch_extract_text([p for _, p in sub])
+                            except Exception:
+                                outs = [None] * len(sub)
+                            for (sha, _), out in zip(sub, outs):
+                                ocr_cache[sha] = out
+
+                    await asyncio.gather(*(
+                        _run_ocr_sub(ocr_items[i : i + 64])
+                        for i in range(0, len(ocr_items), 64)
+                    ))
+
+                to_finalize = []
+                for m_path, meta, pa, pb, ha, hb in ready_pairs:
+                    res_a = ocr_cache.get(ha)
+                    res_b = ocr_cache.get(hb)
+                    if res_a is None or res_b is None:
+                        failed += 1
+                        log.error("preference_pair_pii_failed", metadata=str(m_path), error="OCR returned no structured result")
+                        meta["text_pii_scrubbed"] = False
+                        await loop.run_in_executor(executor, _write_meta_atomic, m_path, meta)
+                        continue
+                    to_finalize.append((
+                        m_path, meta, pa, pb,
+                        res_a.model_dump().get("text_regions", []),
+                        res_b.model_dump().get("text_regions", []),
+                    ))
+
+                if to_finalize:
+                    fin_results = await loop.run_in_executor(
+                        None,
+                        lambda items: list(executor.map(lambda it: _finalize_pair(*it), items)),
+                        to_finalize,
+                    )
+                    for was_processed, _err in fin_results:
+                        if was_processed:
+                            processed += 1
+                        else:
+                            failed += 1
 
         result.records_processed = processed
         result.records_failed = failed
