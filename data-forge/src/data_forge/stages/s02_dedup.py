@@ -135,44 +135,68 @@ def _load_or_build_eval_firewall(
 
     # 2. Parquet-embedded eval images (e.g., ScreenSpot, MagicBrush; skip mask columns)
     if pq_files:
+        import pyarrow as pa
         import pyarrow.parquet as pq
         from PIL import Image, ImageOps
 
-        pil_buf: list[Any] = []
-        for pf in pq_files:
+        def _decode_blob(raw_b: bytes) -> tuple[str, Any | None]:
+            h = hashlib.sha256(raw_b).hexdigest()
+            if not need_clip:
+                return h, None
             try:
-                pfile = pq.ParquetFile(pf)
-                cols = [c for c in pfile.schema_arrow.names if "mask" not in c.lower()]
-                for rg in range(pfile.num_row_groups):
-                    rows = pfile.read_row_group(rg, columns=cols).to_pylist()
-                    if not rows:
-                        continue
-                    img_cols = [c for c in cols if any(_is_image_cell(r.get(c)) is not None for r in rows[:3])]
+                with Image.open(io.BytesIO(raw_b)) as raw_im:
+                    im = ImageOps.exif_transpose(raw_im).convert("RGB")
+                    if im.width > 1024 or im.height > 1024:
+                        im.thumbnail((768, 768), Image.Resampling.BILINEAR)
+                    return h, im
+            except Exception:
+                return h, None
+
+        max_workers = min(16, max(4, os.cpu_count() or 4))
+        total_pq_imgs = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for pf in pq_files:
+                try:
+                    pfile = pq.ParquetFile(pf)
+                    img_cols = [
+                        field.name
+                        for field in pfile.schema_arrow
+                        if "mask" not in field.name.lower()
+                        and (
+                            pa.types.is_binary(field.type)
+                            or pa.types.is_large_binary(field.type)
+                            or pa.types.is_struct(field.type)
+                        )
+                    ]
                     if not img_cols:
                         continue
-                    for row in rows:
-                        for c in img_cols:
-                            raw_b = _is_image_cell(row.get(c))
-                            if not raw_b:
-                                continue
-                            eval_hashes.add(hashlib.sha256(raw_b).hexdigest())
-                            if need_clip:
-                                try:
-                                    with Image.open(io.BytesIO(raw_b)) as raw_im:
-                                        im = ImageOps.exif_transpose(raw_im).convert("RGB")
-                                        if im.width > 1024 or im.height > 1024:
-                                            im.thumbnail((768, 768), Image.Resampling.BILINEAR)
-                                        pil_buf.append(im)
-                                except Exception:
-                                    continue
-                                if len(pil_buf) >= 256:
-                                    _embed_pil_batch(pil_buf)
-                                    pil_buf.clear()
-            except Exception as e:
-                log.warning("eval_firewall_parquet_read_failed", file=str(pf), error=str(e))
-        if pil_buf:
-            _embed_pil_batch(pil_buf)
-            pil_buf.clear()
+                    for rec_batch in pfile.iter_batches(batch_size=128, columns=img_cols):
+                        col_dict = rec_batch.to_pydict()
+                        blobs: list[bytes] = []
+                        for col_name in img_cols:
+                            for cell in col_dict.get(col_name, ()):
+                                raw_b = _is_image_cell(cell)
+                                if raw_b:
+                                    blobs.append(raw_b)
+                        del col_dict
+                        if not blobs:
+                            continue
+                        pil_batch: list[Any] = []
+                        for h, im in executor.map(_decode_blob, blobs):
+                            eval_hashes.add(h)
+                            if im is not None:
+                                pil_batch.append(im)
+                                total_pq_imgs += 1
+                                if len(pil_batch) >= 256:
+                                    _embed_pil_batch(pil_batch)
+                                    pil_batch.clear()
+                        if pil_batch:
+                            _embed_pil_batch(pil_batch)
+                            pil_batch.clear()
+                        if total_pq_imgs and total_pq_imgs % 2048 < 256:
+                            log.info("eval_firewall_parquet_progress", decoded=total_pq_imgs, parquet=pf.name)
+                except Exception as e:
+                    log.warning("eval_firewall_parquet_read_failed", file=str(pf), error=str(e))
 
     eval_idx = None
     manifests_dir.mkdir(parents=True, exist_ok=True)
