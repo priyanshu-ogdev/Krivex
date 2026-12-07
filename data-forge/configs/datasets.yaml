@@ -1022,7 +1022,7 @@ datasets:
     repo_id: OS-Copilot/OS-Atlas-data
     revision: e3a4c90c5f6129c25efdaa0671b08a11f7cb8f3f
     category: desktop_ui
-    expected_record_count: 615
+    expected_record_count: 614
     training_eligible: true
     synthetic: false
     synthetic_status: real
@@ -1045,7 +1045,7 @@ datasets:
       - _sub1
       - _sub2
       - _sub3
-      sample_size: 615
+      sample_size: 614
   os_atlas_desktop_windows:
     enabled: true
     display_name: OS-Atlas Desktop Domain (Windows Native UIs)
