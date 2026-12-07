@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 import base64
@@ -284,25 +285,26 @@ def build_structured_response(prompt: str, pil_image: Image.Image | None) -> str
 
 
 # ==============================================================================
-# 128 GB SYSTEM RAM IN-MEMORY IMAGE CACHE & PROACTIVE PRE-LOADER
+# BOUNDED SYSTEM RAM LRU IMAGE CACHE (OOM-SAFE)
 # ==============================================================================
-RAM_IMAGE_CACHE: dict[str, Image.Image] = {}
+RAM_IMAGE_CACHE: OrderedDict[str, Image.Image] = OrderedDict()
 RAM_CACHE_LOCK = threading.Lock()
-MAX_RAM_IMAGES: int = 200_000
+MAX_RAM_IMAGES: int = 30_000
+MIN_FREE_RAM_BYTES: int = 24 * (1024 ** 3)
 
 
 def get_or_load_ram_image(path_str: str) -> Image.Image | None:
-    """Zero-copy in-memory image loader utilizing 128 GB host RAM.
+    """In-memory LRU image loader bounded by entry count and >=24 GB free RAM headroom.
 
-    Loads and pre-scales the image to 384px once, retaining it in system RAM for
-    instant 0.002ms retrieval across Stage 3, Stage 3.5, Stage 4, and Stage 5.
-    Thread-safe across async requests and background preloading.
+    Loads and scales oversized images once, retaining hot items in RAM while
+    evicting oldest entries so long-running stages never exhaust host memory.
     """
     norm_p = os.path.normpath(path_str)
     with RAM_CACHE_LOCK:
         cached = RAM_IMAGE_CACHE.get(norm_p)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            RAM_IMAGE_CACHE.move_to_end(norm_p)
+            return cached
 
     if not os.path.isfile(norm_p):
         return None
@@ -314,8 +316,22 @@ def get_or_load_ram_image(path_str: str) -> Image.Image | None:
             scale = min(1.0, 768.0 / max(w, h))
             if scale < 1.0:
                 img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            avail = psutil.virtual_memory().available
             with RAM_CACHE_LOCK:
-                if len(RAM_IMAGE_CACHE) < MAX_RAM_IMAGES:
+                while len(RAM_IMAGE_CACHE) >= MAX_RAM_IMAGES:
+                    _, evicted = RAM_IMAGE_CACHE.popitem(last=False)
+                    try:
+                        evicted.close()
+                    except Exception:
+                        pass
+                if avail < MIN_FREE_RAM_BYTES:
+                    for _ in range(min(64, len(RAM_IMAGE_CACHE))):
+                        _, evicted = RAM_IMAGE_CACHE.popitem(last=False)
+                        try:
+                            evicted.close()
+                        except Exception:
+                            pass
+                else:
                     RAM_IMAGE_CACHE[norm_p] = img
             return img
     except Exception as e:
@@ -324,12 +340,10 @@ def get_or_load_ram_image(path_str: str) -> Image.Image | None:
 
 
 def _ram_preloader_worker() -> None:
-    """Proactively pre-caches upcoming deduped images into host RAM across 24 CPU cores.
-
-    Maximizes utilization of available 102 GB host RAM while respecting strict
-    safety ceilings (pauses if available RAM < 15 GB).
-    Zero degradation: 100% bitwise identical 384px Lanczos RGB images.
-    """
+    """Optional background pre-loader for manifest.db images (enabled via KRIVEX_RAM_PRELOADER=1)."""
+    if os.environ.get("KRIVEX_RAM_PRELOADER", "0") != "1":
+        log.info("RAM Pre-Loader: Disabled (using bounded on-demand 30k LRU cache).")
+        return
     time.sleep(3)  # Allow server and GPU initialization to stabilize
     data_root = os.environ.get("DATA_ROOT", r"C:\Users\student\Krivex\data_krivex")
     db_path = os.path.join(data_root, "manifests", "manifest.db")
