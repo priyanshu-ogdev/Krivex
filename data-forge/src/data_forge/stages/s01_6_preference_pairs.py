@@ -341,6 +341,9 @@ class PreferencePairsStage(Stage):
                 if status in ("self_duplicate", "cross_duplicate"):
                     if status == "self_duplicate":
                         log.warning("preference_pair_degenerate_self_pair", pair=m_data.get("pair_id"))
+                    m_data.pop("dedup_status", None)
+                    m_data.pop("safety_tier", None)
+                    m_data.pop("pair_hash", None)
                     m_data["safety_vlm_checked"] = True
                     m_data["safety_rejected"] = status
                     json_writes.append((m_path, m_data))
@@ -380,6 +383,9 @@ class PreferencePairsStage(Stage):
 
                 if safety_a.tier == "unsafe" or safety_b.tier == "unsafe":
                     log.warning("preference_pair_dropped_unsafe", pair=m_data.get("pair_id"), tier_a=safety_a.tier, tier_b=safety_b.tier)
+                    m_data.pop("dedup_status", None)
+                    m_data.pop("safety_tier", None)
+                    m_data.pop("pair_hash", None)
                     m_data["safety_vlm_checked"] = True
                     m_data["safety_rejected"] = "unsafe"
                     json_writes.append((m_path, m_data))
@@ -395,6 +401,7 @@ class PreferencePairsStage(Stage):
                     flagged_borderline += 1
 
                 total_faces_blurred += f_blurred
+                m_data.pop("safety_rejected", None)
                 m_data["dedup_status"] = "unique"
                 m_data["pii_scrubbed"] = has_detector or bool(m_data.get("pii_scrubbed"))
                 m_data["safety_tier"] = "borderline" if is_borderline else "safe"

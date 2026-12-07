@@ -335,3 +335,41 @@ class TestPreferencePairsSafetyGate:
 
         assert res2.records_processed == 0
         assert ocr_calls == []
+
+    async def test_s01_6_strips_stale_safe_and_unique_tags_when_rejected(self, config, manifest):
+        """Stale prior dedup_status/safety_tier keys must be cleared when live VLM rejects a pair."""
+        from data_forge.stages.s01_7_preference_pair_pii import PreferencePairPIIStage
+
+        pref_root = config.resolved_paths["preference_pairs"]
+        _configure_preference_source(config, "pickapic_v2")
+        config.stages["s01_7_preference_pair_pii"] = {"batch_size": 128}
+        config.stages["s05_5_pii_text_redact"] = {
+            "redaction_token": "[REDACTED]",
+            "regex_patterns": {"email": r"[\w.+-]+@[\w-]+\.[\w.]+"},
+        }
+        _write_pair(pref_root, "pickapic_v2", "stale1")
+        mp = pref_root / "pickapic_v2" / "stale1.json"
+        d = json.loads(mp.read_text(encoding="utf-8"))
+        d["dedup_status"] = "unique"
+        d["safety_tier"] = "safe"
+        d["pii_scrubbed"] = True
+        mp.write_text(json.dumps(d), encoding="utf-8")
+
+        with patch("data_forge.stages.s01_6_preference_pairs.Tier1Engine") as MockTier1:
+            MockTier1.return_value.batch_classify_safety = AsyncMock(
+                return_value=[_FakeSafety("unsafe"), _FakeSafety("safe")]
+            )
+            res = await PreferencePairsStage().run(manifest, config, [], engine=object())
+
+        assert res.metadata["dropped_unsafe"] == 1
+        updated = json.loads(mp.read_text(encoding="utf-8"))
+        assert updated["safety_vlm_checked"] is True
+        assert updated["safety_rejected"] == "unsafe"
+        assert "dedup_status" not in updated
+        assert "safety_tier" not in updated
+
+        with patch("data_forge.stages.s01_7_preference_pair_pii.OCREngine") as MockOCR:
+            MockOCR.return_value.batch_extract_text = AsyncMock()
+            pii_res = await PreferencePairPIIStage().run(manifest, config, [], engine=object())
+        assert pii_res.records_processed == 0
+        MockOCR.return_value.batch_extract_text.assert_not_called()

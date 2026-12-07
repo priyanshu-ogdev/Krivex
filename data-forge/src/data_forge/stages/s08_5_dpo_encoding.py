@@ -107,7 +107,8 @@ class DPOEncodingStage(Stage):
                         continue
 
                     if (
-                        meta.get("dedup_status") != "unique"
+                        bool(meta.get("safety_rejected"))
+                        or meta.get("dedup_status") != "unique"
                         or meta.get("safety_tier") != "safe"
                         or meta.get("pii_scrubbed") is not True
                         or meta.get("text_pii_scrubbed") is not True

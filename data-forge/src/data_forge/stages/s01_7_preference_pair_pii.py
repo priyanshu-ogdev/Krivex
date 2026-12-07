@@ -142,6 +142,7 @@ class PreferencePairPIIStage(Stage):
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 if (
                     meta.get("text_pii_scrubbed") is True
+                    or bool(meta.get("safety_rejected"))
                     or meta.get("dedup_status") != "unique"
                     or meta.get("safety_tier") != "safe"
                     or meta.get("pii_scrubbed") is not True
