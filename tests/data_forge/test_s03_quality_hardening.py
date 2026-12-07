@@ -230,3 +230,9 @@ def test_fetcher_scan_filters_manifest_allowlist_and_excludes_subcrops(tmp_path:
     assert recs[0]["source_file"] == "screen_1.png"
     assert recs[0]["provenance_url"] == "https://huggingface.co/datasets/Writer/omniact"
     assert recs[0]["source_revision"] == "5e4bcb26745afc8d58ba9519ea9c9fb832386d26"
+
+
+def test_fetcher_sanitize_rel_path_handles_query_chars() -> None:
+    sanitized = DatasetFetcher._sanitize_rel_path("screenshots/09_alim-ecommerce/img_06_search?q=phone.png")
+    assert "?" not in str(sanitized)
+    assert sanitized.as_posix() == "screenshots/09_alim-ecommerce/img_06_search_q=phone.png"

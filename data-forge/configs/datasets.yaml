@@ -979,6 +979,7 @@ datasets:
     note: High-signal modern React/Tailwind Admin dashboard and SaaS UI pillar addition.
     resample_weight: 2
     fetch_config:
+      download_mode: hf_sanitized_files
       file_patterns:
       - screenshots/**/*.png
       sample_size: 600

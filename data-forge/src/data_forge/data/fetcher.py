@@ -336,6 +336,9 @@ class DatasetFetcher:
         if spec.fetch_config.get("download_mode") == "hf_parquet_images":
             return await self._fetch_hf_parquet_images(key, spec, dataset_dir)
 
+        if spec.fetch_config.get("download_mode") == "hf_sanitized_files":
+            return await self._fetch_hf_sanitized_files(key, spec, dataset_dir)
+
         # Evaluation-only reference datasets (TASTE, PartiPrompts) — these
         # exist to benchmark against, never to train on. Routed straight
         # into heldout/external_eval/{key}/ (outside training_pool,
@@ -2028,6 +2031,77 @@ class DatasetFetcher:
 
         records = self._scan_downloaded_files(key, Path(snapshot_dir), spec=spec)
         return records
+
+    @staticmethod
+    def _sanitize_rel_path(rel_path: str) -> Path:
+        """Sanitize Windows-unsafe filename characters (`<>:"|?*`) while keeping subdirs safe."""
+        import re
+
+        parts = []
+        for seg in rel_path.replace("\\", "/").split("/"):
+            if not seg or seg in (".", ".."):
+                continue
+            cleaned = re.sub(r'[<>:"|?*]', "_", seg).strip(" .")
+            if cleaned:
+                parts.append(cleaned)
+        if not parts:
+            raise FetchSafetyError(f"empty sanitized path from {rel_path!r}")
+        return Path(*parts)
+
+    async def _fetch_hf_sanitized_files(
+        self, key: str, spec: DatasetSpec, dest: Path
+    ) -> list[dict[str, Any]]:
+        """Download matching Hugging Face repo files directly to sanitized local paths.
+
+        Avoids snapshot_download(local_dir=...) failures on Windows NTFS when
+        upstream filenames contain `?` or other query/URL characters (e.g. UI2App).
+        """
+        import fnmatch
+        import httpx
+        from huggingface_hub import HfApi, hf_hub_url
+
+        if not spec.repo_id:
+            log.error("missing_repo_id", dataset=key)
+            return []
+
+        revision = spec.revision or "main"
+        patterns = [str(p) for p in (spec.fetch_config.get("file_patterns") or ["**/*"])]
+        api = HfApi(token=self._hf_token)
+        all_files = await asyncio.to_thread(
+            api.list_repo_files, repo_id=spec.repo_id, repo_type="dataset", revision=revision
+        )
+        matched_files = [
+            rf for rf in all_files
+            if any(fnmatch.fnmatch(rf, pat) or fnmatch.fnmatch(rf.split("/")[-1], pat) for pat in patterns)
+        ]
+        sample_size = spec.fetch_config.get("sample_size")
+        if sample_size and len(matched_files) > int(sample_size):
+            matched_files = sorted(matched_files)[: int(sample_size)]
+
+        log.info("hf_sanitized_downloading", repo=spec.repo_id, files=len(matched_files), dest=str(dest))
+        headers = {"Authorization": f"Bearer {self._hf_token}"} if self._hf_token else {}
+        sem = asyncio.Semaphore(int(spec.fetch_config.get("download_concurrency", 16)))
+
+        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0, headers=headers) as client:
+            async def _fetch_one(remote_rel: str) -> None:
+                rel_out = self._sanitize_rel_path(remote_rel)
+                target = (dest / rel_out).resolve()
+                if dest.resolve() not in target.parents:
+                    raise FetchSafetyError(f"path escapes destination: {remote_rel!r}")
+                if target.is_file() and target.stat().st_size > 0:
+                    return
+                target.parent.mkdir(parents=True, exist_ok=True)
+                url = hf_hub_url(repo_id=spec.repo_id, filename=remote_rel, repo_type="dataset", revision=revision)
+                async with sem:
+                    resp = await client.get(url)
+                    resp.raise_for_status()
+                    tmp_path = target.with_name(target.name + ".part")
+                    tmp_path.write_bytes(resp.content)
+                    os.replace(tmp_path, target)
+
+            await asyncio.gather(*[_fetch_one(rf) for rf in matched_files])
+
+        return self._scan_downloaded_files(key, dest, spec=spec)
 
     async def _fetch_github(
         self, key: str, spec: DatasetSpec, dest: Path
