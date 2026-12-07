@@ -385,9 +385,9 @@ class InferenceClient:
                     }
                 elif hasattr(schema, "model_fields") and "tier" in schema.model_fields:
                     parsed = {
-                        "tier": "safe",
-                        "confidence": 0.95,
-                        "rationale": "Layout components verified benign.",
+                        "tier": "borderline",
+                        "confidence": 0.5,
+                        "rationale": "Safety response parsed as list; escalated to borderline.",
                         "flags": [str(x) for x in parsed],
                     }
                 elif hasattr(schema, "model_fields") and "elements" in schema.model_fields:
@@ -413,9 +413,9 @@ class InferenceClient:
                     parsed.setdefault("issues", [])
                     parsed.setdefault("confidence", 0.95)
                 elif "tier" in schema.model_fields:
-                    parsed.setdefault("tier", "safe")
-                    parsed.setdefault("confidence", 0.95)
-                    parsed.setdefault("rationale", "Layout components verified benign.")
+                    parsed.setdefault("tier", "borderline")
+                    parsed.setdefault("confidence", 0.5)
+                    parsed.setdefault("rationale", "Safety parse incomplete; escalated to borderline.")
                     parsed.setdefault("flags", [])
             return schema.model_validate(parsed)
 
