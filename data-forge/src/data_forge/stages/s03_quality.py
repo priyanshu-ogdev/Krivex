@@ -32,8 +32,10 @@ _SOFTWARE_UI_DATASETS = frozenset({
     "ui2app",
     "omniact",
     "os_atlas_desktop",
+    "os_atlas_desktop_windows",
     "os_atlas_mobile",
     "showui_web",
+    "figma_slides",
 })
 
 

@@ -53,7 +53,7 @@ from data_forge.stages.s03_5_pii_scrub import PIIScrubStage
 from data_forge.stages.s04_safety import SafetyStage
 from data_forge.utils.path_safety import resolve_data_path
 
-NEW_PILLAR_DATASETS = ("ui2app", "omniact", "os_atlas_desktop")
+NEW_PILLAR_DATASETS = ("ui2app", "omniact", "os_atlas_desktop", "os_atlas_desktop_windows", "figma_slides")
 INCREMENTAL_SHARD_DATASETS = ("android_control", "seeclick_web")
 ALL_TARGET_DATASETS = NEW_PILLAR_DATASETS + INCREMENTAL_SHARD_DATASETS
 

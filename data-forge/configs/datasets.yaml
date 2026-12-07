@@ -264,7 +264,7 @@ datasets:
       label_convention: index
       sample_size: 50000
   hpdv2:
-    enabled: false
+    enabled: true
     display_name: HPDv2 (Human Preference Dataset v2)
     source_type: huggingface
     repo_id: ymhao/HPDv2
@@ -1042,6 +1042,65 @@ datasets:
       - _sub2
       - _sub3
       sample_size: 615
+  os_atlas_desktop_windows:
+    enabled: true
+    display_name: OS-Atlas Desktop Domain (Windows Native UIs)
+    source_type: huggingface
+    repo_id: OS-Copilot/OS-Atlas-data
+    revision: e3a4c90c5f6129c25efdaa0671b08a11f7cb8f3f
+    category: desktop_ui
+    expected_record_count: 11769
+    training_eligible: true
+    synthetic: false
+    synthetic_status: real
+    provenance_url: https://huggingface.co/datasets/OS-Copilot/OS-Atlas-data
+    quality_tier: gold
+    training_targets:
+    - polish_qwen_image21
+    license_url: https://www.apache.org/licenses/LICENSE-2.0
+    license_status: verified
+    license_notes: Apache-2.0 (confirmed in OS-Copilot/OS-Atlas-data README). 11,769 unique full-resolution Windows desktop screenshots; _sub* crops excluded.
+    note: Closes the Desktop App / Windows OS UI pillar gap alongside macOS/Linux OS-Atlas and OmniACT; split archive (~71.5 GB) unpacked automatically via *_aa..ad concatenation.
+    export_sample_cap: 4000
+    resample_weight: 1
+    fetch_config:
+      file_patterns:
+      - desktop_domain/windows_image_aa
+      - desktop_domain/windows_image_ab
+      - desktop_domain/windows_image_ac
+      - desktop_domain/windows_image_ad
+      exclude_path_substrings:
+      - _sub0
+      - _sub1
+      - _sub2
+      - _sub3
+      max_archive_members: 200000
+      max_unpacked_bytes: 160000000000
+      sample_size: 4500
+  figma_slides:
+    enabled: true
+    display_name: Figma Slide Benchmark (GroundTruthA 4K Presentations)
+    source_type: huggingface
+    repo_id: BloomBerry/figma-slide-benchmark
+    revision: 9d4e5b586e0812907dc4b5f9bc985426f7984d71
+    category: presentation_ui
+    expected_record_count: 409
+    training_eligible: true
+    synthetic: false
+    synthetic_status: real
+    provenance_url: https://huggingface.co/datasets/BloomBerry/figma-slide-benchmark
+    quality_tier: gold
+    training_targets:
+    - polish_qwen_image21
+    license_url: https://creativecommons.org/licenses/by/4.0/
+    license_status: verified
+    license_notes: CC-BY-4.0 (confirmed on live HF dataset card). 409 real 3840x2160 16:9 Figma presentation slides from *_GroundTruthA/frames/.
+    note: High-resolution 4K 16:9 presentation & slide deck layout pillar addition; excludes noisy *_TestA inputs.
+    resample_weight: 2
+    fetch_config:
+      file_patterns:
+      - '*_GroundTruthA/frames/*.png'
+      sample_size: 409
 watcher_scan_targets:
 - query: UI design dataset
   platforms:

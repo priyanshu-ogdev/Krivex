@@ -45,6 +45,8 @@ def test_software_ui_datasets_include_expansion_and_new_pillars() -> None:
         "ui2app",
         "omniact",
         "os_atlas_desktop",
+        "os_atlas_desktop_windows",
+        "figma_slides",
     ):
         assert key in _SOFTWARE_UI_DATASETS
 
