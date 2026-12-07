@@ -13,7 +13,7 @@ from PIL import ImageFilter
 from typing import Any
 
 
-def load_face_detector(min_confidence: float = 0.5) -> Any | None:
+def load_face_detector(min_confidence: float = 0.72) -> Any | None:
     """Return a MediaPipe FaceDetection or FaceDetector instance, or None if unavailable.
 
     Callers must call `.close()` on the returned detector when done.
@@ -49,6 +49,42 @@ def load_face_detector(min_confidence: float = 0.5) -> Any | None:
         pass
 
     return None
+
+
+def _apply_feathered_face_blur(img: Any, x1: int, y1: int, x2: int, y2: int, blur_kernel_size: int) -> None:
+    """Apply padded elliptical Gaussian blur blended smoothly without sharp grey square artifacts."""
+    from PIL import Image, ImageDraw
+
+    w_img, h_img = img.size
+    bw, bh = x2 - x1, y2 - y1
+    pad = max(12, int(max(bw, bh) * 0.25))
+    rx1 = max(0, x1 - pad)
+    ry1 = max(0, y1 - pad)
+    rx2 = min(w_img, x2 + pad)
+    ry2 = min(h_img, y2 + pad)
+
+    roi = img.crop((rx1, ry1, rx2, ry2))
+    radius = max(6, min(blur_kernel_size // 2, max(bw, bh) // 3))
+    blurred_roi = roi.filter(ImageFilter.GaussianBlur(radius=radius))
+
+    mask = Image.new("L", roi.size, 0)
+    draw = ImageDraw.Draw(mask)
+    mx1, my1 = x1 - rx1, y1 - ry1
+    mx2, my2 = x2 - rx1, y2 - ry1
+    draw.ellipse((mx1, my1, mx2, my2), fill=255)
+    feather = max(3, min(bw, bh) // 6)
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=feather))
+
+    composited = Image.composite(blurred_roi, roi, mask)
+    img.paste(composited, (rx1, ry1))
+
+
+def _is_plausible_face_box(bw: int, bh: int) -> bool:
+    """Reject tiny circular UI icon false positives and implausible aspect boxes."""
+    if bw < 24 or bh < 24:
+        return False
+    ar = bw / max(bh, 1)
+    return 0.55 <= ar <= 1.65
 
 
 def blur_faces(image: Any, face_detector: Any, blur_kernel_size: int = 99) -> tuple[Any, bool, list[str]]:
@@ -92,12 +128,10 @@ def blur_faces(image: Any, face_detector: Any, blur_kernel_size: int = 99) -> tu
             y1 = max(0, int(origin_y))
             x2 = min(w_img, int(origin_x + width))
             y2 = min(h_img, int(origin_y + height))
-            if x2 <= x1 or y2 <= y1:
+            if x2 <= x1 or y2 <= y1 or not _is_plausible_face_box(x2 - x1, y2 - y1):
                 continue
 
-            face_region = img.crop((x1, y1, x2, y2))
-            blurred = face_region.filter(ImageFilter.GaussianBlur(radius=blur_kernel_size // 2))
-            img.paste(blurred, (x1, y1))
+            _apply_feathered_face_blur(img, x1, y1, x2, y2, blur_kernel_size)
             modified = True
             detections.append(f"face_detected_at_{x1}_{y1}")
 
@@ -116,12 +150,10 @@ def blur_faces(image: Any, face_detector: Any, blur_kernel_size: int = 99) -> tu
             y1 = max(0, int(bbox.ymin * h_img))
             x2 = min(w_img, int((bbox.xmin + bbox.width) * w_img))
             y2 = min(h_img, int((bbox.ymin + bbox.height) * h_img))
-            if x2 <= x1 or y2 <= y1:
+            if x2 <= x1 or y2 <= y1 or not _is_plausible_face_box(x2 - x1, y2 - y1):
                 continue
 
-            face_region = img.crop((x1, y1, x2, y2))
-            blurred = face_region.filter(ImageFilter.GaussianBlur(radius=blur_kernel_size // 2))
-            img.paste(blurred, (x1, y1))
+            _apply_feathered_face_blur(img, x1, y1, x2, y2, blur_kernel_size)
             modified = True
             detections.append(f"face_detected_at_{x1}_{y1}")
 

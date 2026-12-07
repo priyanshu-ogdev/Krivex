@@ -242,7 +242,10 @@ class EncodingStage(Stage):
                     if wireframe_path.is_file() and wireframe_path.stat().st_size > 0:
                         encoding_paths["condition_image"] = _rel(wireframe_path)
                         record_bytes += wireframe_path.stat().st_size
-                    elif getattr(rec, "domain", None) == "ui_first" and isinstance(getattr(rec, "structure_output", None), dict) and getattr(rec, "structure_output", {}).get("elements"):
+                    elif getattr(rec, "domain", None) == "ui_first" and (
+                        (isinstance(getattr(rec, "structure_output", None), dict) and getattr(rec, "structure_output", {}).get("elements"))
+                        or (isinstance(getattr(rec, "ocr_output", None), dict) and getattr(rec, "ocr_output", {}).get("text_regions"))
+                    ):
                         try:
                             from data_forge.utils.wireframe_renderer import synthesize_record_wireframe
                             out_wf = synthesize_record_wireframe(rec, config, output_path=wireframe_path)
@@ -331,7 +334,10 @@ class EncodingStage(Stage):
                     log.warning("control_map_failed", record_id=rec.id, error=str(e))
 
                 # Branch 2b: Deterministic Wireframe Synthesis for UI records
-                if getattr(rec, "domain", None) == "ui_first" and isinstance(getattr(rec, "structure_output", None), dict) and getattr(rec, "structure_output", {}).get("elements"):
+                if getattr(rec, "domain", None) == "ui_first" and (
+                    (isinstance(getattr(rec, "structure_output", None), dict) and getattr(rec, "structure_output", {}).get("elements"))
+                    or (isinstance(getattr(rec, "ocr_output", None), dict) and getattr(rec, "ocr_output", {}).get("text_regions"))
+                ):
                     try:
                         from data_forge.utils.wireframe_renderer import synthesize_record_wireframe
                         out_wf = synthesize_record_wireframe(rec, config, output_path=wireframe_path)

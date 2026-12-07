@@ -58,55 +58,57 @@ stages:
     batch_size: 128
   s02_dedup:
     enabled: true
+    exact_hash_dedup: true
+    phash_dedup: false
+    semantic_dedup: true
     embedding_model: openai/clip-vit-large-patch14-336
     embedding_batch_size: 512
     faiss_index_type: IVF4096,Flat
     faiss_nprobe: 64
     similarity_threshold: 0.95
-    exact_hash_dedup: true
   s03_quality:
     enabled: true
-    aesthetic_score_threshold: 0.5
+    aesthetic_score_threshold: 0.70
     min_resolution:
-    - 512
-    - 512
+    - 400
+    - 400
     max_resolution:
     - 8192
     - 8192
     max_aspect_ratio: 2.5
     purge_legacy_era: true
     require_complete_ui: true
-    batch_size: 256
+    batch_size: 1024
   s03_5_pii_scrub:
     enabled: true
-    face_detection_confidence: 0.5
+    face_detection_confidence: 0.72
     blur_kernel_size: 99
   s04_safety:
     enabled: true
     confidence_threshold: 0.8
-    batch_size: 256
+    batch_size: 1024
   s04_5_escalation:
     enabled: true
     batch_size: 128
   s05_recaption:
     enabled: true
-    batch_size: 256
+    batch_size: 1024
     max_caption_tokens: 512
     ocr_enrichment: true
   s05_ocr_enrichment:
     enabled: true
-    batch_size: 256
+    batch_size: 1024
     max_ocr_tokens: 2048
   s06_structure:
     enabled: true
-    batch_size: 256
+    batch_size: 1024
     max_retries_on_schema_fail: 1
     max_structure_tokens: 2048
   s05_5_pii_text_redact:
     enabled: true
     regex_patterns:
       email: '[\w.+-]+@[\w-]+\.[\w.]+'
-      phone: \+?[\d\s\-\(\)]{7,15}
+      phone: '(?<!\d)(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b'
       ssn: \b\d{3}-\d{2}-\d{4}\b
       credit_card: \b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b
     redaction_token: '[REDACTED]'

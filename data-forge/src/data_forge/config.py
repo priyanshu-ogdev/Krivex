@@ -165,6 +165,8 @@ class DatasetSpec:
     # download_mode alone) so anything auditing datasets.yaml can answer
     # "is this training data?" without knowing fetch-path internals.
     eval_only: bool = False
+    export_sample_cap: int | None = None
+    resample_weight: int = 1
 
     # Download modes whose fetch path never inserts a standalone image
     # record into the main manifest at all: `annotation_only` sources
@@ -567,6 +569,8 @@ def _parse_dataset_spec(key: str, data: dict[str, Any]) -> DatasetSpec:
         note=data.get("note"),
         annotation_only=data.get("annotation_only", False),
         eval_only=data.get("eval_only", False),
+        export_sample_cap=data.get("export_sample_cap"),
+        resample_weight=int(data.get("resample_weight", 1) or 1),
     )
 
 

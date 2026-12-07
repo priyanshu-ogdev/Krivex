@@ -9,8 +9,8 @@
 #   lr_scheduler: constant -> cosine  (the pinned trainer has no cosine_with_warmup option)
 #   lr_warmup_steps: 0 -> 200  (protection against gradient spikes on randomly-initialized LoRA weights)
 #   max_train_steps: Dual Operational Profiles:
-#     - Fast Smoke/Test Profile: 5,000 steps (80,000 exposures = 0.365 epochs on 218,791 pairs; ~2.7h on A6000)
-#     - Production SFT Convergence Profile: 27,500 steps (440,000 exposures = 2.01 epochs; ~15.2h on A6000)
+#     - Fast Smoke/Test Profile: 1,500 steps (24,000 exposures = ~1.0 epoch on 25,096 balanced pairs; ~25m on A6000)
+#     - Production SFT Convergence Profile: 3,500 steps (56,000 exposures = 2.23 epochs on 25,096 balanced pairs; ~1.2h on A6000)
 #       Grounded in Rectified Flow DiT literature (Esser et al. ICML 2024; Liu et al. ICML 2024 DoRA):
 #       optimal convergence window for 7B MMDiT straight-line velocity field adaptation is 1.5–2.5 epochs.
 #   lora_alpha: 32 -> 32  (alpha = rank/2 = 32 is correct for MMDiT; kept intentionally — NOT alpha=rank)
@@ -20,7 +20,8 @@
 #   Operational Scaling Formula:
 #     steps = ceil(target_epochs * dataset_size / effective_batch)
 #     effective_batch = train_batch_size * gradient_accumulation_steps = 4 * 4 = 16.
-#     For 2.0 epochs on 218,791 pairs: ceil(2.0 * 218,791 / 16) = 27,349 -> 27,500 steps.
+#     For 2.23 epochs on 25,096 balanced pairs: ceil(2.23 * 25,096 / 16) = 3,500 steps.
+#     (Calibrated post-Rico purge and S12 stratified balance plan: 7,755 Web UI + 8,500 Crello + 6,360 Docs + 2,481 Posters)
 
 diffusers_dir: "./third_party/diffusers"
 pretrained_model_name_or_path: "Qwen/Qwen-Image-2.1"
@@ -48,10 +49,10 @@ gradient_accumulation_steps: 4
 gradient_checkpointing: true
 learning_rate: 1.0e-4
 lr_scheduler: "cosine"
-# 200 steps for fast 5k-step smoke test. Scale to 500-1000 steps (--lr_warmup_steps 500) for 27.5k production run.
+# 200 steps for fast 1.5k-step smoke test. Scale to 300-400 steps (--lr_warmup_steps 350) for 3.5k production run.
 lr_warmup_steps: 200
-# Default set to Fast Smoke/Test profile (5000). For production training runs pass `--max_train_steps 27500`.
-max_train_steps: 5000
+# Default set to Fast Smoke/Test profile (1500 steps, ~1 epoch). For production training runs pass `--max_train_steps 3500`.
+max_train_steps: 1500
 mixed_precision: "bf16"
 seed: 0
 rank: 64

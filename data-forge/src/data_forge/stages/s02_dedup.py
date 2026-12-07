@@ -130,6 +130,35 @@ class DedupStage(Stage):
         exact_excluded_ids = {u["record_id"] for u in exact_duplicate_updates}
         remaining = [r for r in records if r.id not in exact_excluded_ids]
 
+        # ── Phase 1c: Perceptual Hash (pHash) Clone Dedup ──────────────────
+        phash_dupes = 0
+        phash_duplicate_updates: list[dict[str, Any]] = []
+        if stage_cfg.get("phash_dedup", True):
+            seen_chunk_phash: dict[tuple[str, int, int], str] = {}
+            for rec in remaining:
+                if not rec.perceptual_hash or rec.perceptual_hash in ("0", 0, "None"):
+                    continue
+                w, h = rec.image_width or 0, rec.image_height or 0
+                key = (str(rec.perceptual_hash), w, h)
+                if key in seen_chunk_phash:
+                    canonical_id = seen_chunk_phash[key]
+                    phash_duplicate_updates.append({
+                        "record_id": rec.id,
+                        "duplicate_of": canonical_id,
+                        "reason": f"Exact perceptual clone of {canonical_id} with identical geometry {w}x{h}",
+                        "exclusion_reason": "perceptual_hash_duplicate",
+                    })
+                    phash_dupes += 1
+                else:
+                    seen_chunk_phash[key] = rec.id
+
+            if phash_duplicate_updates:
+                manifest.bulk_mark_duplicates(phash_duplicate_updates, stage="dedup")
+                log.info("phash_dedup_done", duplicates=phash_dupes)
+
+            phash_excluded_ids = {u["record_id"] for u in phash_duplicate_updates}
+            remaining = [r for r in remaining if r.id not in phash_excluded_ids]
+
         # ── Phase 1b: Image Path Existence Validation ──────────────────
         missing_ids: list[str] = []
         valid_records = []
@@ -156,7 +185,7 @@ class DedupStage(Stage):
             log.warning("missing_images_excluded", count=len(missing_ids))
 
         # Check if semantic dedup should proceed
-        semantic_enabled = stage_cfg.get("semantic_dedup", True)
+        semantic_enabled = stage_cfg.get("semantic_dedup", False)
         if not semantic_enabled or engine is None or not valid_records:
             # Advance remaining valid records to "deduped" so downstream stages proceed
             surviving_ids = [r.id for r in valid_records]
@@ -165,16 +194,18 @@ class DedupStage(Stage):
                     surviving_ids,
                     new_status="deduped",
                     stage="dedup",
-                    reason="Passed exact hash dedup (semantic dedup skipped/no engine)",
+                    reason="Passed exact hash and perceptual clone dedup",
                 )
 
-            total_excluded = exact_dupes + len(missing_ids)
+            total_excluded = exact_dupes + phash_dupes + len(missing_ids)
             result.records_processed = len(records)
             result.records_excluded = total_excluded
             result.metadata = {
                 "exact_duplicates": exact_dupes,
+                "phash_duplicates": phash_dupes,
                 "missing_files": len(missing_ids),
                 "semantic_duplicates": 0,
+                "surviving_records": len(surviving_ids),
             }
             return result
 

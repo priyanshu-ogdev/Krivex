@@ -303,9 +303,9 @@ class Manifest:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA cache_size=-524288")  # 512 MB in-memory page cache (tuned for 128GB RAM)
+        self._conn.execute("PRAGMA cache_size=-4194304")  # 4 GB in-memory page cache (tuned for 128GB RAM)
         self._conn.execute("PRAGMA temp_store=MEMORY")
-        self._conn.execute("PRAGMA mmap_size=2147483648")  # 2 GB memory-mapped I/O for zero-copy queries
+        self._conn.execute("PRAGMA mmap_size=17179869184")  # 16 GB memory-mapped I/O for zero-copy queries
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=30000")  # 30s lock wait tolerance for heavy concurrent transactions
         self._conn.execute("PRAGMA wal_autocheckpoint=10000")

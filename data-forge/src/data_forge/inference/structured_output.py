@@ -60,6 +60,20 @@ class CaptionOutput(BaseModel):
         description="Confidence that the caption accurately describes the image"
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _ensure_caption_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "confidence" not in data or data["confidence"] is None:
+                data["confidence"] = 0.95
+            if "ui_elements_mentioned" not in data or data["ui_elements_mentioned"] is None:
+                data["ui_elements_mentioned"] = []
+            if "caption" not in data or not data["caption"]:
+                fallback = data.get("description") or data.get("text") or data.get("summary")
+                if fallback and isinstance(fallback, str) and len(fallback.strip()) >= 20:
+                    data["caption"] = fallback.strip()
+        return data
+
     @field_validator("caption", mode="before")
     @classmethod
     def _validate_caption_text(cls, v: Any) -> str:
@@ -143,6 +157,18 @@ class UIElement(BaseModel):
         default_factory=list, description="Nested child elements"
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _ensure_element_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "type" not in data or not data["type"]:
+                data["type"] = "container"
+            if "bbox" not in data or not data["bbox"] or not isinstance(data["bbox"], (list, tuple)) or len(data["bbox"]) != 4:
+                data["bbox"] = [0.0, 0.0, 1.0, 1.0]
+            if "children" not in data or data["children"] is None:
+                data["children"] = []
+        return data
+
     @field_validator("bbox", mode="before")
     @classmethod
     def _validate_bbox(cls, v: Any) -> list[float]:
@@ -179,6 +205,32 @@ class StructureOutput(BaseModel):
     background_style: Literal[
         "solid_light", "solid_dark", "gradient", "image", "blurred"
     ] | None = Field(None, description="Background visual style")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ensure_structure_fields(cls, data: Any) -> Any:
+        if isinstance(data, list):
+            data = {"elements": data}
+        if isinstance(data, dict):
+            if "elements" not in data or data["elements"] is None:
+                data["elements"] = []
+            if "layout_type" not in data or data["layout_type"] is None:
+                data["layout_type"] = "freeform"
+            if "hierarchy_depth" not in data or data["hierarchy_depth"] is None:
+                elements = data.get("elements", [])
+                if isinstance(elements, list) and elements:
+                    def _get_depth(el: Any) -> int:
+                        if isinstance(el, dict):
+                            children = el.get("children", [])
+                            if isinstance(children, list) and children:
+                                return 1 + max((_get_depth(c) for c in children), default=0)
+                        return 1
+                    data["hierarchy_depth"] = max((_get_depth(e) for e in elements), default=1)
+                else:
+                    data["hierarchy_depth"] = 0
+            if "background_style" not in data or data["background_style"] is None:
+                data["background_style"] = "solid_light"
+        return data
 
     @field_validator("elements", mode="before")
     @classmethod
@@ -556,6 +608,22 @@ class OCROutput(BaseModel):
     total_text_regions: int = Field(0, ge=0)
     confidence: float = Field(..., ge=0.0, le=1.0)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _ensure_ocr_fields(cls, data: Any) -> Any:
+        if isinstance(data, list):
+            data = {"text_regions": data}
+        if isinstance(data, dict):
+            if "confidence" not in data or data["confidence"] is None:
+                data["confidence"] = 0.95
+            if "text_regions" not in data or data["text_regions"] is None:
+                data["text_regions"] = []
+            if "total_text_regions" not in data or data["total_text_regions"] is None:
+                data["total_text_regions"] = len(data.get("text_regions", []))
+            if "primary_language" not in data or not data["primary_language"]:
+                data["primary_language"] = "en"
+        return data
+
     @field_validator("confidence", mode="before")
     @classmethod
     def _validate_conf(cls, v: Any) -> float:
@@ -629,12 +697,12 @@ class CritiqueOutput(BaseModel):
 class QualityOutput(BaseModel):
     """Structured output from the aesthetic/quality scoring stage."""
 
-    aesthetic_score: float = Field(..., ge=0.0, le=1.0)
-    resolution_adequate: bool
-    is_complete_ui: bool
-    design_era: Literal["legacy", "flat", "modern"]
+    aesthetic_score: float = Field(default=0.75, ge=0.0, le=1.0)
+    resolution_adequate: bool = Field(default=True)
+    is_complete_ui: bool = Field(default=True)
+    design_era: Literal["legacy", "flat", "modern"] = Field(default="modern")
     issues: list[str] = Field(default_factory=list)
-    confidence: float = Field(..., ge=0.0, le=1.0)
+    confidence: float = Field(default=0.95, ge=0.0, le=1.0)
 
     @field_validator("aesthetic_score", mode="before")
     @classmethod

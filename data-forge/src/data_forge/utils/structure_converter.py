@@ -306,6 +306,26 @@ def structure_to_layout_ir(
     for el in elements:
         _traverse(el, "root", depth=0)
 
+    # Fallback: if no structural elements were extracted (e.g. freeform poster or dense document),
+    # synthesize text layout blocks directly from OCR text regions so wireframe conditioning stays populated.
+    if not flat_nodes and ocr_regions:
+        for region in ocr_regions[:60]:
+            node_id = f"ocr_node_{node_counter}"
+            node_counter += 1
+            flat_nodes.append({
+                "id": node_id,
+                "type": "text",
+                "raw_type": "text_label",
+                "bbox": region["bbox"],
+                "parent": "root",
+                "z_index": 10,
+                "raw_label": region["text"],
+                "depth": 1,
+                "is_leaf": True,
+                "area": region["area"],
+                "matched_texts": [(region["cy"], region["cx"], region["text"])],
+            })
+
     # Step 3: Verbatim OCR Spatial Fusion
     # Match each OCR text region to the smallest enclosing leaf element
     for region in ocr_regions:

@@ -46,7 +46,7 @@ class Tier1Engine:
             prompt=prompt,
             image_path=image_path,
             schema=QualityOutput,
-            max_tokens=512,
+            max_tokens=128,
         )
         return result if isinstance(result, QualityOutput) else None
 
@@ -58,7 +58,7 @@ class Tier1Engine:
             prompt=prompt,
             image_path=image_path,
             schema=SafetyOutput,
-            max_tokens=512,
+            max_tokens=128,
         )
         return result if isinstance(result, SafetyOutput) else None
 

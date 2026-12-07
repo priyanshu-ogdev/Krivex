@@ -440,13 +440,21 @@ class Orchestrator:
 
         # ── Phase 1: Embedding models (CLIP for dedup) ──────────
         if self._should_run("s02_dedup", stages_filter):
-            from data_forge.inference.engine import ModelEngine
             from rich.progress import track
-            async with ModelEngine.clip_session(self.config) as engine:
+            s02_cfg = self.config.get_stage("s02_dedup")
+            if s02_cfg.get("semantic_dedup", False):
+                from data_forge.inference.engine import ModelEngine
+                async with ModelEngine.clip_session(self.config) as engine:
+                    for i, record_ids in track(enumerate(chunks), total=len(chunks), description="Phase 1: Dedup"):
+                        chunk_id = f"chunk_{i:04d}"
+                        log.info("chunk_starting", chunk=chunk_id, phase="1_dedup", records=len(record_ids))
+                        res = await self._run_stage("s02_dedup", record_ids, chunk_id, engine)
+                        chunk_results[i].stage_results.append(res)
+            else:
                 for i, record_ids in track(enumerate(chunks), total=len(chunks), description="Phase 1: Dedup"):
                     chunk_id = f"chunk_{i:04d}"
                     log.info("chunk_starting", chunk=chunk_id, phase="1_dedup", records=len(record_ids))
-                    res = await self._run_stage("s02_dedup", record_ids, chunk_id, engine)
+                    res = await self._run_stage("s02_dedup", record_ids, chunk_id, None)
                     chunk_results[i].stage_results.append(res)
 
         # ── Phase 2, 3, 4, 5: VLM Processing ────────────────────────────

@@ -343,7 +343,71 @@ class ModelDataExportStage(Stage):
             if isinstance(manifest_or_pool, Manifest)
             else manifest_or_pool
         )
-        records = sorted(pool, key=lambda record: record.id)
+        raw_records = sorted(pool, key=lambda record: record.id)
+
+        # BALANCE-PLAN 2026-11-04: Apply per-source export caps and resample weights
+        # from datasets.yaml before the eligibility gate so the balanced pool is
+        # assembled prior to any per-record pair rejection.
+        #
+        # - export_sample_cap (int): hard upper limit on how many records from this
+        #   source are eligible for export. Records are sorted by aesthetic_score DESC
+        #   so the highest-quality records are always preferred when capping.
+        # - resample_weight (int >= 1): each record is replicated this many times in
+        #   the pool. Replication uses a suffix counter on record.id so each exposure
+        #   gets a unique pair_id in the manifest (required by prepare_dataset's dedup
+        #   gate). The source record is never modified in manifest.db.
+        import copy
+        from collections import defaultdict
+
+        source_specs = getattr(config, "datasets", {})
+        # Group by source_dataset, apply cap (ranked by aesthetic_score DESC)
+        by_source: dict[str, list[ManifestRecord]] = defaultdict(list)
+        for rec in raw_records:
+            by_source[rec.source_dataset].append(rec)
+
+        balanced_pool: list[ManifestRecord] = []
+        balance_log: dict[str, dict[str, Any]] = {}
+        for ds_key, ds_recs in by_source.items():
+            spec = source_specs.get(ds_key)
+            cap = getattr(spec, "export_sample_cap", None) if spec else None
+            weight = getattr(spec, "resample_weight", 1) if spec else 1
+            try:
+                weight = int(weight) if weight else 1
+            except (TypeError, ValueError):
+                weight = 1
+            weight = max(1, weight)
+
+            # Apply export_sample_cap: rank by aesthetic_score DESC
+            if cap and len(ds_recs) > cap:
+                ds_recs = sorted(
+                    ds_recs,
+                    key=lambda r: float(r.aesthetic_score or 0.0),
+                    reverse=True,
+                )[:cap]
+
+            # Apply resample_weight: duplicate records with suffixed IDs
+            resampled: list[ManifestRecord] = []
+            for rec in ds_recs:
+                for rep in range(weight):
+                    if rep == 0:
+                        resampled.append(rec)
+                    else:
+                        # Shallow copy with a modified id so pair manifest gets a
+                        # unique entry per replication — avoids duplicate pair_id
+                        # rejection in prepare_qwen_pairs_from_manifest.
+                        dup = copy.copy(rec)
+                        dup.id = f"{rec.id}_rep{rep}"
+                        resampled.append(dup)
+            balanced_pool.extend(resampled)
+            balance_log[ds_key] = {
+                "raw": len(list(by_source[ds_key])),
+                "after_cap": len(ds_recs),
+                "resample_weight": weight,
+                "effective_exposures": len(resampled),
+            }
+
+        log.info("balance_plan_applied", balance_log=balance_log)
+        records = sorted(balanced_pool, key=lambda record: record.id)
         entries: list[dict[str, Any]] = []
         exclusions: list[dict[str, str]] = []
 
@@ -460,16 +524,17 @@ class ModelDataExportStage(Stage):
             reason = exclusion["reason"]
             reason_counts[reason] = reason_counts.get(reason, 0) + 1
         renderer_available = any(
-            (rec.encoding_paths or {}).get("condition_image") for rec in records
+            (rec.encoding_paths or {}).get("condition_image") for rec in balanced_pool
         )
         summary = {
-            "records_considered": len(records),
+            "records_considered": len(balanced_pool),
             "pairs_exported": len(entries),
             "conditions_linked": len(entries),
             "targets_linked": len(entries),
             "excluded_records": len(exclusions),
             "exclusions_by_reason": reason_counts,
             "source_disjoint": source_disjoint,
+            "balance_plan": balance_log,
             "condition_renderer": {
                 "available": renderer_available,
                 "artifact_key": "encoding_paths.condition_image",
@@ -546,14 +611,28 @@ class ModelDataExportStage(Stage):
             return "scrubbed_target_invalid"
 
         is_instruction_edit = source_spec is not None and source_spec.category == "instruction_image_editing"
-        if not is_instruction_edit:
+        # UPGRADE (balance-plan 2026-11-04): Graphic design sources (crello, pku_poster,
+        # abo_ecommerce) intentionally produce flat banner/poster layouts where S6 structure
+        # extraction assigns layout_type="freeform" or returns no UI element tree — because
+        # these are compositional graphic-design artworks, not interactive UI screens.
+        # For these sources the condition_image is the wireframe sketch synthesized from
+        # their layer geometry (Crello layer bbox export) or the original source image used
+        # as a style-condition (PKU Poster anchor), not an interactive UI element tree.
+        # We allow them through the structure gate if a condition_image artifact already
+        # exists in encoding_paths — the renderer is the authority, not the structure schema.
+        _GRAPHIC_DESIGN_SOURCES = frozenset(["crello", "pku_poster", "abo_ecommerce"])
+        is_graphic_design = (
+            source_spec is not None
+            and rec.source_dataset in _GRAPHIC_DESIGN_SOURCES
+        )
+        if not is_instruction_edit and not is_graphic_design:
             structure = rec.structure_output
             if not isinstance(structure, dict):
                 return "structure_output_missing"
-            # A valid empty/freeform structure is intentionally the representation
-            # used for general visual records.  It cannot deterministically produce
-            # a UI wireframe condition.
-            if structure.get("layout_type") == "freeform" or not structure.get("elements"):
+            # Allow OCR-backed condition images on freeform layouts if condition_image was synthesized cleanly
+            has_ocr_regions = isinstance(rec.ocr_output, dict) and bool(rec.ocr_output.get("text_regions"))
+            has_cond = bool((rec.encoding_paths or {}).get("condition_image"))
+            if (structure.get("layout_type") == "freeform" or not structure.get("elements")) and not (has_ocr_regions and has_cond):
                 return "structure_not_suitable_for_condition"
             try:
                 from data_forge.data.schema_validator import SchemaValidator
@@ -563,6 +642,9 @@ class ModelDataExportStage(Stage):
                 return "structure_schema_unavailable"
             if not valid:
                 return "structure_output_invalid"
+        elif not is_instruction_edit and is_graphic_design:
+            # Graphic design records bypass the strict UI-tree structure gate and validate via condition_image below.
+            pass
 
         condition_rel = (rec.encoding_paths or {}).get("condition_image")
         if not condition_rel:

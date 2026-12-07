@@ -17,6 +17,7 @@ import sys
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -78,7 +79,7 @@ class ModelEngine:
                     self._client = httpx.AsyncClient(
                         base_url=f"{base_url}/v1",
                         headers={"Authorization": f"Bearer {server_cfg.api_key}"},
-                        timeout=httpx.Timeout(300.0, connect=10.0),
+                        timeout=httpx.Timeout(1800.0, connect=30.0),
                         limits=httpx.Limits(max_connections=1024, max_keepalive_connections=512, keepalive_expiry=120.0),
                     )
                     self._current_model = model_key
@@ -97,7 +98,8 @@ class ModelEngine:
                     str(native_srv),
                     "--model", model_spec.model_id,
                     "--port", str(server_cfg.port),
-                    "--fast",
+                    "--load-weights",
+                    "--batch-size", "256",
                 ]
             else:
                 raise VLLMServerError("vLLM is not installed. Please install the GPU extra.")
@@ -184,7 +186,7 @@ class ModelEngine:
         self._client = httpx.AsyncClient(
             base_url=f"{base_url}/v1",
             headers={"Authorization": f"Bearer {server_cfg.api_key}"},
-            timeout=httpx.Timeout(300.0, connect=10.0),
+            timeout=httpx.Timeout(1800.0, connect=30.0),
             limits=httpx.Limits(max_connections=1024, max_keepalive_connections=512, keepalive_expiry=120.0),
         )
 
@@ -424,12 +426,21 @@ class ModelEngine:
                     try:
                         from diffusers import AutoencoderKL
 
-                        model = AutoencoderKL.from_pretrained(
-                            spec.model_id,
-                            subfolder="vae",
-                            torch_dtype=dtype,
-                            revision=spec.revision,
-                        ).to(target_device).eval()
+                        try:
+                            model = AutoencoderKL.from_pretrained(
+                                spec.model_id,
+                                subfolder="vae",
+                                torch_dtype=dtype,
+                                revision=spec.revision,
+                                local_files_only=True,
+                            ).to(target_device).eval()
+                        except Exception:
+                            model = AutoencoderKL.from_pretrained(
+                                spec.model_id,
+                                subfolder="vae",
+                                torch_dtype=dtype,
+                                revision=spec.revision,
+                            ).to(target_device).eval()
                     except Exception as e:
                         raise RuntimeError(
                             f"Failed to load real VAE {spec.model_id}@{spec.revision}: {e}"

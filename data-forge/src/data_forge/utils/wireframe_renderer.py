@@ -369,10 +369,13 @@ def synthesize_record_wireframe(rec: Any, config: Any, output_path: Path | None 
         return None
 
     structure = getattr(rec, "structure_output", None)
-    if not isinstance(structure, dict) or not structure.get("elements"):
-        return None
-
     ocr_output = getattr(rec, "ocr_output", None)
+    has_elements = isinstance(structure, dict) and bool(structure.get("elements"))
+    has_ocr = isinstance(ocr_output, dict) and bool(ocr_output.get("text_regions"))
+    if not has_elements and not has_ocr:
+        return None
+    if not isinstance(structure, dict):
+        structure = {"elements": [], "layout_type": "freeform", "hierarchy_depth": 0, "background_style": "solid_light"}
 
     layout = structure_to_layout_ir(
         structure=structure,

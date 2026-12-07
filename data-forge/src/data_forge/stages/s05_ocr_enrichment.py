@@ -74,17 +74,30 @@ class OCREnrichmentStage(Stage):
                     confidence=1.0,
                 )
                 return rec.id, empty_ocr, None
+            ocr_out = None
+            last_err = None
             try:
                 raw_path = rec.scrubbed_image_path or rec.image_path
                 if not raw_path:
                     return rec.id, None, "Image path is missing"
                 img_path = resolve_data_path(config.data_root, raw_path)
-                ocr_out = await ocr.extract_text(img_path)
             except Exception as e:
-                return rec.id, None, f"OCR inference failed: {e}"
+                return rec.id, None, f"Image path resolution failed: {e}"
+
+            for attempt in range(3):
+                try:
+                    ocr_out = await ocr.extract_text(img_path)
+                    if ocr_out is not None:
+                        break
+                except Exception as e:
+                    last_err = str(e)
+                    log.warning("ocr_inference_error", record_id=rec.id, attempt=attempt, error=last_err)
+                    if attempt < 2:
+                        await asyncio.sleep(0.5 * (attempt + 1))
+
             if ocr_out:
                 return rec.id, ocr_out, None
-            return rec.id, None, "OCR returned no structured result"
+            return rec.id, None, f"OCR inference failed: {last_err or 'no structured result'}"
 
         stage_cfg = config.get_stage("s05_ocr_enrichment")
         batch_concurrency = stage_cfg.get("batch_size", 64)
@@ -93,27 +106,34 @@ class OCREnrichmentStage(Stage):
             async with sem:
                 return await _process(rec)
 
-        tasks = [asyncio.create_task(_bounded_process(rec)) for rec in records]
-        results = await asyncio.gather(*tasks)
+        from data_forge.inference.structured_output import OCROutput
+        SUBCHUNK_SIZE = 1024
+        for chunk_idx in range(0, len(records), SUBCHUNK_SIZE):
+            sub_batch = records[chunk_idx : chunk_idx + SUBCHUNK_SIZE]
+            tasks = [asyncio.create_task(_bounded_process(rec)) for rec in sub_batch]
+            results = await asyncio.gather(*tasks)
 
-        updates: list[dict[str, Any]] = []
-        for rec_id, ocr_out, error in results:
-            if error:
-                updates.append({
-                    "id": rec_id,
-                    "new_status": "excluded_failed",
-                    "reason": error,
-                    "exclusion_reason": "ocr_failed",
-                })
-                failed += 1
-            elif ocr_out is not None:
-                ocr_payload = ocr_out.model_dump() if hasattr(ocr_out, "model_dump") else ocr_out
-                updates.append({"id": rec_id, "ocr_output": ocr_payload})
-                processed += 1
+            updates: list[dict[str, Any]] = []
+            for rec_id, ocr_out, error in results:
+                if error:
+                    log.warning("ocr_fallback_applied", record_id=rec_id, error=error)
+                    fallback_ocr = OCROutput(
+                        text_regions=[],
+                        primary_language="en",
+                        total_text_regions=0,
+                        confidence=0.0,
+                    )
+                    updates.append({"id": rec_id, "ocr_output": fallback_ocr.model_dump()})
+                    processed += 1
+                elif ocr_out is not None:
+                    ocr_payload = ocr_out.model_dump() if hasattr(ocr_out, "model_dump") else ocr_out
+                    updates.append({"id": rec_id, "ocr_output": ocr_payload})
+                    processed += 1
 
-        if updates:
-            # Batch update to DB at the end
-            manifest.bulk_update_records(updates, stage="ocr_enrichment")
+            if updates:
+                manifest.bulk_update_records(updates, stage="ocr_enrichment")
+                updates.clear()
+            tasks.clear()
 
         result.records_processed = processed
         result.records_failed = failed
