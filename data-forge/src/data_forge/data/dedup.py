@@ -368,28 +368,105 @@ class DedupEngine:
         log.info("dedup_engine_cleaned_up")
 
     @staticmethod
+    def _load_rgb_image(p: Path) -> Any:
+        """Open an image, apply EXIF orientation, and composite alpha onto a white RGB canvas."""
+        from PIL import Image, ImageOps
+
+        with Image.open(p) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            img.load()
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                composite = Image.alpha_composite(white_bg, rgba)
+                rgba.close()
+                white_bg.close()
+                return composite.convert("RGB")
+            return img.convert("RGB")
+
+    @staticmethod
     def _preprocess_single_image(args: tuple[int, Path]) -> tuple[int, Any, str | None]:
         """Worker function for concurrent image decompression and alpha compositing on multi-core CPU."""
-        from PIL import Image, ImageOps
+        from PIL import Image
+
         orig_idx, p = args
         try:
-            with Image.open(p) as raw_img:
-                img = ImageOps.exif_transpose(raw_img)
-                img.load()
-                # Downscale massive web captures to save memory during batch processing
-                if img.width > 1024 or img.height > 1024:
-                    img.thumbnail((768, 768), Image.Resampling.BILINEAR)
-
-                # Cleanly composite transparency onto white canvas to prevent UI icons from blacking out
-                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                    rgba = img.convert("RGBA")
-                    white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                    composite = Image.alpha_composite(white_bg, rgba)
-                    return orig_idx, composite.convert("RGB"), None
-                else:
-                    return orig_idx, img.convert("RGB"), None
+            rgb = DedupEngine._load_rgb_image(p)
+            # Downscale massive web captures for fallback PIL processors
+            if rgb.width > 1024 or rgb.height > 1024:
+                rgb.thumbnail((768, 768), Image.Resampling.BILINEAR)
+            return orig_idx, rgb, None
         except Exception as e:
             return orig_idx, None, str(e)
+
+    @staticmethod
+    def _extract_fast_clip_ip(clip_processor: Any) -> Any | None:
+        """Return underlying CLIP image processor if it supports fast uint8 tensor resize/crop."""
+        ip = getattr(clip_processor, "image_processor", clip_processor)
+        if (
+            ip is None
+            or not callable(getattr(ip, "resize", None))
+            or not callable(getattr(ip, "center_crop", None))
+            or not isinstance(getattr(ip, "image_mean", None), (list, tuple))
+            or not isinstance(getattr(ip, "image_std", None), (list, tuple))
+            or not isinstance(getattr(ip, "rescale_factor", None), (int, float))
+            or not bool(getattr(ip, "do_rescale", True))
+            or not bool(getattr(ip, "do_normalize", True))
+            or not bool(getattr(ip, "do_center_crop", True))
+            or getattr(ip, "size", None) is None
+            or getattr(ip, "crop_size", None) is None
+        ):
+            return None
+        try:
+            import torch
+
+            probe = torch.zeros((3, 16, 16), dtype=torch.uint8)
+            resized = ip.resize(probe, size=ip.size, resample=getattr(ip, "resample", None))
+            cropped = ip.center_crop(resized, size=ip.crop_size)
+            if (
+                not isinstance(cropped, torch.Tensor)
+                or cropped.dtype != torch.uint8
+                or cropped.ndim != 3
+            ):
+                return None
+        except Exception:
+            return None
+        return ip
+
+    @staticmethod
+    def _preprocess_clip_fast_worker(args: tuple[int, Path, Any]) -> tuple[int, Any, str | None]:
+        """Parallel worker: decode + alpha composite -> exact Torchvision CLIP uint8 CHW crop."""
+        import torch
+
+        orig_idx, p, ip = args
+        try:
+            rgb = DedupEngine._load_rgb_image(p)
+            try:
+                t = torch.from_numpy(np.array(rgb, copy=True)).permute(2, 0, 1)
+            finally:
+                rgb.close()
+            t = ip.resize(t, size=ip.size, resample=getattr(ip, "resample", None))
+            t = ip.center_crop(t, size=ip.crop_size)
+            return orig_idx, t.contiguous(), None
+        except Exception as e:
+            return orig_idx, None, str(e)
+
+    @staticmethod
+    def _finalize_clip_outputs(outputs: Any, target_device: str) -> Any:
+        """Extract normalized float32 numpy embeddings from HF or mock CLIP feature outputs."""
+        import torch
+
+        if isinstance(outputs, torch.Tensor):
+            feats = outputs
+        elif hasattr(outputs, "image_embeds"):
+            feats = outputs.image_embeds
+        elif hasattr(outputs, "pooler_output"):
+            feats = outputs.pooler_output
+        else:
+            feats = torch.as_tensor(outputs, device=target_device)
+
+        feats = feats / feats.norm(p=2, dim=-1, keepdim=True).clamp(min=1e-8)
+        return feats.detach().cpu().numpy().astype(np.float32)
 
     @staticmethod
     def generate_embeddings(
@@ -399,13 +476,12 @@ class DedupEngine:
         batch_size: int = 256,
         device: str | None = None,
     ) -> tuple[np.ndarray, list[int], list[int]]:
-        """Generate CLIP embeddings optimized for Intel i9 CPU and NVIDIA RTX A6000 GPU.
+        """Generate CLIP embeddings with multi-core CPU crop/resize and double-buffered GPU execution.
 
         Architecture Optimizations:
-        1. Intel i9: ThreadPoolExecutor parallel image decompression and alpha-compositing across CPU cores.
-        2. RTX A6000 (Ampere): TF32 enabled, FP16 inference, asynchronous non-blocking DMA transfer.
-        3. Tensor Core L2 normalization: Direct on-GPU normalization before host transfer.
-        4. Memory Safety: Resilient attribute introspection, zero unmanaged GPU allocations.
+        1. Parallel CPU workers run decode, alpha-composite, exact Torchvision BICUBIC resize and crop.
+        2. Background prefetch queue double-buffers pinned uint8 tensors while GPU executes forward pass.
+        3. GPU Tensor Cores handle FP32 rescale/normalize + FP16 ViT inference + L2 normalization.
 
         Returns:
             embeddings: (M, D) float32 numpy array, L2-normalized.
@@ -414,6 +490,8 @@ class DedupEngine:
         """
         import concurrent.futures
         import os
+        import queue
+        import threading
         import torch
 
         # Device and dtype detection
@@ -427,7 +505,7 @@ class DedupEngine:
         is_cuda = target_device.startswith("cuda")
         model_dtype = getattr(clip_model, "dtype", torch.float16 if is_cuda else torch.float32)
 
-        # Optimize Ampere RTX A6000 Tensor Cores (TF32 precision & cuDNN benchmark)
+        # Optimize GPU Tensor Cores (TF32 precision & cuDNN benchmark)
         if is_cuda and torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
@@ -439,78 +517,186 @@ class DedupEngine:
 
         max_workers = min(32, max(4, os.cpu_count() or 4))
 
-        # Utilize i9 physical/logical cores for parallel I/O and PIL decoding
         # Adapt batch size on CPU to prevent L3 cache thrashing and memory paging
         actual_batch_size = min(32, batch_size) if not is_cuda else batch_size
+        fast_ip = DedupEngine._extract_fast_clip_ip(clip_processor)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for batch_start in range(0, len(image_paths), actual_batch_size):
-                batch_slice = image_paths[batch_start : batch_start + actual_batch_size]
-                indexed_slice = [(batch_start + offset, p) for offset, p in enumerate(batch_slice)]
+        if fast_ip is not None:
+            rescale_f = float(fast_ip.rescale_factor)
+            mean_t = torch.tensor(
+                fast_ip.image_mean, device=target_device, dtype=torch.float32
+            ).view(1, 3, 1, 1)
+            std_t = torch.tensor(
+                fast_ip.image_std, device=target_device, dtype=torch.float32
+            ).view(1, 3, 1, 1)
 
-                batch_images: list[Any] = []
-                batch_valid_idx: list[int] = []
+            prefetch_q: queue.Queue[Any] = queue.Queue(maxsize=2)
+            stop_event = threading.Event()
 
-                # Parallel image decompression across CPU cores
-                results = list(executor.map(DedupEngine._preprocess_single_image, indexed_slice))
+            def _put_with_stop(item: Any) -> bool:
+                while not stop_event.is_set():
+                    try:
+                        prefetch_q.put(item, timeout=0.5)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
 
-                for orig_idx, img, err in results:
-                    if img is not None:
-                        batch_images.append(img)
-                        batch_valid_idx.append(orig_idx)
-                    else:
+            def _producer() -> None:
+                try:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        for batch_start in range(0, len(image_paths), actual_batch_size):
+                            if stop_event.is_set():
+                                break
+                            batch_slice = image_paths[batch_start : batch_start + actual_batch_size]
+                            indexed_slice = [
+                                (batch_start + offset, p, fast_ip)
+                                for offset, p in enumerate(batch_slice)
+                            ]
+                            results = list(
+                                executor.map(DedupEngine._preprocess_clip_fast_worker, indexed_slice)
+                            )
+
+                            batch_tensors: list[Any] = []
+                            batch_valid_idx: list[int] = []
+                            batch_failed: list[tuple[int, str | None]] = []
+                            for orig_idx, tensor_chw, err in results:
+                                if tensor_chw is not None:
+                                    batch_tensors.append(tensor_chw)
+                                    batch_valid_idx.append(orig_idx)
+                                else:
+                                    batch_failed.append((orig_idx, err))
+
+                            stacked_u8 = None
+                            if batch_tensors:
+                                stacked_u8 = torch.stack(batch_tensors, dim=0)
+                                del batch_tensors
+                                if is_cuda:
+                                    stacked_u8 = stacked_u8.pin_memory()
+
+                            if not _put_with_stop(
+                                ("batch", batch_start, stacked_u8, batch_valid_idx, batch_failed)
+                            ):
+                                break
+                except Exception as exc:
+                    _put_with_stop(("error", exc))
+                finally:
+                    while True:
+                        try:
+                            prefetch_q.put(None, timeout=0.5)
+                            break
+                        except queue.Full:
+                            if stop_event.is_set():
+                                try:
+                                    prefetch_q.get_nowait()
+                                except queue.Empty:
+                                    pass
+
+            prod_thread = threading.Thread(
+                target=_producer, name="clip-prefetch", daemon=True
+            )
+            prod_thread.start()
+            try:
+                while True:
+                    item = prefetch_q.get()
+                    if item is None:
+                        break
+                    if item[0] == "error":
+                        raise item[1]
+
+                    _, batch_start, stacked_u8, batch_valid_idx, batch_failed = item
+                    for orig_idx, err in batch_failed:
                         log.warning("image_load_failed", path=str(image_paths[orig_idx]), error=err)
                         failed_indices.append(orig_idx)
 
-                if not batch_images:
-                    continue
+                    if stacked_u8 is None:
+                        continue
 
-                inputs = clip_processor(images=batch_images, return_tensors="pt", padding=True)
-                inputs = {
-                    k: v.to(
-                        device=target_device,
-                        dtype=model_dtype if v.is_floating_point() else v.dtype,
-                        non_blocking=True,
+                    gpu_u8 = stacked_u8.to(device=target_device, non_blocking=is_cuda)
+                    del stacked_u8
+
+                    with torch.inference_mode():
+                        pv = (gpu_u8.to(dtype=torch.float32) * rescale_f - mean_t) / std_t
+                        del gpu_u8
+                        if model_dtype != torch.float32:
+                            pv = pv.to(dtype=model_dtype)
+                        if is_cuda:
+                            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                                outputs = clip_model.get_image_features(pixel_values=pv)
+                        else:
+                            outputs = clip_model.get_image_features(pixel_values=pv)
+
+                        embeddings = DedupEngine._finalize_clip_outputs(outputs, target_device)
+                        all_embeddings.append(embeddings)
+                        valid_indices.extend(batch_valid_idx)
+                    del pv, outputs
+
+                    log.info(
+                        "embeddings_batch_progress",
+                        processed=min(batch_start + len(batch_valid_idx), len(image_paths)),
+                        total=len(image_paths),
                     )
-                    for k, v in inputs.items()
-                }
+            finally:
+                stop_event.set()
+                prod_thread.join(timeout=5.0)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                for batch_start in range(0, len(image_paths), actual_batch_size):
+                    batch_slice = image_paths[batch_start : batch_start + actual_batch_size]
+                    indexed_slice = [(batch_start + offset, p) for offset, p in enumerate(batch_slice)]
 
-                with torch.inference_mode():
-                    if is_cuda:
-                        with torch.autocast(device_type="cuda", dtype=torch.float16):
+                    batch_images: list[Any] = []
+                    batch_valid_idx: list[int] = []
+
+                    # Parallel image decompression across CPU cores
+                    results = list(executor.map(DedupEngine._preprocess_single_image, indexed_slice))
+
+                    for orig_idx, img, err in results:
+                        if img is not None:
+                            batch_images.append(img)
+                            batch_valid_idx.append(orig_idx)
+                        else:
+                            log.warning("image_load_failed", path=str(image_paths[orig_idx]), error=err)
+                            failed_indices.append(orig_idx)
+
+                    if not batch_images:
+                        continue
+
+                    inputs = clip_processor(images=batch_images, return_tensors="pt", padding=True)
+                    inputs = {
+                        k: v.to(
+                            device=target_device,
+                            dtype=model_dtype if v.is_floating_point() else v.dtype,
+                            non_blocking=True,
+                        )
+                        for k, v in inputs.items()
+                    }
+
+                    with torch.inference_mode():
+                        if is_cuda:
+                            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                                outputs = clip_model.get_image_features(**inputs)
+                        else:
                             outputs = clip_model.get_image_features(**inputs)
-                    else:
-                        outputs = clip_model.get_image_features(**inputs)
 
-                    if isinstance(outputs, torch.Tensor):
-                        feats = outputs
-                    elif hasattr(outputs, "image_embeds"):
-                        feats = outputs.image_embeds
-                    elif hasattr(outputs, "pooler_output"):
-                        feats = outputs.pooler_output
-                    else:
-                        feats = torch.as_tensor(outputs, device=target_device)
+                        embeddings = DedupEngine._finalize_clip_outputs(outputs, target_device)
+                        all_embeddings.append(embeddings)
+                        valid_indices.extend(batch_valid_idx)
 
-                    feats = feats / feats.norm(p=2, dim=-1, keepdim=True).clamp(min=1e-8)
-                    embeddings = feats.detach().cpu().numpy().astype(np.float32)
-                    all_embeddings.append(embeddings)
-                    valid_indices.extend(batch_valid_idx)
+                    for img in batch_images:
+                        if hasattr(img, "close"):
+                            try:
+                                img.close()
+                            except Exception:
+                                pass
+                    batch_images.clear()
+                    del inputs, outputs
 
-                for img in batch_images:
-                    if hasattr(img, "close"):
-                        try:
-                            img.close()
-                        except Exception:
-                            pass
-                batch_images.clear()
-                del inputs
-                del feats
-
-                log.info(
-                    "embeddings_batch_progress",
-                    processed=min(batch_start + len(batch_valid_idx), len(image_paths)),
-                    total=len(image_paths),
-                )
+                    log.info(
+                        "embeddings_batch_progress",
+                        processed=min(batch_start + len(batch_valid_idx), len(image_paths)),
+                        total=len(image_paths),
+                    )
 
         if not all_embeddings:
             cfg_obj = getattr(clip_model, "config", None)

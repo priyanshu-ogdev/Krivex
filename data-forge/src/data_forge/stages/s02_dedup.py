@@ -350,7 +350,8 @@ class DedupStage(Stage):
         exact_duplicate_updates: list[dict[str, Any]] = []
 
         if stage_cfg.get("exact_hash_dedup", True):
-            # 1. Fill missing content_hash_sha256 and perceptual_hash if file exists
+            # 1. Fill missing content_hash_sha256 (and perceptual_hash only when enabled)
+            compute_phash = bool(stage_cfg.get("phash_dedup", False))
             hashes_to_query: list[str] = []
             computed_hashes: list[tuple[str, str, str | None]] = []
             
@@ -358,14 +359,15 @@ class DedupStage(Stage):
                 sha = rec.content_hash_sha256
                 phash = rec.perceptual_hash
                 err = None
-                if (not sha or not phash) and rec.image_path:
+                need_phash = compute_phash and not phash
+                if (not sha or need_phash) and rec.image_path:
                     p = Path(rec.image_path)
                     img_path = p if p.is_absolute() else (config.data_root / rec.image_path)
                     if img_path.is_file():
                         try:
                             if not sha:
                                 sha = sha256_file(img_path)
-                            if not phash:
+                            if need_phash:
                                 phash = perceptual_hash(img_path)
                         except Exception as e:
                             err = e

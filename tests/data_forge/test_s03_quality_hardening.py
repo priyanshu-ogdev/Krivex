@@ -611,3 +611,92 @@ async def test_s01_5_uicrit_skips_when_disabled_in_registry(tmp_path: Path) -> N
     assert res.records_processed == 0
     assert res.records_failed == 0
     manifest.close()
+
+
+def test_fast_clip_prefetch_matches_reference_processor(tmp_path: Path) -> None:
+    """Fast uint8 Torchvision worker + normalize must match CLIPImageProcessor numerics & keep mock fallback."""
+    import numpy as np
+    import torch
+    import torchvision.transforms.v2.functional as tvF
+    from data_forge.data.dedup import DedupEngine
+
+    # 1. Mock objects and custom processors must safely fall back
+    assert DedupEngine._extract_fast_clip_ip(MagicMock()) is None
+
+    # 2. Fake CLIPImageProcessor matching HuggingFace Torchvision API
+    class _FastIP:
+        size = {"shortest_edge": 64}
+        crop_size = {"height": 64, "width": 64}
+        resample = 3  # BICUBIC
+        rescale_factor = 1.0 / 255.0
+        image_mean = (0.48145466, 0.4578275, 0.40821073)
+        image_std = (0.26862954, 0.26130258, 0.27577711)
+        do_rescale = True
+        do_normalize = True
+        do_center_crop = True
+
+        def resize(self, image, size, resample=None):
+            _, h, w = image.shape
+            se = size["shortest_edge"]
+            nw, nh = (se, int(se * h / w)) if w <= h else (int(se * w / h), se)
+            return tvF.resize(image, [nh, nw], interpolation=tvF.InterpolationMode.BICUBIC, antialias=True)
+
+        def center_crop(self, image, size):
+            _, h, w = image.shape
+            ch, cw = size["height"], size["width"]
+            return tvF.crop(image, (h - ch) // 2, (w - cw) // 2, ch, cw)
+
+        def __call__(self, images, return_tensors="pt", padding=True):
+            mean_t = torch.tensor(self.image_mean, dtype=torch.float32).view(3, 1, 1)
+            std_t = torch.tensor(self.image_std, dtype=torch.float32).view(3, 1, 1)
+            out = []
+            for im in images:
+                t = torch.from_numpy(np.array(im, copy=True)).permute(2, 0, 1)
+                t = self.center_crop(self.resize(t, self.size, self.resample), self.crop_size)
+                out.append((t.float() * self.rescale_factor - mean_t) / std_t)
+            return {"pixel_values": torch.stack(out)}
+
+    class _WrapperProc:
+        image_processor = _FastIP()
+
+    class _EchoProjClip:
+        device = "cpu"
+        dtype = torch.float32
+
+        def get_image_features(self, **kwargs):
+            pv = kwargs["pixel_values"]
+            # Flatten spatially downsampled 4x4 grid so geometric alignment differences show up loudly
+            pooled = torch.nn.functional.adaptive_avg_pool2d(pv, (4, 4)).flatten(1)
+            return pooled
+
+    # Non-square RGBA transparent image + opaque wide image + corrupt file
+    rgba_p = tmp_path / "alpha_tall.png"
+    rgba = Image.new("RGBA", (80, 140), (0, 0, 0, 0))
+    for y in range(20, 120):
+        for x in range(10, 70):
+            rgba.putpixel((x, y), (30, 160, 220, 255))
+    rgba.save(rgba_p)
+
+    wide_p = tmp_path / "wide.png"
+    wide = Image.new("RGB", (190, 90), (200, 80, 40))
+    wide.save(wide_p)
+
+    bad_p = tmp_path / "corrupt.png"
+    bad_p.write_bytes(b"not-a-png")
+
+    proc = _WrapperProc()
+    model = _EchoProjClip()
+    assert DedupEngine._extract_fast_clip_ip(proc) is proc.image_processor
+
+    fast_emb, valid_idx, failed_idx = DedupEngine.generate_embeddings(
+        [rgba_p, bad_p, wide_p], model, proc, batch_size=2, device="cpu"
+    )
+    assert valid_idx == [0, 2]
+    assert failed_idx == [1]
+
+    # Reference sequential execution on composited RGB images
+    ref_imgs = [DedupEngine._load_rgb_image(rgba_p), DedupEngine._load_rgb_image(wide_p)]
+    ref_pv = proc.image_processor(images=ref_imgs)["pixel_values"]
+    ref_feats = model.get_image_features(pixel_values=ref_pv)
+    ref_feats = (ref_feats / ref_feats.norm(p=2, dim=-1, keepdim=True)).numpy()
+    np.testing.assert_allclose(fast_emb, ref_feats, atol=1e-6)
