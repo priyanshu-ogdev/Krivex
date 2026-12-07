@@ -990,7 +990,7 @@ datasets:
     repo_id: Writer/omniact
     revision: 5e4bcb26745afc8d58ba9519ea9c9fb832386d26
     category: desktop_ui
-    expected_record_count: 6788
+    expected_record_count: 101
     training_eligible: true
     synthetic: false
     synthetic_status: real
@@ -1001,16 +1001,16 @@ datasets:
     license_url: https://opensource.org/licenses/MIT
     license_status: verified
     license_notes: MIT (confirmed in repo metadata and README). Real Windows, macOS Retina (2880x1800), and Linux (1920x1080) desktop application screens; filtered strictly to train.json.
-    note: Fills the Desktop App / Native OS UI pillar gap without GPT-4o derivative annotations; Stage 2 dedup collapses sequential task frames.
+    note: Fills the Desktop App / Native OS UI pillar gap without GPT-4o derivative annotations; Stage 2 dedup collapses sequential task frames (101 unique train desktop screens in data.zip).
     export_sample_cap: 4000
-    resample_weight: 1
+    resample_weight: 2
     fetch_config:
       file_patterns:
       - data.zip
       - train.json
       include_manifest_json: train.json
       manifest_image_key: image
-      sample_size: 6788
+      sample_size: 101
   os_atlas_desktop:
     enabled: true
     display_name: OS-Atlas Desktop Domain (macOS & Linux Native UIs)
@@ -1018,7 +1018,7 @@ datasets:
     repo_id: OS-Copilot/OS-Atlas-data
     revision: e3a4c90c5f6129c25efdaa0671b08a11f7cb8f3f
     category: desktop_ui
-    expected_record_count: 2500
+    expected_record_count: 615
     training_eligible: true
     synthetic: false
     synthetic_status: real
@@ -1041,7 +1041,7 @@ datasets:
       - _sub1
       - _sub2
       - _sub3
-      sample_size: 2500
+      sample_size: 615
 watcher_scan_targets:
 - query: UI design dataset
   platforms:
