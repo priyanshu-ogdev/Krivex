@@ -85,12 +85,11 @@ class StructureStage(Stage):
                 log.info("source_structure_not_canonical", record_id=rec.id, errors=source_errors[:2])
 
             if img_path is None or not img_path.is_file() or engine is None:
-                log.warning("structure_missing_image_or_engine_fallback_applied", record_id=rec.id)
                 return {
                     "id": rec.id,
-                    "status": "structured",
-                    "out": _build_fallback(),
-                    "fallback_applied": True,
+                    "status": "excluded_failed",
+                    "reason": "Structure image missing or engine unavailable",
+                    "exclusion_reason": "image_missing" if (img_path is None or not img_path.is_file()) else "inference_failed",
                 }
 
             # Bypass UI extraction for non-UI general visual datasets (e.g. pd12m, cc12m)
@@ -122,12 +121,11 @@ class StructureStage(Stage):
                     structure_out = None
 
             if structure_out is None:
-                log.warning("structure_extraction_fallback_applied", record_id=rec.id)
                 return {
                     "id": rec.id,
-                    "status": "structured",
-                    "out": _build_fallback(),
-                    "fallback_applied": True,
+                    "status": "excluded_failed",
+                    "reason": "Structure extraction failed after retries or invalid schema",
+                    "exclusion_reason": "structure_extraction_failed",
                 }
             else:
                 return {

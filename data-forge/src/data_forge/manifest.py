@@ -671,6 +671,7 @@ class Manifest:
                 _json_dumps(rec.get("source_provenance")),
                 _json_dumps(rec.get("source_metadata")),
                 _json_dumps(rec.get("source_structure")),
+                _json_dumps(rec.get("license_output")),
                 now,
                 now,
             )
@@ -684,8 +685,8 @@ class Manifest:
                      file_size_bytes, source_caption, provenance_url, source_revision,
                      source_record_id, source_group_id, group_id, canonical_id,
                      source_provenance_json, source_metadata_json, source_structure_json,
-                     created_at, updated_at)
-                   VALUES (?, ?, ?, 'fetched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     license_output_json, created_at, updated_at)
+                   VALUES (?, ?, ?, 'fetched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 batch_data,
             )
         inserted = len(batch_data)

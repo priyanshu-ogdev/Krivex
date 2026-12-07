@@ -116,15 +116,14 @@ class OCREnrichmentStage(Stage):
             updates: list[dict[str, Any]] = []
             for rec_id, ocr_out, error in results:
                 if error:
-                    log.warning("ocr_fallback_applied", record_id=rec_id, error=error)
-                    fallback_ocr = OCROutput(
-                        text_regions=[],
-                        primary_language="en",
-                        total_text_regions=0,
-                        confidence=0.0,
-                    )
-                    updates.append({"id": rec_id, "ocr_output": fallback_ocr.model_dump()})
-                    processed += 1
+                    log.warning("ocr_extraction_failed", record_id=rec_id, error=error)
+                    updates.append({
+                        "id": rec_id,
+                        "new_status": "excluded_failed",
+                        "reason": error,
+                        "exclusion_reason": "ocr_failed",
+                    })
+                    failed += 1
                 elif ocr_out is not None:
                     ocr_payload = ocr_out.model_dump() if hasattr(ocr_out, "model_dump") else ocr_out
                     updates.append({"id": rec_id, "ocr_output": ocr_payload})

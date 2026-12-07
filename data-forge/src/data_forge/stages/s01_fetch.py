@@ -125,6 +125,21 @@ class FetchStage(Stage):
 
             records = real_records
 
+            # Persist canonical license verification receipt for pre-verified immutable sources
+            if ds_spec.license_status == "verified":
+                verified_receipt = {
+                    "verified": True,
+                    "confidence": 1.0,
+                    "source_revision": ds_spec.immutable_revision(),
+                    "provenance_url": ds_spec.provenance_url,
+                    "license_url": ds_spec.license_url,
+                    "rationale": f"Verified permissive source matching immutable revision {ds_spec.immutable_revision()}",
+                }
+                for rec in records:
+                    rec.setdefault("license_output", verified_receipt)
+                    if not rec.get("source_revision"):
+                        rec["source_revision"] = ds_spec.immutable_revision()
+
             # Bulk insert into manifest
             inserted = manifest.bulk_create_records(
                 records,

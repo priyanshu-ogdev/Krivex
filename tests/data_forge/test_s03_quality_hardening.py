@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from PIL import Image, ImageDraw
@@ -33,6 +33,7 @@ def _make_config(tmp_path: Path) -> PipelineConfig:
         "scrubbed": tmp_path / "scrubbed",
         "manifests": tmp_path / "manifests",
         "logs": tmp_path / "logs",
+        "preference_pairs": tmp_path / "preference_pairs",
     }
     return cfg
 
@@ -238,3 +239,157 @@ def test_fetcher_sanitize_rel_path_handles_query_chars() -> None:
     sanitized = DatasetFetcher._sanitize_rel_path("screenshots/09_alim-ecommerce/img_06_search?q=phone.png")
     assert "?" not in str(sanitized)
     assert sanitized.as_posix() == "screenshots/09_alim-ecommerce/img_06_search_q=phone.png"
+
+
+@pytest.mark.asyncio
+async def test_s01_fetch_populates_license_output_revision_for_verified_sources(tmp_path: Path) -> None:
+    from data_forge.stages.s01_fetch import FetchStage
+
+    cfg = _make_config(tmp_path)
+    rev = "a" * 40
+    spec = DatasetSpec(
+        display_name="Crello",
+        source_type="huggingface",
+        category="graphic_design",
+        repo_id="cyberagent/crello",
+        revision=rev,
+        provenance_url="https://huggingface.co/datasets/cyberagent/crello",
+        license_url="https://cdla.dev/permissive-2-0/",
+        license_status="verified",
+        enabled=True,
+        training_eligible=True,
+    )
+    cfg.datasets = {"crello": spec}
+    img_path = tmp_path / "raw" / "crello" / "crello_0000000.png"
+    img_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (512, 512), (240, 240, 240)).save(img_path)
+
+    manifest = Manifest(cfg.resolved_paths["manifests"] / "manifest.db")
+    fake_rec = {
+        "source_file": "crello_0000000.png",
+        "image_path": str(img_path.relative_to(cfg.data_root)),
+        "content_hash_sha256": "deadbeef" * 8,
+        "image_width": 512,
+        "image_height": 512,
+        "file_size_bytes": img_path.stat().st_size,
+        "source_caption": "Minimalist flyer",
+        "provenance_url": spec.provenance_url,
+        "source_revision": rev,
+    }
+    with patch("data_forge.stages.s01_fetch.DatasetFetcher") as mock_cls:
+        mock_cls.return_value.fetch_dataset = AsyncMock(return_value=[fake_rec])
+        res = await FetchStage().run(manifest, cfg, [], engine=None)
+
+    assert res.records_processed == 1
+    recs = manifest.query_by_dataset("crello")
+    assert len(recs) == 1
+    assert recs[0].license_verified is True
+    assert recs[0].license_output is not None
+    assert recs[0].license_output.get("source_revision") == rev
+    assert recs[0].source_revision == rev
+    manifest.close()
+
+
+@pytest.mark.asyncio
+async def test_fetcher_dispatch_does_not_short_circuit_hf_parquet_or_sanitized(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    fetcher = DatasetFetcher(cfg)
+    raw_dir = tmp_path / "raw" / "seeclick_web"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(raw_dir / "seeclick_web_0000000.png")
+
+    spec_pq = DatasetSpec(
+        display_name="SeeClick",
+        source_type="huggingface",
+        category="web_ui",
+        repo_id="moondream/seeclick",
+        revision="b" * 40,
+        fetch_config={"download_mode": "hf_parquet_images", "sample_size": 100},
+    )
+    with patch.object(fetcher, "_fetch_hf_parquet_images", new=AsyncMock(return_value=[{"source_file": "new.png"}])) as mock_pq:
+        out = await fetcher._dispatch_fetch("seeclick_web", spec_pq, raw_dir)
+    mock_pq.assert_awaited_once()
+    assert out == [{"source_file": "new.png"}]
+
+    raw_san = tmp_path / "raw" / "os_atlas_desktop_windows"
+    raw_san.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(raw_san / "partial.png")
+    spec_san = DatasetSpec(
+        display_name="OS-Atlas Win",
+        source_type="huggingface",
+        category="desktop_ui",
+        repo_id="OS-Copilot/OS-Atlas-data",
+        revision="c" * 40,
+        fetch_config={"download_mode": "hf_sanitized_files", "sample_size": 4500},
+    )
+    with patch.object(fetcher, "_fetch_hf_sanitized_files", new=AsyncMock(return_value=[{"source_file": "win.png"}])) as mock_san:
+        out2 = await fetcher._dispatch_fetch("os_atlas_desktop_windows", spec_san, raw_san)
+    mock_san.assert_awaited_once()
+    assert out2 == [{"source_file": "win.png"}]
+
+
+def test_extract_caption_value_handles_stringified_messages() -> None:
+    from data_forge.data.fetcher import _extract_caption_value
+
+    row = {"json": {"messages": "[{'content': 'Open Keep Notes and edit Grocery list', 'role': 'user'}]"}}
+    assert _extract_caption_value(row, "json.messages") == "Open Keep Notes and edit Grocery list"
+
+
+@pytest.mark.asyncio
+async def test_fetch_hpdv2_ranked_pairs_archive_extraction(tmp_path: Path) -> None:
+    import io
+    import tarfile
+
+    cfg = _make_config(tmp_path)
+    fetcher = DatasetFetcher(cfg)
+
+    cache_dir = tmp_path / "_mock_hf"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    train_json = cache_dir / "train.json"
+    train_json.write_text(
+        json.dumps([
+            {"prompt": "clean dashboard", "human_preference": [1, 0], "image_path": ["00000000.jpg", "00000001.jpg"]},
+            {"prompt": "skip tie", "human_preference": [1, 1], "image_path": ["00000002.jpg", "00000003.jpg"]},
+        ]),
+        encoding="utf-8",
+    )
+
+    tar_path = cache_dir / "train.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        for fname, color in (("00000000.jpg", (20, 40, 60)), ("00000001.jpg", (200, 210, 220))):
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64), color).save(buf, format="JPEG")
+            raw_bytes = buf.getvalue()
+            ti = tarfile.TarInfo(name=f"train/{fname}")
+            ti.size = len(raw_bytes)
+            tf.addfile(ti, io.BytesIO(raw_bytes))
+
+    spec = DatasetSpec(
+        display_name="HPDv2",
+        source_type="huggingface",
+        category="dpo_preference_general",
+        repo_id="ymhao/HPDv2",
+        revision="b" * 40,
+        fetch_config={"download_mode": "hpdv2_ranked_list", "sample_size": 10},
+    )
+
+    def _fake_download(*, repo_id, repo_type, filename, revision, token=None):
+        if filename == "train.json":
+            return str(train_json)
+        if filename == "train.tar.gz":
+            return str(tar_path)
+        raise FileNotFoundError(filename)
+
+    dest = tmp_path / "raw" / "hpdv2"
+    with patch("huggingface_hub.hf_hub_download", side_effect=_fake_download):
+        await fetcher._fetch_hpdv2_ranked_pairs("hpdv2", spec, dest)
+
+    out_dir = cfg.resolved_paths["preference_pairs"] / "hpdv2"
+    meta_files = sorted(out_dir.glob("*.json"))
+    assert len(meta_files) == 1
+    meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+    assert meta["prompt"] == "clean dashboard"
+    assert meta["preferred"] == "a"
+    assert (out_dir / meta["image_a"]).is_file()
+    assert (out_dir / meta["image_b"]).is_file()
+    assert not (dest / "_hpdv2_extracted").exists()

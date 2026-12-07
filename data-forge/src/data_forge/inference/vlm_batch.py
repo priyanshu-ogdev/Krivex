@@ -228,48 +228,24 @@ class VLMUnifiedPassCoordinator:
             _ocr_task(),
         )
 
-        # Validate stage outputs
+        # Validate stage outputs — fail record cleanly instead of fabricating fallback output
         if run_recaption and caption_res is None:
-            if not self.config.strict_vlm_no_fallback:
-                caption_res = CaptionOutput(
-                    caption=f"A clean visual interface viewport displaying {rec.source_dataset} layout assets.",
-                    ui_elements_mentioned=["container", "viewport"],
-                    confidence=0.9,
-                )
-            else:
-                ctx.status = "excluded_failed"
-                ctx.failure_reason = "Caption inference failed"
-                ctx.exclusion_reason = "inference_failed"
-                return ctx
+            ctx.status = "excluded_failed"
+            ctx.failure_reason = "Caption inference failed"
+            ctx.exclusion_reason = "inference_failed"
+            return ctx
 
         if run_structure and structure_res is None:
-            if not self.config.strict_vlm_no_fallback:
-                structure_res = StructureOutput(
-                    elements=[],
-                    layout_type="freeform",
-                    hierarchy_depth=0,
-                    background_style="solid_light",
-                )
-            else:
-                ctx.status = "excluded_failed"
-                ctx.failure_reason = "Structure extraction failed after retries or timeout"
-                ctx.exclusion_reason = "structure_extraction_failed"
-                return ctx
+            ctx.status = "excluded_failed"
+            ctx.failure_reason = "Structure extraction failed after retries or timeout"
+            ctx.exclusion_reason = "structure_extraction_failed"
+            return ctx
 
         if run_ocr and ocr_res is None:
-            if not self.config.strict_vlm_no_fallback:
-                from data_forge.inference.structured_output import OCROutput
-                ocr_res = OCROutput(
-                    text_regions=[],
-                    primary_language="en",
-                    total_text_regions=0,
-                    confidence=1.0,
-                )
-            else:
-                ctx.status = "excluded_failed"
-                ctx.failure_reason = "OCR returned no structured result"
-                ctx.exclusion_reason = "ocr_failed"
-                return ctx
+            ctx.status = "excluded_failed"
+            ctx.failure_reason = "OCR returned no structured result"
+            ctx.exclusion_reason = "ocr_failed"
+            return ctx
 
         ctx.caption_output = caption_res
         ctx.structure_output = structure_res

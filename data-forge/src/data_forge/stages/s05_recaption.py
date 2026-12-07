@@ -95,19 +95,16 @@ class RecaptionStage(Stage):
         async def _process(rec):
             raw_path = rec.scrubbed_image_path or rec.image_path
             if not raw_path:
-                fb = _get_fallback_caption(rec)
-                return {"id": rec.id, "status": "recaptioned", "caption": fb.caption, "out": fb.model_dump(), "fallback_applied": True}
+                return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
 
             try:
                 img_path = resolve_data_path(config.data_root, raw_path)
             except Exception as e:
                 log.warning("recaption_path_resolve_warning", record_id=rec.id, error=str(e))
-                fb = _get_fallback_caption(rec)
-                return {"id": rec.id, "status": "recaptioned", "caption": fb.caption, "out": fb.model_dump(), "fallback_applied": True}
+                return {"id": rec.id, "status": "excluded_failed", "reason": f"Image path resolution failed: {e}", "exclusion_reason": "image_missing"}
 
             if not img_path.is_file():
-                fb = _get_fallback_caption(rec)
-                return {"id": rec.id, "status": "recaptioned", "caption": fb.caption, "out": fb.model_dump(), "fallback_applied": True}
+                return {"id": rec.id, "status": "excluded_failed", "reason": "Image missing", "exclusion_reason": "image_missing"}
 
             # Domain-sensitive caption hint
             hint = rec.source_caption
@@ -128,11 +125,9 @@ class RecaptionStage(Stage):
                         await asyncio.sleep(0.5 * (attempt + 1))
                     caption_out = None
 
-            # Zero-Failure Invariant: Assign canonical domain fallback instead of excluded_failed
             if caption_out is None:
-                log.warning("caption_fallback_assigned", record_id=rec.id)
-                fb = _get_fallback_caption(rec)
-                return {"id": rec.id, "status": "recaptioned", "caption": fb.caption, "out": fb.model_dump(), "fallback_applied": True}
+                log.warning("caption_inference_failed", record_id=rec.id)
+                return {"id": rec.id, "status": "excluded_failed", "reason": "Caption inference failed after retries", "exclusion_reason": "inference_failed"}
 
             return {"id": rec.id, "status": "recaptioned", "caption": caption_out.caption, "out": caption_out.model_dump()}
 

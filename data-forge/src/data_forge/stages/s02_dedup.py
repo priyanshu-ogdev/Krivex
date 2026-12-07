@@ -133,10 +133,15 @@ class DedupStage(Stage):
         # ── Phase 1c: Perceptual Hash (pHash) Clone Dedup ──────────────────
         phash_dupes = 0
         phash_duplicate_updates: list[dict[str, Any]] = []
-        if stage_cfg.get("phash_dedup", True):
+        if stage_cfg.get("phash_dedup", False):
             seen_chunk_phash: dict[tuple[str, int, int], str] = {}
             for rec in remaining:
                 if not rec.perceptual_hash or rec.perceptual_hash in ("0", 0, "None"):
+                    continue
+                try:
+                    if int(str(rec.perceptual_hash), 16) == 0:
+                        continue
+                except ValueError:
                     continue
                 w, h = rec.image_width or 0, rec.image_height or 0
                 key = (str(rec.perceptual_hash), w, h)

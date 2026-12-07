@@ -91,7 +91,20 @@ def _extract_caption_value(row_dict: dict[str, Any], col: str | None) -> str | N
         return None
     if isinstance(val, str):
         s = val.strip()
-        return s if s else None
+        if not s:
+            return None
+        if s.startswith("[{") and ("'content'" in s or '"content"' in s):
+            import ast
+            try:
+                parsed = json.loads(s) if s.startswith('[{"') else ast.literal_eval(s)
+                if isinstance(parsed, (list, tuple)):
+                    val = parsed
+                else:
+                    return s
+            except Exception:
+                return s
+        else:
+            return s
     if isinstance(val, (int, float)):
         return str(val)
     if isinstance(val, (list, tuple)) or (hasattr(val, "__iter__") and not isinstance(val, (str, bytes, dict))):
@@ -147,16 +160,17 @@ class DatasetFetcher:
         for rec in records:
             if rec.get("_join_only"):
                 continue
+            resolved_rev = spec.immutable_revision() or spec.revision
             if not rec.get("provenance_url") and spec.provenance_url:
                 rec["provenance_url"] = spec.provenance_url
-            if not rec.get("source_revision") and spec.revision:
-                rec["source_revision"] = spec.revision
+            if not rec.get("source_revision") and resolved_rev:
+                rec["source_revision"] = resolved_rev
             if not rec.get("source_provenance"):
                 rec["source_provenance"] = {
                     "adapter": download_mode,
                     "dataset": key,
                     "source_file": rec.get("source_file"),
-                    "source_revision": spec.revision,
+                    "source_revision": resolved_rev,
                     "provenance_url": spec.provenance_url,
                 }
 
@@ -235,12 +249,23 @@ class DatasetFetcher:
                 log.info("local_annotation_repo_found", dataset=key, dir=str(repo_dir))
                 return []
 
-        # 4. Image datasets (PD12M, CC12M, RICO, Screen2Words, etc.)
-        image_extensions = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"}
-        existing_images = [f for f in dataset_dir.rglob("*") if f.is_file() and f.suffix.lower() in image_extensions]
-        if existing_images:
-            log.info("local_dataset_images_found", dataset=key, count=len(existing_images))
-            return self._scan_downloaded_files(key, dataset_dir, spec=spec)
+        # 4. Generic image datasets (skip short-circuit for structured/shard/sanitized modes
+        #    so shard expansion, metadata/caption extraction, and split-archive unpack never freeze
+        #    on a partial local directory)
+        if download_mode not in (
+            "hf_parquet_images",
+            "hf_sanitized_files",
+            "url_list",
+            "caption_join",
+        ):
+            image_extensions = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"}
+            existing_images = [f for f in dataset_dir.rglob("*") if f.is_file() and f.suffix.lower() in image_extensions]
+            if existing_images:
+                scanned = self._scan_downloaded_files(key, dataset_dir, spec=spec)
+                target_sample = spec.fetch_config.get("sample_size")
+                if not target_sample or len(scanned) >= int(target_sample):
+                    log.info("local_dataset_images_found", dataset=key, count=len(scanned))
+                    return scanned
 
         # BUG FIX: pd12m and cc12m are metadata-only HF repos — parquet
         # files with an image-URL column, not bundled image files (this was
@@ -492,6 +517,7 @@ class DatasetFetcher:
             return []
 
         caption_col = spec.fetch_config.get("caption_column")
+        group_col = spec.fetch_config.get("group_column")
         sample_size = spec.fetch_config.get("sample_size")
         viewport_crop = spec.fetch_config.get("viewport_crop", False)
         max_ar = spec.fetch_config.get("max_aspect_ratio")
@@ -499,7 +525,7 @@ class DatasetFetcher:
 
         log.info(
             "hf_parquet_images_columns_resolved", dataset=key,
-            image_column=image_col, caption_column=caption_col,
+            image_column=image_col, caption_column=caption_col, group_column=group_col,
             parquet_files_count=len(parquet_files),
         )
 
@@ -526,50 +552,63 @@ class DatasetFetcher:
             def _decode_and_save(item: tuple[int, dict[str, Any]]) -> tuple[dict[str, Any] | None, bool]:
                 curr_idx, row_dict = item
                 try:
-                    raw = row_dict.get(image_col)
-                    blob: bytes | None = None
-                    img: Image.Image | None = None
-
-                    if hasattr(raw, "save"):
-                        img = raw
-                        buf = io.BytesIO()
-                        img.save(buf, format="PNG")
-                        blob = buf.getvalue()
-                    elif isinstance(raw, dict) and "bytes" in raw:
-                        blob = raw["bytes"]
-                    elif isinstance(raw, (bytes, bytearray)):
-                        blob = bytes(raw)
-
-                    if blob is None and img is None:
-                        return None, True
-
-                    if img is None and blob:
-                        try:
-                            img = Image.open(io.BytesIO(blob))
-                            img.load()
-                        except Exception:
-                            return None, True
-
-                    if img is None:
-                        return None, True
-
-                    # Viewport crop / aspect ratio limit (e.g. for ultra-tall web captures)
-                    if limit_ratio is not None and (img.height / max(img.width, 1)) > limit_ratio:
-                        target_h = int(img.width * limit_ratio)
-                        img = img.crop((0, 0, img.width, target_h))
-
-                    # Handle transparency cleanly
-                    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                        bg = Image.new("RGB", img.size, (255, 255, 255))
-                        alpha = img.convert("RGBA").split()[-1]
-                        bg.paste(img.convert("RGB"), mask=alpha)
-                        img = bg
-                    else:
-                        img = img.convert("RGB")
-
                     file_name = f"{key}_{curr_idx:07d}.png"
                     out_path = out_dir / file_name
-                    img.save(out_path, "PNG")
+                    reused_w: int | None = None
+                    reused_h: int | None = None
+                    if out_path.is_file() and out_path.stat().st_size > 0:
+                        try:
+                            with Image.open(out_path) as existing_img:
+                                existing_img.load()
+                                if limit_ratio is None or (existing_img.height / max(existing_img.width, 1)) <= limit_ratio:
+                                    reused_w, reused_h = existing_img.width, existing_img.height
+                        except Exception:
+                            reused_w = None
+
+                    if reused_w is None or reused_h is None:
+                        raw = row_dict.get(image_col)
+                        blob: bytes | None = None
+                        img: Image.Image | None = None
+
+                        if hasattr(raw, "save"):
+                            img = raw
+                            buf = io.BytesIO()
+                            img.save(buf, format="PNG")
+                            blob = buf.getvalue()
+                        elif isinstance(raw, dict) and "bytes" in raw:
+                            blob = raw["bytes"]
+                        elif isinstance(raw, (bytes, bytearray)):
+                            blob = bytes(raw)
+
+                        if blob is None and img is None:
+                            return None, True
+
+                        if img is None and blob:
+                            try:
+                                img = Image.open(io.BytesIO(blob))
+                                img.load()
+                            except Exception:
+                                return None, True
+
+                        if img is None:
+                            return None, True
+
+                        # Viewport crop / aspect ratio limit (e.g. for ultra-tall web captures)
+                        if limit_ratio is not None and (img.height / max(img.width, 1)) > limit_ratio:
+                            target_h = int(img.width * limit_ratio)
+                            img = img.crop((0, 0, img.width, target_h))
+
+                        # Handle transparency cleanly
+                        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                            bg = Image.new("RGB", img.size, (255, 255, 255))
+                            alpha = img.convert("RGBA").split()[-1]
+                            bg.paste(img.convert("RGB"), mask=alpha)
+                            img = bg
+                        else:
+                            img = img.convert("RGB")
+
+                        img.save(out_path, "PNG")
+                        reused_w, reused_h = img.width, img.height
 
                     file_size = out_path.stat().st_size
                     try:
@@ -584,13 +623,16 @@ class DatasetFetcher:
                         # source bytes may differ after crop/compositing/RGB
                         # normalization.
                         "content_hash_sha256": self._compute_bytes_sha256(out_path.read_bytes()),
-                        "image_width": img.width,
-                        "image_height": img.height,
+                        "image_width": reused_w,
+                        "image_height": reused_h,
                         "file_size_bytes": file_size,
                     }
                     caption_val = _extract_caption_value(row_dict, caption_col)
                     if caption_val:
                         rec_dict["source_caption"] = caption_val
+                    group_val = _extract_caption_value(row_dict, group_col)
+                    if group_val:
+                        rec_dict["source_group_id"] = group_val
                     return rec_dict, False
                 except Exception:
                     return None, True
@@ -601,7 +643,11 @@ class DatasetFetcher:
                 while True:
                     # Consume only one bounded parquet batch before decoding;
                     # this prevents a large shard from becoming a giant list.
-                    batch = list(islice(row_iter, batch_size))
+                    remaining_quota = (int(sample_size) - len(records)) if sample_size else batch_size
+                    if sample_size and remaining_quota <= 0:
+                        break
+                    take_n = min(batch_size, remaining_quota) if sample_size else batch_size
+                    batch = list(islice(row_iter, take_n))
                     if not batch:
                         break
                     row_items = [(global_idx + idx, row) for idx, row in enumerate(batch)]
@@ -773,7 +819,9 @@ class DatasetFetcher:
         if sample_size and len(df) > sample_size:
             df = df.sample(n=sample_size, random_state=42)
 
-        out_dir = self._config.resolved_paths["preference_pairs"] / key
+        out_dir = self._config.resolved_paths.get(
+            "preference_pairs", self._config.data_root / "preference_pairs"
+        ) / key
         out_dir.mkdir(parents=True, exist_ok=True)
         written = 0
         seen_hashes: set[str] = set()
@@ -952,7 +1000,9 @@ class DatasetFetcher:
         if sample_size and len(df) > sample_size:
             df = df.sample(n=sample_size, random_state=42)
 
-        out_dir = self._config.resolved_paths["preference_pairs"] / key
+        out_dir = self._config.resolved_paths.get(
+            "preference_pairs", self._config.data_root / "preference_pairs"
+        ) / key
         out_dir.mkdir(parents=True, exist_ok=True)
         written = 0
         skipped_ties = 0
@@ -1075,7 +1125,9 @@ class DatasetFetcher:
             log.error("missing_repo_id", dataset=key)
             return []
 
-        out_dir = self._config.resolved_paths["preference_pairs"] / key
+        out_dir = self._config.resolved_paths.get(
+            "preference_pairs", self._config.data_root / "preference_pairs"
+        ) / key
         if out_dir.exists() and any(out_dir.glob("*.json")):
             log.info("local_preference_pairs_found", dataset=key, dir=str(out_dir))
             return []
@@ -1130,9 +1182,73 @@ class DatasetFetcher:
             random.Random(42).shuffle(usable)
             usable = usable[:sample_size]
 
-        out_dir = self._config.resolved_paths["preference_pairs"] / key
+        out_dir = self._config.resolved_paths.get(
+            "preference_pairs", self._config.data_root / "preference_pairs"
+        ) / key
         out_dir.mkdir(parents=True, exist_ok=True)
         written = 0
+
+        from PIL import Image
+
+        # Check whether images are packed inside train.tar.gz (the real ymhao/HPDv2 layout)
+        # rather than exposed as loose repo files.
+        needed_names = {
+            os.path.basename(p.replace("\\", "/"))
+            for entry in usable
+            for p in entry["file_path"]
+        }
+        extracted_cache: dict[str, Path] = {}
+        staging_dir = dest / "_hpdv2_extracted"
+
+        probe_name = usable[0]["file_path"][0] if usable else None
+        use_archive = False
+        if probe_name:
+            try:
+                hf_hub_download(
+                    repo_id=spec.repo_id, repo_type="dataset",
+                    filename=probe_name,
+                    revision=spec.revision or "main", token=self._hf_token,
+                )
+            except Exception:
+                use_archive = True
+
+        if use_archive and usable:
+            archive_name = spec.fetch_config.get("archive_file", "train.tar.gz")
+            log.info("hpdv2_downloading_archive", dataset=key, archive=archive_name, needed_images=len(needed_names))
+            archive_local = await asyncio.to_thread(
+                hf_hub_download,
+                repo_id=spec.repo_id, repo_type="dataset",
+                filename=archive_name,
+                revision=spec.revision or "main", token=self._hf_token,
+            )
+            staging_dir.mkdir(parents=True, exist_ok=True)
+
+            def _extract_needed_from_tar() -> dict[str, Path]:
+                mapping: dict[str, Path] = {}
+                with tarfile.open(archive_local, "r:gz") as tf:
+                    for member in tf:
+                        if not member.isfile():
+                            continue
+                        base = os.path.basename(member.name.replace("\\", "/"))
+                        if base not in needed_names or base in mapping:
+                            continue
+                        target = staging_dir / base
+                        if not target.is_file() or target.stat().st_size == 0:
+                            src_f = tf.extractfile(member)
+                            if src_f is None:
+                                continue
+                            with src_f:
+                                tmp_t = target.with_name(f".{base}.part")
+                                with open(tmp_t, "wb") as out_f:
+                                    shutil.copyfileobj(src_f, out_f)
+                                os.replace(tmp_t, target)
+                        mapping[base] = target
+                        if len(mapping) >= len(needed_names):
+                            break
+                return mapping
+
+            extracted_cache = await asyncio.to_thread(_extract_needed_from_tar)
+            log.info("hpdv2_archive_extracted", dataset=key, extracted=len(extracted_cache), needed=len(needed_names))
 
         def _download_and_save_entry(item: tuple[int, dict[str, Any]]) -> bool:
             idx, entry = item
@@ -1141,30 +1257,39 @@ class DatasetFetcher:
             preferred_idx = prefs.index(1)
             rejected_idx = 1 - preferred_idx
 
-            try:
-                preferred_local = hf_hub_download(
-                    repo_id=spec.repo_id, repo_type="dataset",
-                    filename=file_paths[preferred_idx],
-                    revision=spec.revision or "main", token=self._hf_token,
-                )
-                rejected_local = hf_hub_download(
-                    repo_id=spec.repo_id, repo_type="dataset",
-                    filename=file_paths[rejected_idx],
-                    revision=spec.revision or "main", token=self._hf_token,
-                )
-            except Exception as e:
-                if idx < 3:
-                    log.error(
-                        "hpdv2_image_download_failed", dataset=key,
-                        file_path_attempted=file_paths[preferred_idx], error=str(e),
+            if extracted_cache:
+                pref_name = os.path.basename(file_paths[preferred_idx].replace("\\", "/"))
+                rej_name = os.path.basename(file_paths[rejected_idx].replace("\\", "/"))
+                preferred_local = extracted_cache.get(pref_name)
+                rejected_local = extracted_cache.get(rej_name)
+                if not preferred_local or not rejected_local:
+                    return False
+            else:
+                try:
+                    preferred_local = hf_hub_download(
+                        repo_id=spec.repo_id, repo_type="dataset",
+                        filename=file_paths[preferred_idx],
+                        revision=spec.revision or "main", token=self._hf_token,
                     )
-                return False
+                    rejected_local = hf_hub_download(
+                        repo_id=spec.repo_id, repo_type="dataset",
+                        filename=file_paths[rejected_idx],
+                        revision=spec.revision or "main", token=self._hf_token,
+                    )
+                except Exception as e:
+                    if idx < 3:
+                        log.error(
+                            "hpdv2_image_download_failed", dataset=key,
+                            file_path_attempted=file_paths[preferred_idx], error=str(e),
+                        )
+                    return False
 
-            from PIL import Image
             pair_id = f"{key}_{idx:07d}"
             try:
-                Image.open(preferred_local).convert("RGB").save(out_dir / f"{pair_id}_a.png", "PNG")
-                Image.open(rejected_local).convert("RGB").save(out_dir / f"{pair_id}_b.png", "PNG")
+                with Image.open(preferred_local) as im_a:
+                    im_a.convert("RGB").save(out_dir / f"{pair_id}_a.png", "PNG")
+                with Image.open(rejected_local) as im_b:
+                    im_b.convert("RGB").save(out_dir / f"{pair_id}_b.png", "PNG")
             except Exception as e:
                 log.warning("hpdv2_pair_image_decode_failed", pair=pair_id, error=str(e))
                 return False
@@ -1186,19 +1311,23 @@ class DatasetFetcher:
         fail_count = 0
         import concurrent.futures
         max_workers = min(32, max(4, (os.cpu_count() or 4) * 2))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for success in executor.map(_download_and_save_entry, enumerate(usable)):
-                if success:
-                    written += 1
-                else:
-                    fail_count += 1
-                    if written == 0 and fail_count >= 10:
-                        log.warning(
-                            "hpdv2_downloads_failing_early_break",
-                            dataset=key,
-                            note="First 10 images failed to download; stopping early to prevent hanging.",
-                        )
-                        break
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                for success in executor.map(_download_and_save_entry, enumerate(usable)):
+                    if success:
+                        written += 1
+                    else:
+                        fail_count += 1
+                        if written == 0 and fail_count >= 10:
+                            log.warning(
+                                "hpdv2_downloads_failing_early_break",
+                                dataset=key,
+                                note="First 10 images failed to download; stopping early to prevent hanging.",
+                            )
+                            break
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
         log.info("hpdv2_ranked_pairs_written", dataset=key, count=written)
         return []  # Not manifest records — written directly to preference_pairs/

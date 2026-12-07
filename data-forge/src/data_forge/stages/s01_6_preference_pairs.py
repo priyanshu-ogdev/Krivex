@@ -122,7 +122,11 @@ class PreferencePairsStage(Stage):
             return result
 
         self.require_vlm_engine(config, engine)
-        tier1 = Tier1Engine(engine, config) if engine is not None else None
+        if engine is None:
+            raise RuntimeError(
+                "s01_6_preference_pairs requires an active Tier-1 engine for NSFW/safety classification"
+            )
+        tier1 = Tier1Engine(engine, config)
 
         face_detector = load_face_detector(min_confidence=face_conf)
         if face_detector is not None:
