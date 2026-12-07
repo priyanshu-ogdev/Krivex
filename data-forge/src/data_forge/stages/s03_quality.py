@@ -201,7 +201,8 @@ class QualityStage(Stage):
                 is_void, bg_frac, bbox_area = await asyncio.to_thread(_has_excessive_uniform_border, img_path)
             except Exception:
                 is_void, bg_frac, bbox_area = False, 0.0, 1.0
-            if is_void:
+            is_blank = bg_frac >= 0.99 and bbox_area < 0.01 and quality_out.aesthetic_score <= 0.85
+            if is_blank or (is_void and rec.source_dataset not in ("figma_slides", "crello")):
                 return {
                     "id": rec.id,
                     "status": "excluded_low_quality",

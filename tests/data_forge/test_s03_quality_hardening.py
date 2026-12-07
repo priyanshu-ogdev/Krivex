@@ -393,3 +393,65 @@ async def test_fetch_hpdv2_ranked_pairs_archive_extraction(tmp_path: Path) -> No
     assert (out_dir / meta["image_a"]).is_file()
     assert (out_dir / meta["image_b"]).is_file()
     assert not (dest / "_hpdv2_extracted").exists()
+
+
+@pytest.mark.asyncio
+async def test_solid_blank_rejected_and_minimalist_slide_allowed(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+
+    blank_path = tmp_path / "raw" / "blank_win.png"
+    blank_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (600, 600), (255, 255, 255)).save(blank_path)
+
+    slide_path = tmp_path / "raw" / "minimal_slide.png"
+    slide_im = Image.new("RGB", (600, 600), (255, 255, 255))
+    draw = ImageDraw.Draw(slide_im)
+    draw.rectangle([200, 220, 400, 340], fill=(30, 40, 80))
+    slide_im.save(slide_path)
+
+    is_blank_void, bg_blank, area_blank = _has_excessive_uniform_border(blank_path)
+    assert is_blank_void is False
+    assert bg_blank == 1.0
+    assert area_blank == 0.0
+
+    manifest.bulk_create_records(
+        [
+            {
+                "source_file": "blank_win.png",
+                "image_path": str(blank_path.relative_to(tmp_path)),
+                "content_hash_sha256": "1" * 64,
+                "image_width": 600,
+                "image_height": 600,
+            },
+            {
+                "source_file": "minimal_slide.png",
+                "image_path": str(slide_path.relative_to(tmp_path)),
+                "content_hash_sha256": "2" * 64,
+                "image_width": 600,
+                "image_height": 600,
+            },
+        ],
+        source_dataset="os_atlas_desktop_windows",
+        license_verified=True,
+    )
+    recs = manifest.query_by_dataset("os_atlas_desktop_windows")
+    for r in recs:
+        if r.source_file == "minimal_slide.png":
+            manifest._conn.execute("UPDATE records SET source_dataset='figma_slides' WHERE id=?", (r.id,))
+        manifest.update_record(r.id, "test", new_status="deduped")
+    manifest._conn.commit()
+
+    all_recs = [manifest.get_record(r.id) for r in manifest.query_by_status("deduped")]
+    by_file = {r.source_file: r.id for r in all_recs}
+
+    good_q = QualityOutput(aesthetic_score=0.82, issues=[], rationale="Clean", is_complete_ui=True)
+    with patch("data_forge.stages.s03_quality.Tier1Engine") as mock_t1:
+        mock_t1.return_value.score_quality = AsyncMock(return_value=good_q)
+        res = await QualityStage().run(manifest, cfg, [r.id for r in all_recs], engine=MagicMock())
+
+    assert res.records_processed == 1
+    assert res.records_excluded == 1
+    assert manifest.get_record(by_file["blank_win.png"]).status == "excluded_low_quality"
+    assert manifest.get_record(by_file["minimal_slide.png"]).status == "quality_scored"
+    manifest.close()

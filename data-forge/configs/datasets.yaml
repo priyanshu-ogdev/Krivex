@@ -168,6 +168,7 @@ datasets:
       laws, patents, tenders, and scientific articles with 11 distinct layout units.'
     note: Cross-domain real-world document layout corpus preventing scientific paper
       distribution collapse.
+    export_sample_cap: 4500
     resample_weight: 2
     fetch_config:
       download_mode: hf_parquet_images
