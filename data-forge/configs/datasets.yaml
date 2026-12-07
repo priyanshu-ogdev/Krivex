@@ -57,6 +57,10 @@ datasets:
       images.
     note: Primary graphic design & marketing collateral training corpus for Polish
       tier.
+    # BALANCE-PLAN 2026-11-04: Crello raw=18228 records (65.1% corpus). export_sample_cap=8500
+    # enforced at Stage 12 export time only. Records ranked by aesthetic_score DESC before cap.
+    export_sample_cap: 8500
+    # resample_weight not needed; cap achieves target share directly.
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
@@ -65,26 +69,25 @@ datasets:
       caption_column: description
       sample_size: 25000
   pku_poster:
-    enabled: true
+    enabled: false
     display_name: PKU-PosterLayout (Marketing Posters)
     source_type: huggingface
     repo_id: creative-graphic-design/PKU-PosterLayout
     revision: 6168f88b1d3bcd1a078c8915057162febf847241
     category: graphic_design
     expected_record_count: 9974
-    training_eligible: true
+    training_eligible: false
     synthetic: false
     synthetic_status: real
     provenance_url: https://huggingface.co/datasets/creative-graphic-design/PKU-PosterLayout
     quality_tier: gold
-    training_targets:
-    - polish_qwen_image21
+    training_targets: []
     license_url: https://huggingface.co/datasets/creative-graphic-design/PKU-PosterLayout
     license_status: verified
     license_notes: CC-BY-SA-4.0. Peer-reviewed benchmark (CVPR 2023). High-resolution
       commercial marketing and e-commerce posters paired with structured presentation
       layout annotations.
-    note: High-resolution commercial marketing poster layouts.
+    note: "Quarantined after Stage 1-3 visual audit: upstream image_column canvas stores textless studio product backdrops without typography or graphic overlays."
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
@@ -165,6 +168,7 @@ datasets:
       laws, patents, tenders, and scientific articles with 11 distinct layout units.'
     note: Cross-domain real-world document layout corpus preventing scientific paper
       distribution collapse.
+    resample_weight: 2
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
@@ -172,14 +176,14 @@ datasets:
       image_column: image
       sample_size: 80000
   abo_ecommerce:
-    enabled: true
+    enabled: false
     display_name: Amazon Berkeley Objects (ABO Product Showcases)
     source_type: huggingface
     repo_id: wardana/amazon-berkeley-objects
     revision: 8c815f67a37719b698defc082084b12504ead430
     category: ecommerce_product
     expected_record_count: 147000
-    training_eligible: true
+    training_eligible: false
     synthetic: false
     synthetic_status: real
     provenance_url: https://huggingface.co/datasets/wardana/amazon-berkeley-objects
@@ -199,14 +203,14 @@ datasets:
       image_column: pixel_values
       sample_size: 35000
   rico_semantic:
-    enabled: true
+    enabled: false
     display_name: RICO Semantic Annotations (creative-graphic-design)
     source_type: huggingface
     repo_id: creative-graphic-design/Rico
     revision: c91e7d3c3d750ea3caae17573bd1250507966d6b
     category: mobile_ui
     expected_record_count: 66261
-    training_eligible: true
+    training_eligible: false
     synthetic: false
     synthetic_status: real
     provenance_url: https://huggingface.co/datasets/creative-graphic-design/Rico
@@ -306,6 +310,11 @@ datasets:
     note: Retained as a high-value UI design/structure candidate; it does not create
       Qwen pairs until a deterministic condition renderer and asset-rights receipt
       exist.
+    # BALANCE-PLAN 2026-11-04: Figma2Code raw=2585 quality_scored (9.2% corpus), severely
+    # under-represented relative to its importance as the primary SaaS/Web UI pillar.
+    # resample_weight=3 gives each record 3 exposures per epoch (~7,755 effective exposures,
+    # ~31.0% of balanced pool). Implemented via weighted-reservoir sampling in S12 export.
+    resample_weight: 3
     fetch_config:
       download_mode: figma2code
       file_patterns:
@@ -438,38 +447,6 @@ datasets:
       - '*.parquet'
       image_column: image
       sample_size: 25000
-  android_control:
-    enabled: false
-    display_name: Android Control (Google Research)
-    source_type: huggingface
-    repo_id: ckg/AndroidControlParsedWithImages-20k
-    revision: 4f800d302b41ad026f73cd8e6f4ea4e9d2f578d2
-    category: mobile_ui
-    expected_record_count: 20000
-    training_eligible: false
-    synthetic: false
-    synthetic_status: real
-    provenance_url: https://huggingface.co/datasets/ckg/AndroidControlParsedWithImages-20k
-    quality_tier: gold
-    training_targets: []
-    license_url: https://github.com/google-research/google-research/tree/master/android_control
-    license_status: verified
-    license_notes: 'CONFIRMED Apache-2.0 (Google Research Android Control upstream).
-      1080x2400 modern Android Material Design 3 screens across 833 apps, paired with
-      natural language multi-turn task instructions. Provides modern mobile UI distributions
-      replacing 2017 RICO styling.
-
-      '
-    note: 'Quarantined / Purged: GUI action-grounding and multi-turn agent click execution
-      represent a task mismatch for generative UI diffusion; excluded to protect generative
-      visual layout fidelity.'
-    fetch_config:
-      download_mode: hf_parquet_images
-      file_patterns:
-      - '*.parquet'
-      image_column: png
-      caption_column: json.messages.0.content
-      sample_size: 20000
   mind2web:
     enabled: false
     display_name: Multimodal Mind2Web (Web Screens)
@@ -623,14 +600,12 @@ datasets:
     provenance_url: https://github.com/google-research-datasets/uicrit
     quality_tier: silver
     training_targets: []
-    license_url: https://arxiv.org/abs/2407.08850
-    license_status: unverified
-    license_notes: 'CRITICAL: seeds the DPO preference pairs and trains the Tier-1
-      Audit Agent rubric â€” verify this one carefully before treating it as excluded_pending_review
-      boilerplate. Per the paper, licensed CC BY-ND (Attribution-NoDerivs), which
-      restricts redistribution of modified/derivative versions â€” flag for manual
-      legal review even if the License Agent scores it otherwise, since NoDerivs interacts
-      awkwardly with a pipeline that recaptions/re-annotates everything.
+    license_url: https://github.com/google-research-datasets/uicrit
+    license_status: verified
+    license_notes: 'GitHub README (google-research-datasets/uicrit) explicitly states
+      Creative Commons Attribution 4.0 International License (CC BY 4.0), superseding
+      the older CC BY-ND citation in the UIST 2024 paper. Restricted to product-side
+      planner_rag_corpus (annotation_only: true), never used for diffusion SFT.
 
       '
     annotation_only: true
@@ -922,6 +897,150 @@ datasets:
       - '*.parquet'
       image_column: image
       sample_size: 484
+  android_control:
+    enabled: true
+    display_name: AndroidControl Parsed Real Mobile UIs (Material Design 3)
+    source_type: huggingface
+    repo_id: ckg/AndroidControlParsedWithImages-20k
+    revision: 4f800d302b41ad026f73cd8e6f4ea4e9d2f578d2
+    category: mobile_ui
+    expected_record_count: 18300
+    training_eligible: true
+    synthetic: false
+    synthetic_status: real
+    provenance_url: https://huggingface.co/datasets/ckg/AndroidControlParsedWithImages-20k
+    quality_tier: gold
+    training_targets:
+    - polish_qwen_image21
+    license_url: https://www.apache.org/licenses/LICENSE-2.0
+    license_status: verified
+    license_notes: Apache-2.0 (AndroidControl Google Research upstream). Real 1080x2400 Material Design 3 mobile app UI screenshots without baked bounding-box overlays.
+    note: Closes the Mobile App UI pillar gap with clean high-res Android UIs; restricted to 20 train parquet shards (~9.7 GB).
+    export_sample_cap: 8500
+    resample_weight: 1
+    fetch_config:
+      download_mode: hf_parquet_images
+      file_patterns:
+      - data/train-0000*.parquet
+      - data/train-0001*.parquet
+      image_column: png
+      sample_size: 20000
+  seeclick_web:
+    enabled: true
+    display_name: SeeClick Real Desktop & Web UI Screenshots
+    source_type: huggingface
+    repo_id: moondream/seeclick
+    revision: 3c2cabe59ede641ee7cd2f7f76b1f955d12e88e1
+    category: web_ui
+    expected_record_count: 50000
+    training_eligible: true
+    synthetic: false
+    synthetic_status: real
+    provenance_url: https://huggingface.co/datasets/moondream/seeclick
+    quality_tier: gold
+    training_targets:
+    - polish_qwen_image21
+    license_url: https://www.apache.org/licenses/LICENSE-2.0
+    license_status: verified
+    license_notes: Apache-2.0 (moondream/seeclick mirror of NJU-Link/SeeClick). Real 1920x1080 desktop/web screenshots; Stage 3 quality gate filters legacy blogs and missing-font pages.
+    note: Closes the Web/Desktop UI pillar gap alongside Figma2Code; expanded to train shards 0000*-0006* (~45k) so post-Stage-3 survivors reach the 8,500 export cap.
+    export_sample_cap: 8500
+    resample_weight: 1
+    fetch_config:
+      download_mode: hf_parquet_images
+      file_patterns:
+      - data/train-0000*.parquet
+      - data/train-0001*.parquet
+      - data/train-0002*.parquet
+      - data/train-0003*.parquet
+      - data/train-0004*.parquet
+      - data/train-0005*.parquet
+      - data/train-0006*.parquet
+      image_column: image
+      sample_size: 45000
+  ui2app:
+    enabled: true
+    display_name: UI2App Real React/Tailwind Application Screenshots
+    source_type: huggingface
+    repo_id: UI2App/UI2App
+    revision: 2233b4073ffc0aae5a50eb708f85a45bc0cb15c2
+    category: web_ui
+    expected_record_count: 600
+    training_eligible: true
+    synthetic: false
+    synthetic_status: real
+    provenance_url: https://huggingface.co/datasets/UI2App/UI2App
+    quality_tier: gold
+    training_targets:
+    - polish_qwen_image21
+    license_url: https://creativecommons.org/licenses/by/4.0/
+    license_status: verified
+    license_notes: CC-BY-4.0 (confirmed in repo LICENSE and README). 600 real 1440x900 screenshots across 95 open-source Admin, Commerce, Content, and SaaS applications.
+    note: High-signal modern React/Tailwind Admin dashboard and SaaS UI pillar addition.
+    resample_weight: 2
+    fetch_config:
+      file_patterns:
+      - screenshots/**/*.png
+      sample_size: 600
+  omniact:
+    enabled: true
+    display_name: OmniACT Real Desktop & Web OS Screenshots (Train Split)
+    source_type: huggingface
+    repo_id: Writer/omniact
+    revision: 5e4bcb26745afc8d58ba9519ea9c9fb832386d26
+    category: desktop_ui
+    expected_record_count: 6788
+    training_eligible: true
+    synthetic: false
+    synthetic_status: real
+    provenance_url: https://huggingface.co/datasets/Writer/omniact
+    quality_tier: gold
+    training_targets:
+    - polish_qwen_image21
+    license_url: https://opensource.org/licenses/MIT
+    license_status: verified
+    license_notes: MIT (confirmed in repo metadata and README). Real Windows, macOS Retina (2880x1800), and Linux (1920x1080) desktop application screens; filtered strictly to train.json.
+    note: Fills the Desktop App / Native OS UI pillar gap without GPT-4o derivative annotations; Stage 2 dedup collapses sequential task frames.
+    export_sample_cap: 4000
+    resample_weight: 1
+    fetch_config:
+      file_patterns:
+      - data.zip
+      - train.json
+      include_manifest_json: train.json
+      manifest_image_key: image
+      sample_size: 6788
+  os_atlas_desktop:
+    enabled: true
+    display_name: OS-Atlas Desktop Domain (macOS & Linux Native UIs)
+    source_type: huggingface
+    repo_id: OS-Copilot/OS-Atlas-data
+    revision: e3a4c90c5f6129c25efdaa0671b08a11f7cb8f3f
+    category: desktop_ui
+    expected_record_count: 2500
+    training_eligible: true
+    synthetic: false
+    synthetic_status: real
+    provenance_url: https://huggingface.co/datasets/OS-Copilot/OS-Atlas-data
+    quality_tier: gold
+    training_targets:
+    - polish_qwen_image21
+    license_url: https://www.apache.org/licenses/LICENSE-2.0
+    license_status: verified
+    license_notes: Apache-2.0 (confirmed in OS-Copilot/OS-Atlas-data README). Real macOS and Linux desktop environment screenshots; _sub* crops excluded via exclude_path_substrings.
+    note: Expands Desktop App UI coverage across macOS and Linux environments (~8.6 GB compressed); Stage 2 Eval-Firewall guards against UI-Vision/ScreenSpot overlap.
+    export_sample_cap: 4000
+    resample_weight: 1
+    fetch_config:
+      file_patterns:
+      - desktop_domain/macos_images.zip
+      - desktop_domain/linux_images.zip
+      exclude_path_substrings:
+      - _sub0
+      - _sub1
+      - _sub2
+      - _sub3
+      sample_size: 2500
 watcher_scan_targets:
 - query: UI design dataset
   platforms:

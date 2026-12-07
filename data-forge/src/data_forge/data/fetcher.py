@@ -133,6 +133,37 @@ class DatasetFetcher:
         dataset_dir = self._raw_dir / key
         dataset_dir.mkdir(parents=True, exist_ok=True)
 
+        records = await self._dispatch_fetch(key, spec, dataset_dir)
+        if records:
+            self._attach_provenance_defaults(records, key, spec)
+        return records
+
+    @staticmethod
+    def _attach_provenance_defaults(
+        records: list[dict[str, Any]], key: str, spec: DatasetSpec
+    ) -> None:
+        """Ensure every real fetched record carries provenance_url, source_revision, and source_provenance."""
+        download_mode = spec.fetch_config.get("download_mode") or spec.source_type
+        for rec in records:
+            if rec.get("_join_only"):
+                continue
+            if not rec.get("provenance_url") and spec.provenance_url:
+                rec["provenance_url"] = spec.provenance_url
+            if not rec.get("source_revision") and spec.revision:
+                rec["source_revision"] = spec.revision
+            if not rec.get("source_provenance"):
+                rec["source_provenance"] = {
+                    "adapter": download_mode,
+                    "dataset": key,
+                    "source_file": rec.get("source_file"),
+                    "source_revision": spec.revision,
+                    "provenance_url": spec.provenance_url,
+                }
+
+    async def _dispatch_fetch(
+        self, key: str, spec: DatasetSpec, dataset_dir: Path
+    ) -> list[dict[str, Any]]:
+
         # Explicit local artifact adapters run before the generic image scan.
         # This preserves source structure/metadata and gives Figma2Code and
         # MobileViews deterministic identities without changing any remote
@@ -209,7 +240,7 @@ class DatasetFetcher:
         existing_images = [f for f in dataset_dir.rglob("*") if f.is_file() and f.suffix.lower() in image_extensions]
         if existing_images:
             log.info("local_dataset_images_found", dataset=key, count=len(existing_images))
-            return self._scan_downloaded_files(key, dataset_dir)
+            return self._scan_downloaded_files(key, dataset_dir, spec=spec)
 
         # BUG FIX: pd12m and cc12m are metadata-only HF repos — parquet
         # files with an image-URL column, not bundled image files (this was
@@ -325,10 +356,7 @@ class DatasetFetcher:
             scan_path = Path(spec.fetch_config.get("local_path", dataset_dir))
             if not scan_path.is_absolute():
                 scan_path = self._config.data_root / scan_path
-            records = self._scan_downloaded_files(key, scan_path)
-            sample_size = spec.fetch_config.get("sample_size")
-            if sample_size and len(records) > sample_size:
-                records = records[:sample_size]
+            records = self._scan_downloaded_files(key, scan_path, spec=spec)
             return records
         else:
             log.error("unknown_source_type", dataset=key, source_type=spec.source_type)
@@ -1897,6 +1925,31 @@ class DatasetFetcher:
                         with part.open("rb") as infile:
                             shutil.copyfileobj(infile, outfile, length=1024 * 1024)
 
+        # Handle POSIX split archives (`*_aa`, `*_ab`, ..., e.g. OS-Atlas windows_image_aa..ad).
+        for first_part in directory.rglob("*_aa"):
+            if not first_part.is_file():
+                continue
+            prefix = str(first_part)[:-2]
+            second_part = Path(f"{prefix}ab")
+            if not second_part.is_file():
+                continue
+            combined_zip = Path(f"{prefix}combined.zip")
+            if combined_zip.exists():
+                continue
+            parts_alpha: list[Path] = []
+            for idx in range(26 * 26):
+                suffix = chr(ord("a") + idx // 26) + chr(ord("a") + idx % 26)
+                candidate = Path(f"{prefix}{suffix}")
+                if not candidate.is_file():
+                    break
+                parts_alpha.append(candidate)
+            if len(parts_alpha) > 1:
+                log.info("concatenating_alpha_split_zip", base=str(combined_zip), parts=len(parts_alpha))
+                with combined_zip.open("wb") as outfile:
+                    for part in parts_alpha:
+                        with part.open("rb") as infile:
+                            shutil.copyfileobj(infile, outfile, length=1024 * 1024)
+
         archive_paths = [
             path
             for path in directory.rglob("*")
@@ -1973,10 +2026,7 @@ class DatasetFetcher:
             )
             return []
 
-        records = self._scan_downloaded_files(key, Path(snapshot_dir))
-        sample_size = spec.fetch_config.get("sample_size")
-        if sample_size and len(records) > sample_size:
-            records = records[:sample_size]
+        records = self._scan_downloaded_files(key, Path(snapshot_dir), spec=spec)
         return records
 
     async def _fetch_github(
@@ -2202,8 +2252,28 @@ class DatasetFetcher:
             raise
         os.replace(part_path, file_path)
 
+    @staticmethod
+    def _load_manifest_allowlist(
+        directory: Path,
+        manifest_rel_path: str,
+        image_key: str = "image",
+    ) -> set[str]:
+        """Load allowed relative/normalized image paths from a JSON manifest (e.g. OmniACT train.json)."""
+        manifest_path = directory / manifest_rel_path
+        if not manifest_path.is_file():
+            raise FetchSafetyError(f"include_manifest_json not found: {manifest_path}")
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        allowed: set[str] = set()
+        entries = payload.values() if isinstance(payload, dict) else payload
+        if isinstance(entries, list) or hasattr(entries, "__iter__"):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get(image_key):
+                    norm = str(entry[image_key]).replace("\\", "/").lstrip("./").lower()
+                    allowed.add(norm)
+        return allowed
+
     def _scan_downloaded_files(
-        self, dataset_key: str, directory: Path
+        self, dataset_key: str, directory: Path, *, spec: DatasetSpec | None = None
     ) -> list[dict[str, Any]]:
         """Scan downloaded directory for image files and return record metadata."""
         import json
@@ -2219,7 +2289,41 @@ class DatasetFetcher:
             except Exception:
                 pass
 
-        img_files = [f for f in directory.rglob("*") if f.is_file() and f.suffix.lower() in image_extensions]
+        fetch_cfg = spec.fetch_config if spec is not None else {}
+        exclude_subs = [
+            str(s).lower() for s in (fetch_cfg.get("exclude_path_substrings") or [])
+        ]
+        manifest_allowlist: set[str] | None = None
+        if fetch_cfg.get("include_manifest_json"):
+            manifest_allowlist = self._load_manifest_allowlist(
+                directory,
+                str(fetch_cfg["include_manifest_json"]),
+                str(fetch_cfg.get("manifest_image_key", "image")),
+            )
+
+        img_files = sorted(
+            f for f in directory.rglob("*") if f.is_file() and f.suffix.lower() in image_extensions
+        )
+        if exclude_subs or manifest_allowlist is not None:
+            filtered_files: list[Path] = []
+            for f in img_files:
+                rel_posix = f.relative_to(directory).as_posix().lower()
+                if exclude_subs and any(sub in rel_posix for sub in exclude_subs):
+                    continue
+                if manifest_allowlist is not None:
+                    parts = rel_posix.split("/")
+                    matched = any(
+                        "/".join(parts[idx:]) in manifest_allowlist
+                        for idx in range(len(parts))
+                    )
+                    if not matched:
+                        continue
+                filtered_files.append(f)
+            img_files = filtered_files
+
+        sample_size = fetch_cfg.get("sample_size")
+        if sample_size and len(img_files) > int(sample_size):
+            img_files = img_files[: int(sample_size)]
 
         def _process_image_file(file_path: Path) -> dict[str, Any] | None:
             try:

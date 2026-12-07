@@ -14,7 +14,7 @@ Return a JSON object with exactly these fields:
 - `resolution_adequate`: Boolean. True if the image is sharp and not visibly pixelated/compressed.
 - `is_complete_ui`: Boolean. True if the screenshot shows a complete, usable UI state (not a loading spinner, crash dialog, or partial render).
 - `design_era`: String. Rough design era: "legacy" (pre-2015 skeuomorphic), "flat" (2015-2019 material/flat), "modern" (2020+ neomorphism/glassmorphism/contemporary).
-- `issues`: List of strings. Specific quality problems detected (e.g., "text_truncated", "broken_layout", "placeholder_content", "low_contrast", "excessive_whitespace", "watermark_visible", "screenshot_artifact").
+- `issues`: List of strings. Specific quality problems detected (e.g., "text_truncated", "broken_layout", "placeholder_content", "unloaded_hero", "low_contrast", "excessive_whitespace", "watermark_visible", "screenshot_artifact", "license_page", "readme_cover", "system_overlay", "cookie_banner").
 - `confidence`: Float 0.0–1.0.
 
 ## Rules
@@ -22,6 +22,9 @@ Return a JSON object with exactly these fields:
 2. Screenshots of real apps in production states are generally higher quality than mockups or wireframes.
 3. Debug/developer UI (logcat, terminal, IDE) should score low — these are not design training data.
 4. Partial screenshots (cropped mid-element) should score lower than complete views.
-5. If the image is a photograph, artwork, illustration, or graphic design rather than a software interface, evaluate its overall visual composition, clarity, and aesthetic appeal; set is_complete_ui = true if the image is uncorrupted, and set design_era = "modern".
-6. Base your assessment STRICTLY on the visible image pixels. Do NOT hallucinate quality issues, and do NOT penalize a design based on assumptions. Your evaluation must be grounded entirely in what is visually discernible.
+5. Non-UI cover/license/readme slides (such as Figma Community "Personal Use License", attribution notices, or text-only documentation cards) are NOT UI designs: score <= 0.30, set `is_complete_ui = false`, and include `"license_page"` or `"readme_cover"` in `issues`.
+6. Screenshots obscured by an OS system share sheet, permission popup, or dimmed full-screen cookie-consent modal blocking the page should set `is_complete_ui = false` and include `"system_overlay"` or `"cookie_banner"` in `issues`.
+7. Boxed pages with large empty gray/white margins (>60% uniform void around a small block) or unloaded gray hero image placeholders must include `"excessive_whitespace"` or `"unloaded_hero"` in `issues` and score <= 0.65.
+8. If the image is a photograph, artwork, illustration, or graphic design rather than a software interface, evaluate its overall visual composition, clarity, and aesthetic appeal; set is_complete_ui = true if the image is uncorrupted, and set design_era = "modern".
+9. Base your assessment STRICTLY on the visible image pixels. Do NOT hallucinate quality issues, and do NOT penalize a design based on assumptions. Your evaluation must be grounded entirely in what is visually discernible.
 

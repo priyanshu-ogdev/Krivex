@@ -24,6 +24,52 @@ def _read_image_size(path: Path) -> tuple[int, int]:
         return im.size
 
 
+_SOFTWARE_UI_DATASETS = frozenset({
+    "rico_semantic",
+    "figma2code",
+    "android_control",
+    "seeclick_web",
+    "ui2app",
+    "omniact",
+    "os_atlas_desktop",
+    "os_atlas_mobile",
+    "showui_web",
+})
+
+
+def _has_excessive_uniform_border(path: Path) -> tuple[bool, float, float]:
+    """Detect images dominated by a uniform blank border/void around a tiny inner region.
+
+    Calibrated on Crello/SeeClick/Figma2Code samples: clean minimalist designs
+    span >= 45% content bounding-box area, whereas boxed gray-void pages and
+    padded cards span <= 36% with >= 65% uniform border pixels.
+    """
+    import numpy as np
+
+    with Image.open(path) as im:
+        arr = np.asarray(im.convert("RGB").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.int16)
+
+    perim = np.vstack([
+        arr[:2, :, :].reshape(-1, 3),
+        arr[-2:, :, :].reshape(-1, 3),
+        arr[:, :2, :].reshape(-1, 3),
+        arr[:, -2:, :].reshape(-1, 3),
+    ])
+    med = np.median(perim, axis=0)
+    perim_uniform = float(np.mean(np.max(np.abs(perim - med), axis=1) <= 12))
+    if perim_uniform < 0.88:
+        return False, 0.0, 1.0
+
+    dist = np.max(np.abs(arr - med), axis=2)
+    bg_frac = float(np.mean(dist <= 10))
+    ys, xs = np.where(dist > 10)
+    if len(xs) == 0:
+        return False, 1.0, 0.0
+    bbox_area_frac = float(((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1)) / (128 * 128))
+    is_excessive = bg_frac >= 0.65 and 0.01 <= bbox_area_frac <= 0.36
+    return is_excessive, bg_frac, bbox_area_frac
+
+
 @register_stage("s03_quality")
 class QualityStage(Stage):
     name = "s03_quality"
@@ -71,7 +117,9 @@ class QualityStage(Stage):
                 except Exception:
                     pass
 
-            if w < min_res[0] or h < min_res[1]:
+            min_dim_limit = min(min_res[0], min_res[1])
+            is_adequate_res = min(w, h) >= min_dim_limit and max(w, h) >= max(min_res[0], min_res[1])
+            if not is_adequate_res:
                 return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Below min resolution: {w}x{h}", "exclusion_reason": "below_min_resolution", "w": w, "h": h}
             if w > max_res[0] or h > max_res[1]:
                 return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Above max resolution: {w}x{h}", "exclusion_reason": "above_max_resolution", "w": w, "h": h}
@@ -88,54 +136,182 @@ class QualityStage(Stage):
             if quality_out.aesthetic_score is None or math.isnan(quality_out.aesthetic_score) or math.isinf(quality_out.aesthetic_score):
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Invalid aesthetic score (NaN/Inf)", "exclusion_reason": "inference_failed", "w": w, "h": h}
 
+            # 1. Fatal technical defect filter with exhaustive stem matching
+            def _detect_fatal_defect(issues_list: list[str]) -> str | None:
+                for raw_iss in (issues_list or []):
+                    ilow = raw_iss.lower()
+                    if "watermark" in ilow:
+                        return "defect_watermark_visible"
+                    if "error" in ilow:
+                        return "defect_error_state"
+                    if "debug" in ilow:
+                        return "defect_debug_view"
+                    if "broken" in ilow or "partial_render" in ilow or "wireframe" in ilow:
+                        return "defect_broken_layout"
+                    if "loading" in ilow or "spinner" in ilow:
+                        return "defect_loading_state"
+                    if "crash" in ilow or "not_a_production_ui" in ilow:
+                        return "defect_broken_layout"
+                    if "screenshot_artifact" in ilow or "partial_screenshot" in ilow or "partial_view" in ilow:
+                        return "defect_broken_layout"
+                    if "placeholder_content" in ilow or "unloaded_hero" in ilow:
+                        return "defect_broken_layout"
+                    if "license_page" in ilow or "readme_cover" in ilow:
+                        return "defect_non_design_content"
+                    if "system_overlay" in ilow or "share_sheet" in ilow or "cookie_banner" in ilow:
+                        return "defect_broken_layout"
+                    if "not_a_software_interface" in ilow or "not_a_ui" in ilow or "abstract_composition" in ilow or "product_photography" in ilow:
+                        return "defect_non_design_content"
+                return None
+
+            fatal_defect_reason = _detect_fatal_defect(quality_out.issues)
+            if fatal_defect_reason:
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": f"Fatal defect detected in issues: {quality_out.issues}",
+                    "exclusion_reason": fatal_defect_reason,
+                    "score": quality_out.aesthetic_score,
+                    "out": quality_out.model_dump(),
+                    "w": w,
+                    "h": h,
+                }
+
+            # 2. Content emptiness / Minimal canvas leak filter (False Positive prevention)
+            # Rejects solid color blocks, single-URL corporate back covers, and near-empty layouts
+            has_empty_content = any(
+                iss.lower() in ("excessive_whitespace", "minimal_content", "empty_content")
+                for iss in (quality_out.issues or [])
+            )
+            if has_empty_content and quality_out.aesthetic_score <= 0.72:
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": f"Minimal content / excessive whitespace leak detected (score: {quality_out.aesthetic_score:.2f})",
+                    "exclusion_reason": "defect_empty_content",
+                    "score": quality_out.aesthetic_score,
+                    "out": quality_out.model_dump(),
+                    "w": w,
+                    "h": h,
+                }
+
+            try:
+                is_void, bg_frac, bbox_area = await asyncio.to_thread(_has_excessive_uniform_border, img_path)
+            except Exception:
+                is_void, bg_frac, bbox_area = False, 0.0, 1.0
+            if is_void:
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": f"Excessive uniform border/void (bg_frac={bg_frac:.2f}, content_area={bbox_area:.2f})",
+                    "exclusion_reason": "defect_empty_content",
+                    "score": quality_out.aesthetic_score,
+                    "out": quality_out.model_dump(),
+                    "w": w,
+                    "h": h,
+                }
+
+            # 3. Uniform Legacy Era Purging
+            is_software_ui = getattr(rec, "source_dataset", None) in _SOFTWARE_UI_DATASETS
+
+            if purge_legacy_era and quality_out.design_era == "legacy":
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": f"Legacy design era ({quality_out.design_era}) purged to prevent aesthetic decay",
+                    "exclusion_reason": "legacy_design_era",
+                    "score": quality_out.aesthetic_score,
+                    "out": quality_out.model_dump(),
+                    "w": w,
+                    "h": h,
+                }
+
+            if require_complete_ui and is_software_ui and quality_out.is_complete_ui is False:
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": "Incomplete UI screenshot crop (missing viewport context)",
+                    "exclusion_reason": "incomplete_ui_crop",
+                    "score": quality_out.aesthetic_score,
+                    "out": quality_out.model_dump(),
+                    "w": w,
+                    "h": h,
+                }
+
+            # 4. Resolution adequacy (evaluated after fatal defects and era checks)
             if quality_out.resolution_adequate is False:
-                return {"id": rec.id, "status": "excluded_low_quality", "reason": "Resolution judged inadequate by VLM quality model", "exclusion_reason": "resolution_inadequate", "score": quality_out.aesthetic_score, "out": quality_out.model_dump(), "w": w, "h": h}
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": "Resolution judged inadequate by VLM quality model",
+                    "exclusion_reason": "resolution_inadequate",
+                    "score": quality_out.aesthetic_score,
+                    "out": quality_out.model_dump(),
+                    "w": w,
+                    "h": h,
+                }
 
-            if purge_legacy_era and getattr(rec, "domain", None) == "ui_first" and quality_out.design_era == "legacy":
-                return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Legacy design era ({quality_out.design_era}) purged to prevent aesthetic decay", "exclusion_reason": "legacy_design_era", "score": quality_out.aesthetic_score, "out": quality_out.model_dump(), "w": w, "h": h}
-
-            if require_complete_ui and getattr(rec, "domain", None) == "ui_first" and quality_out.is_complete_ui is False:
-                return {"id": rec.id, "status": "excluded_low_quality", "reason": "Incomplete UI screenshot crop (missing viewport context)", "exclusion_reason": "incomplete_ui_crop", "score": quality_out.aesthetic_score, "out": quality_out.model_dump(), "w": w, "h": h}
-
+            # 5. Aesthetic Score Threshold
             if quality_out.aesthetic_score < threshold:
-                return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Aesthetic score {quality_out.aesthetic_score:.3f} < {threshold}", "exclusion_reason": "below_aesthetic_threshold", "score": quality_out.aesthetic_score, "out": quality_out.model_dump(), "w": w, "h": h}
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": f"Aesthetic score {quality_out.aesthetic_score:.3f} < {threshold}",
+                    "exclusion_reason": "below_aesthetic_threshold",
+                    "score": quality_out.aesthetic_score,
+                    "out": quality_out.model_dump(),
+                    "w": w,
+                    "h": h,
+                }
             else:
-                return {"id": rec.id, "status": "quality_scored", "score": quality_out.aesthetic_score, "out": quality_out.model_dump(), "w": w, "h": h}
+                return {
+                    "id": rec.id,
+                    "status": "quality_scored",
+                    "score": quality_out.aesthetic_score,
+                    "out": quality_out.model_dump(),
+                    "w": w,
+                    "h": h,
+                }
 
-        batch_concurrency = stage_cfg.get("batch_size", 128)
+        batch_concurrency = stage_cfg.get("batch_size", 512)
         sem = asyncio.Semaphore(batch_concurrency)
         async def _bounded_process(rec):
             async with sem:
                 return await _process(rec)
 
-        tasks = [asyncio.create_task(_bounded_process(rec)) for rec in records]
-        results = await asyncio.gather(*tasks)
+        FLUSH_BATCH = stage_cfg.get("batch_size", 512)
+        for i in range(0, len(records), FLUSH_BATCH):
+            batch_recs = records[i : i + FLUSH_BATCH]
+            tasks = [asyncio.create_task(_bounded_process(rec)) for rec in batch_recs]
+            batch_results = await asyncio.gather(*tasks)
 
-        updates: list[dict[str, Any]] = []
-        for res in results:
-            w, h = res.get("w"), res.get("h")
-            status = res["status"]
-            update_item: dict[str, Any] = {
-                "id": res["id"],
-                "new_status": status,
-                "aesthetic_score": res.get("score"),
-                "quality_output": res.get("out"),
-                "image_width": w,
-                "image_height": h,
-            }
-            if status == "quality_scored":
-                processed += 1
-            else:
-                update_item["reason"] = res.get("reason")
-                update_item["exclusion_reason"] = res.get("exclusion_reason")
-                if status == "excluded_failed":
-                    failed += 1
+            updates: list[dict[str, Any]] = []
+            for res in batch_results:
+                w, h = res.get("w"), res.get("h")
+                status = res["status"]
+                update_item: dict[str, Any] = {
+                    "id": res["id"],
+                    "new_status": status,
+                    "aesthetic_score": res.get("score"),
+                    "quality_output": res.get("out"),
+                    "image_width": w,
+                    "image_height": h,
+                }
+                if status == "quality_scored":
+                    processed += 1
+                    update_item["exclusion_reason"] = None
                 else:
-                    excluded += 1
-            updates.append(update_item)
+                    update_item["reason"] = res.get("reason")
+                    update_item["exclusion_reason"] = res.get("exclusion_reason")
+                    if status == "excluded_failed":
+                        failed += 1
+                    else:
+                        excluded += 1
+                updates.append(update_item)
 
-        if updates:
-            manifest.bulk_update_records(updates, stage="quality")
+            if updates:
+                manifest.bulk_update_records(updates, stage="quality")
+            log.info("stage3_microbatch_flushed", chunk_processed=len(batch_recs), total_processed=processed, total_excluded=excluded, total_failed=failed)
 
         result.records_processed = processed
         result.records_excluded = excluded

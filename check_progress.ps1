@@ -77,10 +77,25 @@ except Exception as e:
 # ── 3. Stage 10 & Stage 12 Verification ────────────────────────────────────────
 Write-Host "`n--- Downstream Stage Verification ---" -ForegroundColor Cyan
 $Stage10Report  = Join-Path $RepoRoot "data_krivex\audit_reports"
+$Stage10Json    = Join-Path $Stage10Report "latest_audit.json"
 $Stage12Export  = Join-Path $RepoRoot "data_krivex\model_data\polish_qwen_image21\manifest.jsonl"
 $Stage12Summary = Join-Path $RepoRoot "data_krivex\model_data\polish_qwen_image21\manifest_summary.json"
 
-$hasAudit = Test-Path $Stage10Report
+$hasAudit = $false
+$auditSummary = "In queue (executes after Stage 9)"
+if (Test-Path $Stage10Json) {
+    try {
+        $auditObj = Get-Content $Stage10Json -Raw | ConvertFrom-Json
+        if ($auditObj.pipeline_passes -eq $true -and [int]$auditObj.total_audited -gt 0) {
+            $hasAudit = $true
+            $auditSummary = "PASSED ($($auditObj.passed)/$($auditObj.total_audited) audited, pass_rate=$($auditObj.pass_rate))"
+        } else {
+            $auditSummary = "NOT PASSED / STALE (total_audited=$($auditObj.total_audited), pipeline_passes=$($auditObj.pipeline_passes))"
+        }
+    } catch {
+        $auditSummary = "Report unreadable at $Stage10Json"
+    }
+}
 $hasExport = $false
 if (Test-Path $Stage12Export) {
     $item = Get-Item $Stage12Export
@@ -90,9 +105,9 @@ if (Test-Path $Stage12Export) {
 }
 
 if ($hasAudit) {
-    Write-Host "  [OK] Stage 10 (VLM Audit Gate)     : Reports generated under data_krivex/audit_reports" -ForegroundColor Green
+    Write-Host "  [OK] Stage 10 (VLM Audit Gate)     : $auditSummary" -ForegroundColor Green
 } else {
-    Write-Host "  [..] Stage 10 (VLM Audit Gate)     : In queue (executes after Stage 9)" -ForegroundColor Gray
+    Write-Host "  [..] Stage 10 (VLM Audit Gate)     : $auditSummary" -ForegroundColor Gray
 }
 
 if ($hasExport) {

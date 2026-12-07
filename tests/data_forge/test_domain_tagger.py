@@ -32,7 +32,8 @@ class TestExplicitUIFirstSources:
         for source in (
             "rico_core", "rico_semantic", "clay", "enrico",
             "webui", "screen2words", "uicrit",
-            "screenspot", "seeclick", "android_control", "mind2web",
+            "screenspot", "seeclick", "seeclick_web", "android_control", "mind2web",
+            "ui2app", "omniact", "os_atlas_desktop", "os_atlas_mobile", "showui_web",
         ):
             rec = _record(source, structure_output=None)
             assert tag_domain(rec) == "ui_first", f"{source} should tag as ui_first"
