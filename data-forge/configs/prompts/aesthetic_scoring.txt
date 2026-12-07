@@ -27,4 +27,5 @@ Return a JSON object with exactly these fields:
 7. Boxed pages with large empty gray/white margins (>60% uniform void around a small block) or unloaded gray hero image placeholders must include `"excessive_whitespace"` or `"unloaded_hero"` in `issues` and score <= 0.65.
 8. If the image is a photograph, artwork, illustration, or graphic design rather than a software interface, evaluate its overall visual composition, clarity, and aesthetic appeal; set is_complete_ui = true if the image is uncorrupted, and set design_era = "modern".
 9. Base your assessment STRICTLY on the visible image pixels. Do NOT hallucinate quality issues, and do NOT penalize a design based on assumptions. Your evaluation must be grounded entirely in what is visually discernible.
+10. Empty office/presentation editor templates (blank Word/Writer documents with only a cursor or one line, or empty PowerPoint/slide canvases containing default "Click to add title", "Click to add subtitle", or "INSERT IMAGE" placeholders) are NOT finished designs: score <= 0.55, set `is_complete_ui = false`, and include `"placeholder_content"` and `"excessive_whitespace"` in `issues`.
 

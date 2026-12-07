@@ -1027,7 +1027,15 @@ class Manifest:
                 f"""SELECT id, content_hash_sha256
                     FROM records
                     WHERE content_hash_sha256 IN ({placeholders})
-                      AND status != 'excluded_duplicate'
+                      AND status NOT IN (
+                          'fetched',
+                          'excluded_duplicate',
+                          'excluded_low_quality',
+                          'excluded_unsafe',
+                          'excluded_failed',
+                          'excluded_pending_review',
+                          'excluded_license_unverified'
+                      )
                     ORDER BY CASE WHEN status = 'training_pool' THEN 1
                                   WHEN status = 'deduped' THEN 2
                                   ELSE 3 END, rowid ASC""",
@@ -1052,7 +1060,7 @@ class Manifest:
     def get_records_by_ids(self, record_ids: list[str]) -> list[ManifestRecord]:
         if not record_ids:
             return []
-        records: list[ManifestRecord] = []
+        by_id: dict[str, ManifestRecord] = {}
         chunk_size = 900
         for i in range(0, len(record_ids), chunk_size):
             batch = record_ids[i : i + chunk_size]
@@ -1060,8 +1068,10 @@ class Manifest:
             rows = self._conn.execute(
                 f"SELECT * FROM records WHERE id IN ({placeholders})", batch
             ).fetchall()
-            records.extend(_row_to_record(r) for r in rows)
-        return records
+            for r in rows:
+                rec = _row_to_record(r)
+                by_id[rec.id] = rec
+        return [by_id[rid] for rid in record_ids if rid in by_id]
 
     def filter_active_ids(self, record_ids: list[str]) -> list[str]:
         """Ultra-fast ID filter that checks status directly in SQLite without instantiating records."""

@@ -38,6 +38,13 @@ _SOFTWARE_UI_DATASETS = frozenset({
     "figma_slides",
 })
 
+# DocLayNet categories that mirror banned academic-LaTeX / patent / legal text-wall corpora
+_DOCLAYNET_EXCLUDED_CATEGORIES = frozenset({
+    "scientific_articles",
+    "patents",
+    "laws_and_regulations",
+})
+
 
 def _has_excessive_uniform_border(path: Path) -> tuple[bool, float, float]:
     """Detect images dominated by a uniform blank border/void around a tiny inner region.
@@ -127,6 +134,16 @@ class QualityStage(Stage):
                 return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Above max resolution: {w}x{h}", "exclusion_reason": "above_max_resolution", "w": w, "h": h}
             if max(w, h) / max(min(w, h), 1) > max_aspect_ratio:
                 return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Extreme aspect ratio: {w}x{h} (>{max_aspect_ratio}:1)", "exclusion_reason": "extreme_aspect_ratio", "w": w, "h": h}
+
+            if rec.source_dataset == "doclaynet" and (rec.source_caption or "").strip().lower() in _DOCLAYNET_EXCLUDED_CATEGORIES:
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": f"Excluded monochrome/text-wall DocLayNet category: {rec.source_caption}",
+                    "exclusion_reason": "defect_non_design_content",
+                    "w": w,
+                    "h": h,
+                }
 
             try:
                 quality_out = await tier1.score_quality(img_path)

@@ -63,9 +63,11 @@ stages:
     semantic_dedup: true
     embedding_model: openai/clip-vit-large-patch14-336
     embedding_batch_size: 512
-    faiss_index_type: IVF4096,Flat
+    faiss_index_type: Flat
     faiss_nprobe: 64
     similarity_threshold: 0.95
+    eval_overlap_threshold: 0.90
+    group_similarity_threshold: 0.88
   s03_quality:
     enabled: true
     aesthetic_score_threshold: 0.70

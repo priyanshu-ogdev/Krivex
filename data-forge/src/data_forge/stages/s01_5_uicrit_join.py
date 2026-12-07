@@ -57,10 +57,10 @@ class UICritJoinStage(Stage):
             target_datasets = tuple(configured_targets or ())
 
         uicrit_spec = config.datasets.get(annotation_key)
-        if uicrit_spec is None or not uicrit_spec.annotation_only:
+        if uicrit_spec is None or not uicrit_spec.enabled or not uicrit_spec.annotation_only:
             log.info(
                 "uicrit_join_skipped",
-                reason="annotation dataset is not configured as annotation_only",
+                reason="annotation dataset is missing, disabled, or not annotation_only",
                 annotation_dataset=annotation_key,
             )
             return result

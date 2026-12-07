@@ -455,3 +455,159 @@ async def test_solid_blank_rejected_and_minimalist_slide_allowed(tmp_path: Path)
     assert manifest.get_record(by_file["blank_win.png"]).status == "excluded_low_quality"
     assert manifest.get_record(by_file["minimal_slide.png"]).status == "quality_scored"
     manifest.close()
+
+
+@pytest.mark.asyncio
+async def test_s03_quality_excludes_doclaynet_scientific_and_patent_categories(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+    paths = []
+    for idx, cat in enumerate(("scientific_articles", "patents", "laws_and_regulations", "financial_reports")):
+        p = tmp_path / "raw" / f"doc_{idx}.png"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        im = Image.new("RGB", (600, 600), (245, 245, 245))
+        draw = ImageDraw.Draw(im)
+        draw.rectangle([30, 30, 570, 570], fill=(30, 50, 90))
+        im.save(p)
+        paths.append((cat, p))
+
+    manifest.bulk_create_records(
+        [
+            {
+                "source_file": p.name,
+                "image_path": str(p.relative_to(tmp_path)),
+                "content_hash_sha256": f"{i}" * 64,
+                "image_width": 600,
+                "image_height": 600,
+                "source_caption": cat,
+            }
+            for i, (cat, p) in enumerate(paths)
+        ],
+        source_dataset="doclaynet",
+        license_verified=True,
+    )
+    recs = manifest.query_by_dataset("doclaynet")
+    for r in recs:
+        manifest.update_record(r.id, "test", new_status="deduped")
+    by_cat = {r.source_caption: r.id for r in recs}
+
+    good_q = QualityOutput(aesthetic_score=0.80, issues=[], rationale="Financial report", is_complete_ui=True)
+    with patch("data_forge.stages.s03_quality.Tier1Engine") as mock_t1:
+        mock_t1.return_value.score_quality = AsyncMock(return_value=good_q)
+        res = await QualityStage().run(manifest, cfg, [r.id for r in recs], engine=MagicMock())
+        assert mock_t1.return_value.score_quality.await_count == 1
+
+    assert res.records_processed == 1
+    assert res.records_excluded == 3
+    for blocked in ("scientific_articles", "patents", "laws_and_regulations"):
+        r = manifest.get_record(by_cat[blocked])
+        assert r.status == "excluded_low_quality"
+        assert r.exclusion_reason == "defect_non_design_content"
+    assert manifest.get_record(by_cat["financial_reports"]).status == "quality_scored"
+    manifest.close()
+
+
+@pytest.mark.asyncio
+async def test_s02_dedup_priority_eval_firewall_and_group_clustering(tmp_path: Path) -> None:
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import torch
+    from data_forge.stages.s02_dedup import DedupStage
+
+    cfg = _make_config(tmp_path)
+    cfg.resolved_paths["heldout"] = tmp_path / "heldout"
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+
+    # 1. External eval: one loose PNG + one parquet image + ignored mask_img column
+    eval_loose_dir = tmp_path / "heldout" / "external_eval" / "ui_vision"
+    eval_loose_dir.mkdir(parents=True, exist_ok=True)
+    eval_png = eval_loose_dir / "eval_screen.png"
+    Image.new("RGB", (512, 512), (240, 20, 20)).save(eval_png)
+
+    import io
+    buf_src = io.BytesIO()
+    Image.new("RGB", (512, 512), (20, 220, 40)).save(buf_src, format="PNG")
+    buf_mask = io.BytesIO()
+    Image.new("RGB", (512, 512), (255, 255, 255)).save(buf_mask, format="PNG")
+    eval_pq_dir = tmp_path / "heldout" / "external_eval" / "screenspot"
+    eval_pq_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"image": [buf_src.getvalue()], "mask_img": [buf_mask.getvalue()]}),
+        eval_pq_dir / "eval.parquet",
+    )
+
+    # 2. Training candidates:
+    #    - low_res_dup (200x200) appears BEFORE high_res_canonical (1000x1000) with identical bytes -> high_res must win!
+    #    - eval_hit matches eval_png -> blocked by external_eval firewall
+    #    - unique_clean -> kept & assigned source_group_id
+    raw_dir = tmp_path / "raw" / "crello"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    small_p = raw_dir / "small.png"
+    Image.new("RGB", (200, 200), (20, 40, 240)).save(small_p)
+    big_p = raw_dir / "big.png"
+    Image.new("RGB", (1000, 1000), (20, 40, 240)).save(big_p)
+    eval_match_p = raw_dir / "eval_match.png"
+    Image.new("RGB", (600, 600), (240, 20, 20)).save(eval_match_p)
+    unique_p = raw_dir / "unique.png"
+    Image.new("RGB", (600, 600), (20, 180, 200)).save(unique_p)
+
+    from data_forge.utils.hashing import sha256_file
+    r_small = manifest.create_record(
+        "crello", source_file="small.png", image_path=str(small_p.relative_to(tmp_path)),
+        content_hash_sha256="samehash" + "0" * 56, image_width=200, image_height=200, file_size_bytes=100,
+    )
+    r_big = manifest.create_record(
+        "crello", source_file="big.png", image_path=str(big_p.relative_to(tmp_path)),
+        content_hash_sha256="samehash" + "0" * 56, image_width=1000, image_height=1000, file_size_bytes=5000,
+    )
+    r_eval = manifest.create_record(
+        "crello", source_file="eval_match.png", image_path=str(eval_match_p.relative_to(tmp_path)),
+        content_hash_sha256=sha256_file(eval_match_p), image_width=600, image_height=600, file_size_bytes=3000,
+    )
+    r_uniq = manifest.create_record(
+        "crello", source_file="unique.png", image_path=str(unique_p.relative_to(tmp_path)),
+        content_hash_sha256=sha256_file(unique_p), image_width=600, image_height=600, file_size_bytes=3200,
+    )
+
+    class _ColorClipModel:
+        device = "cpu"
+        dtype = torch.float32
+        def get_image_features(self, **kwargs):
+            pv = kwargs["pixel_values"]
+            # Map RGB means cleanly to distinct unit vectors
+            feats = pv.mean(dim=(2, 3))
+            return feats
+
+    class _ColorClipProc:
+        def __call__(self, images, return_tensors="pt", padding=True):
+            arrs = [torch.from_numpy(np.array(im.resize((32, 32)), dtype=np.float32) / 255.0).permute(2, 0, 1) for im in images]
+            return {"pixel_values": torch.stack(arrs)}
+
+    eng = MagicMock()
+    eng.clip_model = _ColorClipModel()
+    eng.clip_processor = _ColorClipProc()
+
+    res = await DedupStage().run(manifest, cfg, [r_small.id, r_big.id, r_eval.id, r_uniq.id], engine=eng)
+    assert manifest.get_record(r_big.id).status == "deduped"
+    assert manifest.get_record(r_small.id).status == "excluded_duplicate"
+    assert manifest.get_record(r_small.id).duplicate_of == r_big.id
+    assert manifest.get_record(r_eval.id).status == "excluded_duplicate"
+    assert manifest.get_record(r_eval.id).exclusion_reason == "external_eval_overlap"
+    uniq_after = manifest.get_record(r_uniq.id)
+    assert uniq_after.status == "deduped"
+    assert uniq_after.source_group_id is not None and uniq_after.source_group_id.startswith("crello_")
+    assert res.metadata["external_eval_overlaps"] >= 1
+    manifest.close()
+
+
+@pytest.mark.asyncio
+async def test_s01_5_uicrit_skips_when_disabled_in_registry(tmp_path: Path) -> None:
+    from data_forge.stages.s01_5_uicrit_join import UICritJoinStage
+
+    cfg = _make_config(tmp_path)
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+    res = await UICritJoinStage().run(manifest, cfg, [], engine=None)
+    assert res.records_processed == 0
+    assert res.records_failed == 0
+    manifest.close()

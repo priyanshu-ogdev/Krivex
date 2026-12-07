@@ -41,7 +41,7 @@ datasets:
     repo_id: cyberagent/crello
     revision: 7997e2f434ee4aa73cf4cdf22c5954cb175872e1
     category: graphic_design
-    expected_record_count: 25000
+    expected_record_count: 23302
     training_eligible: true
     synthetic: false
     synthetic_status: real
@@ -772,7 +772,7 @@ datasets:
     repo_id: ZhihaoNan/AtomBlock-WebUI
     revision: main
     category: web_ui
-    expected_record_count: 50000
+    expected_record_count: 45000
     training_eligible: false
     synthetic: true
     synthetic_status: synthetic
@@ -907,7 +907,7 @@ datasets:
     repo_id: ckg/AndroidControlParsedWithImages-20k
     revision: 4f800d302b41ad026f73cd8e6f4ea4e9d2f578d2
     category: mobile_ui
-    expected_record_count: 18300
+    expected_record_count: 19980
     training_eligible: true
     synthetic: false
     synthetic_status: real
@@ -937,7 +937,7 @@ datasets:
     repo_id: moondream/seeclick
     revision: 3c2cabe59ede641ee7cd2f7f76b1f955d12e88e1
     category: web_ui
-    expected_record_count: 50000
+    expected_record_count: 45000
     training_eligible: true
     synthetic: false
     synthetic_status: real
