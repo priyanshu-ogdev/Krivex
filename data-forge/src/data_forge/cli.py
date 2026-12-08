@@ -250,6 +250,7 @@ def run(
             "1": "s01_fetch",
             "1.5": "s01_5_uicrit_join",
             "1.6": "s01_6_preference_pairs",
+            "1.7": "s01_7_preference_pair_pii",
             "2": "s02_dedup",
             "3": "s03_quality",
             "3.5": "s03_5_pii_scrub",

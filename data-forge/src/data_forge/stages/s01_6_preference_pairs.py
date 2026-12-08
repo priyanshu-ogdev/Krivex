@@ -473,7 +473,11 @@ class PreferencePairsStage(Stage):
                 prompt_key = "safety_classification_general" if is_general else "safety_classification"
                 safety_max_tokens = 48 if is_general else 96
 
-                pair_meta_files = sorted(src_dir.glob("*.json"))
+                pair_meta_files = [
+                    Path(e.path)
+                    for e in sorted(os.scandir(src_dir), key=lambda entry: entry.name)
+                    if e.is_file() and e.name.endswith(".json")
+                ]
                 log.info("preference_pairs_processing_source", dataset=source_key, pairs=len(pair_meta_files), prompt_key=prompt_key)
 
                 # Double-buffer CPU MediaPipe/hash prep for chunk k+1 while chunk k runs VLM safety on GPU
