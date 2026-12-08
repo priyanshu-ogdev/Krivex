@@ -295,7 +295,7 @@ class ModelEngine:
                     resp = await client.get(f"{base_url}/health", timeout=5)
                     if resp.status_code == 200:
                         return
-                except (httpx.ConnectError, httpx.ReadTimeout):
+                except (httpx.ConnectError, httpx.TimeoutException):
                     pass
                 await asyncio.sleep(interval)
 
