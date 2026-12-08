@@ -693,15 +693,16 @@ async def _async_main(args: argparse.Namespace) -> None:
             await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
             return
 
-        # Keep Tier-1 VLM resident through Stage 5.5,
+        # Keep Tier-1 VLM resident across Phase 2 -> borderline closure -> Stage 5.5,
         # then release VRAM completely before Stage 8 VAE encoding and Stage 10 audit.
-        vlm_stages = list(UI_PHASE2_STAGES) + (["s04_5_escalation"] if use_escalation else []) + list(UI_STAGE5_TO_6_STAGES)
+        p2_stages = list(UI_PHASE2_STAGES) + (["s04_5_escalation"] if use_escalation else [])
         async with ModelEngine.vllm_session(cfg, "tier1"):
-            await orchestrator.execute_pipeline(stages_filter=vlm_stages, resume=True)
+            await orchestrator.execute_pipeline(stages_filter=p2_stages, resume=True)
             if not use_escalation and not cfg.get_stage("s04_5_escalation").enabled:
                 b_closed = _finalize_unreviewed_borderline(manifest)
                 if b_closed:
                     print("BORDERLINE_CLOSED:", json.dumps({"excluded_pending_review": b_closed}), flush=True)
+            await orchestrator.execute_pipeline(stages_filter=UI_STAGE5_TO_6_STAGES, resume=True)
         await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
     finally:
         stop_mon.set()

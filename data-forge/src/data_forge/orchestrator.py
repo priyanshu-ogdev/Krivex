@@ -599,17 +599,21 @@ class Orchestrator:
                     if not subchunk_ids:
                         continue
 
+                    run_rec = "s05_recaption" in needed_stages
+                    run_struct = "s06_structure" in needed_stages
+                    run_ocr_unified = "s05_ocr_enrichment" in needed_stages
+
                     raw_records = self.manifest.get_records_by_ids(subchunk_ids)
-                    # Phase 4 recaption and structure only process safe records
-                    safe_records = [r for r in raw_records if r.safety_tier == "safe"]
+                    # Phase 4 recaption and structure only process records at safety_classified (or recaptioned if s05 skipped)
+                    eligible_phase4_statuses = {"safety_classified"} if run_rec else {"safety_classified", "recaptioned"}
+                    safe_records = [
+                        r for r in raw_records
+                        if r.safety_tier == "safe" and r.status in eligible_phase4_statuses
+                    ]
                     if not safe_records:
                         for s in needed_stages:
                             chunk_results[i].stage_results.append(StageResult(stage_name=s))
                         continue
-
-                    run_rec = "s05_recaption" in needed_stages
-                    run_struct = "s06_structure" in needed_stages
-                    run_ocr_unified = "s05_ocr_enrichment" in needed_stages
 
                     start_t = time.monotonic()
                     contexts = await coordinator.process_subchunk(
