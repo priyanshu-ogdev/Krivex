@@ -406,7 +406,8 @@ class InferenceClient:
         if schema is not None:
             body["response_format"] = {"type": "json_object"}
         if self._extra_body:
-            body["extra_body"] = dict(self._extra_body)
+            for k, v in self._extra_body.items():
+                body.setdefault(k, v)
             
         async with self._semaphore:
             response_data = await self._request_with_retry(body)
@@ -448,12 +449,14 @@ class InferenceClient:
                     }
             elif isinstance(parsed, dict) and hasattr(schema, "model_fields"):
                 if "aesthetic_score" in schema.model_fields:
-                    parsed.setdefault("aesthetic_score", 0.75)
+                    if "aesthetic_score" not in parsed or parsed.get("aesthetic_score") is None:
+                        parsed["aesthetic_score"] = 0.0
+                        parsed["confidence"] = 0.0
                     parsed.setdefault("resolution_adequate", True)
                     parsed.setdefault("is_complete_ui", True)
                     parsed.setdefault("design_era", "modern")
                     parsed.setdefault("issues", [])
-                    parsed.setdefault("confidence", 0.95)
+                    parsed.setdefault("confidence", 0.90)
                 elif "tier" in schema.model_fields:
                     parsed.setdefault("tier", "borderline")
                     parsed.setdefault("confidence", 0.5)

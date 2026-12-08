@@ -121,7 +121,7 @@ class ModelEngine:
                 "--enable-prefix-caching",   # SOTA: caches system prompts & vision prefixes across pipeline stages
                 "--max-num-seqs", str(server_cfg.max_num_seqs),
                 "--enforce-eager",
-                "--no-enable-log-requests",  # SOTA: removes stdout/disk IO bottleneck
+                "--disable-log-requests",  # SOTA: removes stdout/disk IO bottleneck
                 "--disable-uvicorn-access-log",  # SOTA: eliminates high-concurrency access log spam
                 "--uvicorn-log-level", "warning",  # SOTA: suppresses noisy uvicorn INFO polling logs
                 "--performance-mode", "throughput",  # SOTA: batch-oriented scheduling for maximum throughput
@@ -136,6 +136,8 @@ class ModelEngine:
                 cmd.append("--trust-remote-code")
             if model_spec.reasoning_parser:
                 cmd.extend(["--reasoning-parser", model_spec.reasoning_parser])
+            if getattr(model_spec, "chat_template_kwargs", None):
+                cmd.extend(["--default-chat-template-kwargs", json.dumps(model_spec.chat_template_kwargs)])
             if model_spec.revision != "main":
                 cmd.extend(["--revision", model_spec.revision])
 
