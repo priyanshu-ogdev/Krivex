@@ -42,21 +42,22 @@ def _compute_renderer_hash() -> str:
         fp = asset_dir / name
         if fp.exists():
             hasher.update(fp.read_bytes())
-    hasher.update(b"krivex.layout_renderer.v2.deterministic_fonts_measured_wrap")
+    hasher.update(b"krivex.layout_renderer.v2.deterministic_fonts_measured_wrap_hidpi")
     return hasher.hexdigest()
 
 
 RENDERER_SPEC_HASH = _compute_renderer_hash()
 RENDERER_VERSION = f"krivex.renderer.v2.{RENDERER_SPEC_HASH[:8]}"
 
-# Global cache for font objects across records to avoid descriptor exhaustion
-_FONT_CACHE: dict[str, dict[str, Any]] = {}
+# Global cache for font objects bucketed by resolution scale
+_FONT_CACHE: dict[float, dict[str, Any]] = {}
 
 
-def _resolve_ui_fonts() -> dict[str, Any]:
-    """Resolves crisp, deterministic, anti-aliased TrueType fonts with cached handles."""
-    if "default" in _FONT_CACHE:
-        return _FONT_CACHE["default"]
+def _resolve_ui_fonts(scale: float = 1.0) -> dict[str, Any]:
+    """Resolves crisp, deterministic, anti-aliased TrueType fonts scaled for high-DPI viewports."""
+    bucket_scale = round(min(2.5, max(1.0, scale)) * 4.0) / 4.0
+    if bucket_scale in _FONT_CACHE:
+        return _FONT_CACHE[bucket_scale]
 
     if not _HAS_PIL:
         raise RuntimeError("Pillow is required for wireframe rendering")
@@ -98,18 +99,21 @@ def _resolve_ui_fonts() -> dict[str, Any]:
 
     bold_path = bold_path or reg_path
 
+    def _sz(base: int) -> int:
+        return max(12, int(round(base * bucket_scale)))
+
     try:
         if reg_path and bold_path:
             resolved = {
-                "display": ImageFont.truetype(bold_path, 30),
-                "title": ImageFont.truetype(bold_path, 22),
-                "header": ImageFont.truetype(bold_path, 18),
-                "body": ImageFont.truetype(reg_path, 14),
-                "button": ImageFont.truetype(bold_path, 14),
-                "caption": ImageFont.truetype(reg_path, 12),
-                "badge": ImageFont.truetype(bold_path, 12),
+                "display": ImageFont.truetype(bold_path, _sz(30)),
+                "title": ImageFont.truetype(bold_path, _sz(22)),
+                "header": ImageFont.truetype(bold_path, _sz(18)),
+                "body": ImageFont.truetype(reg_path, _sz(14)),
+                "button": ImageFont.truetype(bold_path, _sz(14)),
+                "caption": ImageFont.truetype(reg_path, _sz(12)),
+                "badge": ImageFont.truetype(bold_path, _sz(12)),
             }
-            _FONT_CACHE["default"] = resolved
+            _FONT_CACHE[bucket_scale] = resolved
             return resolved
     except Exception as exc:
         log.warning("truetype_font_load_fallback", error=str(exc))
@@ -124,7 +128,7 @@ def _resolve_ui_fonts() -> dict[str, Any]:
         "caption": default_font,
         "badge": default_font,
     }
-    _FONT_CACHE["default"] = resolved
+    _FONT_CACHE[bucket_scale] = resolved
     return resolved
 
 
@@ -206,7 +210,7 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
 
     image = Image.new("RGB", (canvas_w, canvas_h), bg_color)
     draw = ImageDraw.Draw(image)
-    fonts = _resolve_ui_fonts()
+    fonts = _resolve_ui_fonts(scale=min(canvas_w, canvas_h) / 960.0)
 
     for node in sorted(layout.nodes, key=lambda item: (item.z_index, item.id)):
         if node.id == "root" and node.parent is None:
@@ -251,36 +255,39 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
         elif node_type == "button":
             radius = min(8, h // 2)
             draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=accent_color)
-            label = node.text or "Action"
-            btn_text_fill = "#FFFFFF" if not is_dark or accent_color != "#FFFFFF" else "#0F172A"
-            btn_font = fonts["button"]
-            try:
-                tb = draw.textbbox((0, 0), label[:40], font=btn_font)
-                tw = tb[2] - tb[0]
-                th = tb[3] - tb[1]
-                tx = x1 + max(8, (w - tw) // 2)
-                ty = y1 + max(2, (h - th) // 2)
-            except Exception:
-                tx = x1 + 8
-                ty = y1 + max(2, (h - 14) // 2)
-            draw.text((tx, ty), label[:40], fill=btn_text_fill, font=btn_font)
+            label = (node.text or "").strip()
+            if label:
+                btn_text_fill = "#FFFFFF" if not is_dark or accent_color != "#FFFFFF" else "#0F172A"
+                btn_font = fonts["button"]
+                try:
+                    tb = draw.textbbox((0, 0), label[:40], font=btn_font)
+                    tw = tb[2] - tb[0]
+                    th = tb[3] - tb[1]
+                    tx = x1 + max(8, (w - tw) // 2)
+                    ty = y1 + max(2, (h - th) // 2)
+                except Exception:
+                    tx = x1 + 8
+                    ty = y1 + max(2, (h - 14) // 2)
+                draw.text((tx, ty), label[:40], fill=btn_text_fill, font=btn_font)
             continue
 
         # 3. Badge / Banner Archetype
         elif node_type in ("badge", "banner"):
             radius = min(6, max(2, h // 2))
             draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=surface_color, outline=accent_color, width=1)
-            label = node.text or "New"
-            badge_font = fonts["badge"]
-            draw.text((x1 + 6, y1 + max(2, (h - 12) // 2)), label[:30], fill=accent_color, font=badge_font)
+            label = (node.text or "").strip()
+            if label:
+                badge_font = fonts["badge"]
+                draw.text((x1 + 6, y1 + max(2, (h - 12) // 2)), label[:30], fill=accent_color, font=badge_font)
             continue
 
         # 4. Input Field Archetype
         elif node_type == "input":
             draw.rounded_rectangle((x1, y1, x2, y2), radius=4, fill=surface_color, outline=border_color, width=1)
-            label = node.text or node.content_ref or "Enter text..."
-            input_font = fonts["caption"]
-            draw.text((x1 + 8, y1 + max(2, (h - 14) // 2)), label[:60], fill="#94A3B8", font=input_font)
+            label = (node.text or node.content_ref or "").strip()
+            if label:
+                input_font = fonts["caption"]
+                draw.text((x1 + 8, y1 + max(2, (h - 14) // 2)), label[:60], fill="#94A3B8", font=input_font)
             continue
 
         # 5. Divider Line
@@ -377,12 +384,13 @@ def synthesize_record_wireframe(rec: Any, config: Any, output_path: Path | None 
     if not isinstance(structure, dict):
         structure = {"elements": [], "layout_type": "freeform", "hierarchy_depth": 0, "background_style": "solid_light"}
 
+    wf_style = "light" if structure.get("background_style") == "solid_light" else "dark"
     layout = structure_to_layout_ir(
         structure=structure,
         ocr_output=ocr_output,
         canvas_w=target_w,
         canvas_h=target_h,
-        style="dark",
+        style=wf_style,
     )
 
     if output_path is None:
@@ -392,7 +400,7 @@ def synthesize_record_wireframe(rec: Any, config: Any, output_path: Path | None 
         output_path = wireframes_dir / f"{rec.id}.png"
 
     try:
-        return render_wireframe(layout, output_path, style="dark")
+        return render_wireframe(layout, output_path, style=wf_style)
     except Exception as exc:
         log.error("wireframe_synthesis_failed", record_id=rec.id, error=str(exc))
         return None

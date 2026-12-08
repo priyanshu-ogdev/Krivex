@@ -116,7 +116,7 @@ encoders:
     # repo root — engine.py loads it with subfolder="vae" accordingly.
     model_id: "Tongyi-MAI/Z-Image-Turbo"
     revision: "f332072aa78be7aecdf3ee76d5c247082da564a6" # Pinned to immutable commit SHA via scripts/data-forge/pin_revisions.py
-    dtype: "float16"
+    dtype: "bfloat16"
     device: "cuda"
     role: "z_image_continuous_latents"
     # VERIFIED against the live vae/config.json (flux-dev-lineage

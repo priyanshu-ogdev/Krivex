@@ -698,6 +698,38 @@ def test_native_vlm_server_double_buffered_batch_preserves_order_and_part_sizes(
         sys.modules.pop(spec.name, None)
 
 
+@pytest.mark.asyncio
+async def test_routing_interleaves_datasets_and_audit_sample_stratifies(manifest, config):
+    """RoutingStage round-robin interleaves source datasets across shards and AuditAgent covers every pillar."""
+    from data_forge.agents.audit_agent import AuditAgent
+
+    config.stages["s07_routing"] = StageConfig(params={"ui_first_ratio": 1.0, "records_per_shard": 6})
+    rec_ids = []
+    for ds in ("rico_core", "enrico", "screenspot"):
+        for idx in range(6):
+            rec = manifest.create_record(source_dataset=ds, image_path=f"{ds}_{idx}.png")
+            manifest.update_record(rec.id, "test", new_status="structured")
+            rec_ids.append(rec.id)
+
+    res = await RoutingStage().run(manifest, config, rec_ids)
+    assert res.records_processed == 18
+
+    routed_records = [manifest.get_record(rid) for rid in rec_ids]
+    shard_0_sources = {r.source_dataset for r in routed_records if r.shard_id == "shard_0000"}
+    assert shard_0_sources == {"rico_core", "enrico", "screenspot"}
+
+    skewed = []
+    for i in range(25):
+        skewed.append(manifest.create_record(source_dataset="rico_core", image_path=f"maj_{i}.png"))
+    for i in range(2):
+        skewed.append(manifest.create_record(source_dataset="enrico", image_path=f"min1_{i}.png"))
+        skewed.append(manifest.create_record(source_dataset="screenspot", image_path=f"min2_{i}.png"))
+
+    sample = AuditAgent(config, sample_rate=0.20, min_samples=6, random_seed=42).select_audit_sample(skewed)
+    assert len(sample) == 6
+    assert {r.source_dataset for r in sample} == {"rico_core", "enrico", "screenspot"}
+
+
 
 
 

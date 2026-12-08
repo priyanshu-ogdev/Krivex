@@ -99,7 +99,10 @@ def normalize_for_vae(
 
 
 def pad_to_multiple(
-    image: Image.Image, multiple: int = 16
+    image: Image.Image,
+    multiple: int = 16,
+    *,
+    pad_mode: str = "black",
 ) -> Image.Image:
     """Pad image to nearest multiple of `multiple` on both dimensions."""
     w, h = image.size
@@ -108,6 +111,18 @@ def pad_to_multiple(
 
     if new_w == w and new_h == h:
         return image
+
+    if pad_mode == "edge":
+        try:
+            import numpy as np
+
+            arr = np.asarray(image.convert("RGB"))
+            pad_right = max(0, new_w - w)
+            pad_bottom = max(0, new_h - h)
+            padded_arr = np.pad(arr, ((0, pad_bottom), (0, pad_right), (0, 0)), mode="edge")
+            return Image.fromarray(padded_arr, mode="RGB")
+        except Exception:
+            pass
 
     padded = Image.new("RGB", (new_w, new_h), (0, 0, 0))
     padded.paste(image, (0, 0))

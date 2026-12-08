@@ -418,7 +418,7 @@ class ModelEngine:
                     raise RuntimeError("CUDA is required for production VAE encoding")
                 target_device = spec.device
                 dtype = getattr(torch, spec.dtype.replace("float", "float"))
-                if target_device == "cpu" and dtype == torch.float16:
+                if target_device == "cpu" and dtype in (torch.float16, torch.bfloat16):
                     dtype = torch.float32
 
                 if key == "z_image_vae":

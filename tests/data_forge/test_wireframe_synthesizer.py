@@ -298,3 +298,42 @@ class TestS12ExportWithSynthesizedWireframe:
         texts = [n.text for n in layout.nodes if n.text]
         assert "Banner Headline Offer" in texts
         assert any("Submit 24" in t for t in texts)
+
+    def test_wireframe_hidpi_font_scaling_light_theme_and_no_invented_labels(self, tmp_path):
+        """HiDPI canvases scale fonts, honor solid_light theme, and omit synthetic placeholder text."""
+        from types import SimpleNamespace
+        from data_forge.utils.wireframe_renderer import _resolve_ui_fonts
+
+        fonts_1x = _resolve_ui_fonts(scale=1.0)
+        fonts_2x = _resolve_ui_fonts(scale=2.0)
+        if hasattr(fonts_1x["body"], "size") and hasattr(fonts_2x["body"], "size"):
+            assert fonts_2x["body"].size > fonts_1x["body"].size
+
+        src_img = tmp_path / "screen_1080p.png"
+        Image.new("RGB", (1920, 1080), (245, 245, 245)).save(src_img)
+        cfg = PipelineConfig()
+        cfg.data_root = tmp_path
+        rec = SimpleNamespace(
+            id="wf-hidpi-light",
+            scrubbed_image_path=src_img.name,
+            structure_output={
+                "layout_type": "form",
+                "hierarchy_depth": 1,
+                "background_style": "solid_light",
+                "elements": [
+                    {"type": "button", "bbox": [0.1, 0.2, 0.4, 0.3]},
+                    {"type": "input", "bbox": [0.1, 0.45, 0.6, 0.55]},
+                ],
+            },
+            ocr_output=None,
+        )
+        wf_path = synthesize_record_wireframe(rec, cfg, output_path=tmp_path / "wf.png")
+        assert wf_path is not None and wf_path.is_file()
+        with Image.open(wf_path) as wf_img:
+            assert wf_img.size == (1920, 1080)
+            # Light canvas background rather than forced dark slate
+            bg_rgb = wf_img.getpixel((2, 2))
+            assert sum(bg_rgb) > 650
+            # Unlabeled button must remain clean accent fill (uniform interior row, no fake "Action" glyphs)
+            center_row = [wf_img.getpixel((x, 270)) for x in range(int(1920 * 0.18), int(1920 * 0.32))]
+            assert len(set(center_row)) == 1

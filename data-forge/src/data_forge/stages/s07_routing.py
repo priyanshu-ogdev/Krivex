@@ -32,52 +32,70 @@ class RoutingStage(Stage):
         ui_routed = general_routed = 0
         updates: list[dict[str, Any]] = []
 
-        # Keep memory bounded: the full corpus can exceed one million
-        # records, while the manifest materializes JSON payloads per row.
+        # Collect all eligible records cleanly first, round-robin interleave across datasets
+        # so global shards receive balanced multi-pillar representation instead of contiguous blocks.
+        from collections import defaultdict, deque
+
+        eligible_records = []
         for start in range(0, len(record_ids), 5000):
-            records = manifest.get_records_by_ids(record_ids[start : start + 5000])
-            records = [r for r in records if r.status in ("structured", "recaptioned")]
-            if not records:
-                continue
+            batch = manifest.get_records_by_ids(record_ids[start : start + 5000])
+            eligible_records.extend(r for r in batch if r.status in ("structured", "recaptioned"))
 
-            domain_map: dict[str, str] = {}
-            for rec in records:
+        if eligible_records:
+            by_ds_queues: dict[str, deque[Any]] = defaultdict(deque)
+            for rec in sorted(eligible_records, key=lambda r: r.id):
                 domain = tag_domain(rec)
-                domain_map[rec.id] = domain
                 rec.domain = domain
+                by_ds_queues[rec.source_dataset].append(rec)
 
-            router = ShardRouter(
-                ui_first_ratio=ratio,
-                overflow_action=overflow,
-                records_per_shard=shard_size,
-            )
-            assignments = router.route(records)
-            local_routed = 0
+            interleaved: list[Any] = []
+            ds_keys = sorted(by_ds_queues.keys())
+            while ds_keys:
+                next_keys = []
+                for k in ds_keys:
+                    q = by_ds_queues[k]
+                    if q:
+                        interleaved.append(q.popleft())
+                    if q:
+                        next_keys.append(k)
+                ds_keys = next_keys
 
-            for assignment in assignments:
-                rec_id = assignment["record_id"]
-                status = assignment["status"]
-                item: dict[str, Any] = {
-                    "id": rec_id,
-                    "new_status": status,
-                    "domain": domain_map[rec_id],
-                }
-                if status == "routed":
-                    global_shard = (routed + local_routed) // shard_size
-                    item["shard_id"] = f"shard_{global_shard:04d}"
-                    local_routed += 1
-                    if domain_map[rec_id] == "ui_first":
-                        ui_routed += 1
+            for start in range(0, len(interleaved), 5000):
+                records = interleaved[start : start + 5000]
+                domain_map = {rec.id: rec.domain for rec in records}
+
+                router = ShardRouter(
+                    ui_first_ratio=ratio,
+                    overflow_action=overflow,
+                    records_per_shard=shard_size,
+                )
+                assignments = router.route(records)
+                local_routed = 0
+
+                for assignment in assignments:
+                    rec_id = assignment["record_id"]
+                    status = assignment["status"]
+                    item: dict[str, Any] = {
+                        "id": rec_id,
+                        "new_status": status,
+                        "domain": domain_map[rec_id],
+                    }
+                    if status == "routed":
+                        global_shard = (routed + local_routed) // shard_size
+                        item["shard_id"] = f"shard_{global_shard:04d}"
+                        local_routed += 1
+                        if domain_map[rec_id] == "ui_first":
+                            ui_routed += 1
+                        else:
+                            general_routed += 1
                     else:
-                        general_routed += 1
-                else:
-                    excluded += 1
-                updates.append(item)
+                        excluded += 1
+                    updates.append(item)
 
-                if len(updates) >= 500:
-                    manifest.bulk_update_records(updates, stage="routing")
-                    updates.clear()
-            routed += local_routed
+                    if len(updates) >= 500:
+                        manifest.bulk_update_records(updates, stage="routing")
+                        updates.clear()
+                routed += local_routed
 
         if updates:
             manifest.bulk_update_records(updates, stage="routing")

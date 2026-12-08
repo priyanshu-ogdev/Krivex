@@ -98,11 +98,10 @@ class AuditStage(Stage):
                     log.warning("audit_record_inference_failed", record_id=rec.id, error=str(e))
                     return rec, None
 
-        tasks = [_audit_one(rec) for rec in sample]
-        results = await asyncio.gather(*tasks)
-
+        tasks = [asyncio.create_task(_audit_one(rec)) for rec in sample]
         updates: list[dict[str, Any]] = []
-        for rec, audit_out in results:
+        for fut in asyncio.as_completed(tasks):
+            rec, audit_out = await fut
             audit_results.append((rec.id, audit_out))
             if audit_out is None or not audit_out.overall_pass:
                 failed_ids.append(rec.id)
@@ -122,6 +121,9 @@ class AuditStage(Stage):
                     "new_status": "audited",
                     "audit_output": audit_out.model_dump(),
                 })
+            if len(updates) >= 128:
+                manifest.bulk_update_records(updates, stage="audit")
+                updates.clear()
 
         if updates:
             manifest.bulk_update_records(updates, stage="audit")

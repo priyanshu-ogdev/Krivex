@@ -43,14 +43,42 @@ class AuditAgent:
     def select_audit_sample(
         self, records: list[ManifestRecord]
     ) -> list[ManifestRecord]:
-        """Select records for audit, respecting sample rate and minimum."""
+        """Select stratified audit sample proportional to source_dataset so every pillar is covered."""
         target = max(
             int(len(records) * self._sample_rate),
             min(self._min_samples, len(records)),
         )
         if target >= len(records):
             return list(records)
-        return random.Random(self._random_seed).sample(records, target)
+        rng = random.Random(self._random_seed)
+        by_ds: dict[str, list[ManifestRecord]] = {}
+        for r in sorted(records, key=lambda item: item.id):
+            by_ds.setdefault(getattr(r, "source_dataset", "unknown") or "unknown", []).append(r)
+        if len(by_ds) <= 1:
+            return rng.sample(records, target)
+
+        selected: list[ManifestRecord] = []
+        remaining: list[ManifestRecord] = []
+        by_ds_selected: list[list[ManifestRecord]] = []
+        for ds in sorted(by_ds):
+            bucket = by_ds[ds]
+            quot = max(1 if target >= len(by_ds) else 0, int(round(len(bucket) * target / len(records))))
+            take = min(len(bucket), quot)
+            chosen = rng.sample(bucket, take) if take else []
+            chosen_ids = {x.id for x in chosen}
+            by_ds_selected.append(chosen)
+            selected.extend(chosen)
+            remaining.extend(r for r in bucket if r.id not in chosen_ids)
+        while len(selected) > target:
+            # Trim overflow from the most-sampled dataset so minor pillars keep >=1 slot
+            largest = max(by_ds_selected, key=len)
+            if not largest:
+                break
+            dropped = largest.pop()
+            selected.remove(dropped)
+        if len(selected) < target and remaining:
+            selected.extend(rng.sample(remaining, min(len(remaining), target - len(selected))))
+        return selected
 
     async def audit_record(
         self,

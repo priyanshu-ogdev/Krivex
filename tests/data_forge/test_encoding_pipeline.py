@@ -103,3 +103,70 @@ async def test_encoding_pipeline_batches_and_invalidates_stale_cache(tmp_path, m
     os.utime(image_paths[0], ns=(os_timestamp_ns, os_timestamp_ns))
     await stage.run(manifest, config, [records[0].id], _Engine(vae))
     assert len(vae.batch_sizes) == calls_after_first_run + 1
+
+
+@pytest.mark.asyncio
+async def test_encoding_pipeline_normalizes_mode_latent_and_edge_pads_after_canny(tmp_path, monkeypatch):
+    from safetensors import safe_open
+    from data_forge.utils.image_utils import pad_to_multiple
+
+    monkeypatch.setattr(StorageManager, "mid_flight_check", lambda self: {"safe": True})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    edge_src = Image.new("RGB", (600, 400), (210, 220, 230))
+    padded = pad_to_multiple(edge_src, 32, pad_mode="edge")
+    assert padded.size == (608, 416)
+    assert padded.getpixel((605, 412)) == (210, 220, 230)
+
+    class _ModeVae:
+        def __init__(self):
+            self.config = SimpleNamespace(scaling_factor=0.3611, shift_factor=0.1159)
+            self.seen_shapes = []
+
+        def encode(self, batch):
+            self.seen_shapes.append(tuple(batch.shape))
+            raw = torch.full((batch.shape[0], 16, batch.shape[2] // 8, batch.shape[3] // 8), 2.1159, dtype=torch.float32)
+
+            def _forbid_sample():
+                raise AssertionError("deterministic mode() must be preferred over sample()")
+
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: raw, sample=_forbid_sample))
+
+    config = PipelineConfig()
+    config.data_root = tmp_path
+    config.encoders = {"z_image_vae": EncoderSpec(model_id="test-vae", revision="test-revision")}
+    config.stages["s08_encoding"] = StageConfig(
+        enabled=True,
+        params={"vae_batch_size": 1, "max_encoding_resolution": 1024},
+    )
+
+    image_path = tmp_path / "ui-nonmult.png"
+    edge_src.save(image_path)
+    rec = SimpleNamespace(
+        id="rec-sota-0",
+        status="routed",
+        scrubbed_image_path=image_path.name,
+        domain="ui_first",
+        structure_output={"layout_type": "dashboard", "elements": []},
+        ocr_output=None,
+    )
+    manifest = _Manifest([rec])
+    vae = _ModeVae()
+    res = await EncodingStage().run(manifest, config, [rec.id], _Engine(vae))
+    assert res.records_processed == 1
+    assert vae.seen_shapes == [(1, 3, 416, 608)]
+
+    encoded_update = next(u for u in manifest.updates if u.get("new_status") == "encoded")
+    latent_path = tmp_path / encoded_update["encoding_paths"]["z_image_latent"]
+    with safe_open(str(latent_path), framework="pt") as sf:
+        meta = sf.metadata()
+        tensor = sf.get_tensor("latent")
+        assert meta["latent_mode"] == "mode"
+        assert meta["latent_normalized"] == "true"
+        assert float(meta["scaling_factor"]) == pytest.approx(0.3611)
+        assert float(meta["shift_factor"]) == pytest.approx(0.1159)
+        assert float(tensor.mean()) == pytest.approx((2.1159 - 0.1159) * 0.3611, rel=1e-4, abs=1e-4)
+
+    if "canny_edges" in encoded_update["encoding_paths"]:
+        with Image.open(tmp_path / encoded_update["encoding_paths"]["canny_edges"]) as edges_img:
+            assert edges_img.size == (600, 400)

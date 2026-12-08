@@ -87,6 +87,8 @@ class EncodingStage(Stage):
             except ValueError:
                 return str(p)
 
+        from data_forge.utils.wireframe_renderer import RENDERER_SPEC_HASH
+
         stage_cfg = config.get_stage("s08_encoding")
         canny_low = stage_cfg.get("canny_low_threshold", 50)
         canny_high = stage_cfg.get("canny_high_threshold", 150)
@@ -95,11 +97,15 @@ class EncodingStage(Stage):
         encoder_spec = config.encoders.get("z_image_vae")
         stage_fingerprint_data = {
             "stage_code": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "renderer_hash": RENDERER_SPEC_HASH,
             "encoder": vars(encoder_spec) if encoder_spec is not None else None,
             "max_encoding_resolution": max_enc_size,
             "max_aspect_ratio": max_aspect_ratio,
             "canny_low_threshold": canny_low,
             "canny_high_threshold": canny_high,
+            "canny_pre_pad": True,
+            "pad_mode": "edge",
+            "latent_mode": "posterior_mode_normalized",
             "opencv_version": getattr(cv2, "__version__", None) if _HAS_OPENCV else None,
         }
         def _atomic_json(path: Path, data: dict[str, Any]) -> None:
@@ -111,17 +117,23 @@ class EncodingStage(Stage):
                 temp_path.unlink(missing_ok=True)
 
         def _atomic_latent(
-            path: Path, tensors: dict[str, torch.Tensor], input_fingerprint: str
+            path: Path,
+            tensors: dict[str, torch.Tensor],
+            input_fingerprint: str,
+            extra_metadata: dict[str, str] | None = None,
         ) -> None:
             for name, tensor in tensors.items():
                 if not torch.isfinite(tensor).all():
                     raise ValueError(f"Corrupted tensor '{name}': contains NaN or Inf values")
+            meta = {"input_fingerprint": input_fingerprint}
+            if extra_metadata:
+                meta.update(extra_metadata)
             temp_path = path.with_name(f".{path.name}.tmp")
             try:
                 save_file(
                     tensors,
                     str(temp_path),
-                    metadata={"input_fingerprint": input_fingerprint},
+                    metadata=meta,
                 )
                 os.replace(temp_path, path)
             finally:
@@ -135,6 +147,7 @@ class EncodingStage(Stage):
                 "image_size": stat.st_size,
                 "image_mtime_ns": stat.st_mtime_ns,
                 "structure_output": rec.structure_output,
+                "ocr_output": getattr(rec, "ocr_output", None),
             }
             return hashlib.sha256(
                 json.dumps(data, sort_keys=True, default=str).encode("utf-8")
@@ -176,10 +189,40 @@ class EncodingStage(Stage):
         try:
             z_vae = engine.get_encoder("z_image_vae")
             enc_dev = "cuda" if torch.cuda.is_available() else "cpu"
-            enc_dtype = torch.float16 if enc_dev == "cuda" else torch.float32
+            if enc_dev == "cuda":
+                bf16_ok = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+                enc_dtype = torch.bfloat16 if bf16_ok else torch.float16
+            else:
+                enc_dtype = torch.float32
         except Exception as e:
             log.error("vae_load_failed", error=str(e))
             raise RuntimeError("Failed to load the required Z-Image VAE encoder") from e
+
+        vae_cfg = getattr(z_vae, "config", None)
+        raw_scale = getattr(vae_cfg, "scaling_factor", None) if vae_cfg is not None else None
+        raw_shift = getattr(vae_cfg, "shift_factor", None) if vae_cfg is not None else None
+        vae_scale = float(raw_scale) if isinstance(raw_scale, (int, float)) else None
+        vae_shift = float(raw_shift) if isinstance(raw_shift, (int, float)) else 0.0
+
+        def _extract_deterministic_latent(vae_out: Any) -> torch.Tensor:
+            dist = getattr(vae_out, "latent_dist", None)
+            if dist is not None and callable(getattr(dist, "mode", None)):
+                raw_lat = dist.mode()
+            elif dist is not None and isinstance(getattr(dist, "mean", None), torch.Tensor):
+                raw_lat = dist.mean
+            else:
+                raw_lat = dist.sample()
+            if vae_scale is not None:
+                raw_lat = (raw_lat - vae_shift) * vae_scale
+            return raw_lat.cpu()
+
+        latent_meta_tags: dict[str, str] = {
+            "latent_mode": "mode",
+            "latent_normalized": "true" if vae_scale is not None else "false",
+        }
+        if vae_scale is not None:
+            latent_meta_tags["scaling_factor"] = str(vae_scale)
+            latent_meta_tags["shift_factor"] = str(vae_shift)
 
         vae_batch_size = stage_cfg.get("vae_batch_size", 16 if enc_dev == "cuda" else 4)
         if vae_batch_size < 1:
@@ -292,12 +335,11 @@ class EncodingStage(Stage):
                     }
 
                 image = resize_for_model(image, max_size=max_enc_size)
-                image = pad_to_multiple(image, 32)
 
                 encoding_paths = {}
                 record_bytes = 0
 
-                # Branch 2: Control Maps (Canny edges + JSON tokens on CPU)
+                # Branch 2: Control Maps (Canny edges computed BEFORE edge-pad so padding never creates fake border lines)
                 try:
                     control_data: dict[str, Any] = {
                         "layout": rec.structure_output,
@@ -332,6 +374,8 @@ class EncodingStage(Stage):
                     record_bytes += control_path.stat().st_size
                 except Exception as e:
                     log.warning("control_map_failed", record_id=rec.id, error=str(e))
+
+                image = pad_to_multiple(image, 32, pad_mode="edge")
 
                 # Branch 2b: Deterministic Wireframe Synthesis for UI records
                 if getattr(rec, "domain", None) == "ui_first" and (
@@ -411,9 +455,9 @@ class EncodingStage(Stage):
                         with torch.inference_mode():
                             if enc_dev == "cuda":
                                 with torch.autocast(device_type="cuda", dtype=enc_dtype):
-                                    batch_latents = z_vae.encode(batch_tensor).latent_dist.sample().cpu()
+                                    batch_latents = _extract_deterministic_latent(z_vae.encode(batch_tensor))
                             else:
-                                batch_latents = z_vae.encode(batch_tensor).latent_dist.sample().cpu()
+                                batch_latents = _extract_deterministic_latent(z_vae.encode(batch_tensor))
                         del batch_tensor
                         for item, latent in zip(batch, batch_latents):
                             try:
@@ -421,6 +465,7 @@ class EncodingStage(Stage):
                                     item["z_path"],
                                     {"latent": latent.unsqueeze(0).contiguous()},
                                     item["input_fingerprint"],
+                                    latent_meta_tags,
                                 )
                                 item["encoding_paths"]["z_image_latent"] = _rel(item["z_path"])
                                 item["record_bytes"] += item["z_path"].stat().st_size
@@ -451,18 +496,19 @@ class EncodingStage(Stage):
                                 with torch.inference_mode():
                                     if enc_dev == "cuda":
                                         with torch.autocast(device_type="cuda", dtype=enc_dtype):
-                                            single_latent = (
-                                                z_vae.encode(single_tensor).latent_dist.sample().cpu()
+                                            single_latent = _extract_deterministic_latent(
+                                                z_vae.encode(single_tensor)
                                             )
                                     else:
-                                        single_latent = (
-                                            z_vae.encode(single_tensor).latent_dist.sample().cpu()
+                                        single_latent = _extract_deterministic_latent(
+                                            z_vae.encode(single_tensor)
                                         )
                                 del single_tensor
                                 _atomic_latent(
                                     item["z_path"],
                                     {"latent": single_latent.contiguous()},
                                     item["input_fingerprint"],
+                                    latent_meta_tags,
                                 )
                                 item["encoding_paths"]["z_image_latent"] = _rel(item["z_path"])
                                 item["record_bytes"] += item["z_path"].stat().st_size
@@ -540,6 +586,22 @@ class EncodingStage(Stage):
             ]
             finished_workers = 0
             prep_window: list[dict[str, Any]] = []
+            pending_gpu: asyncio.Future[tuple[list[dict[str, Any]], int, int, int]] | None = None
+
+            async def _collect_pending_gpu() -> None:
+                nonlocal pending_gpu, processed, failed, total_bytes
+                if pending_gpu is None:
+                    return
+                encoded, window_processed, window_failed, window_bytes = await pending_gpu
+                pending_gpu = None
+                updates.extend(encoded)
+                processed += window_processed
+                failed += window_failed
+                total_bytes += window_bytes
+                if len(updates) >= 200:
+                    manifest.bulk_update_records(updates, stage="encoding")
+                    updates.clear()
+
             try:
                 while finished_workers < max_workers:
                     prepared = await output_queue.get()
@@ -549,33 +611,27 @@ class EncodingStage(Stage):
                     prep_window.append(prepared)
                     if len(prep_window) < window_size and finished_workers < max_workers:
                         continue
-                    encoded, window_processed, window_failed, window_bytes = (
-                        await loop.run_in_executor(
-                            gpu_executor, _encode_preprocessed_window, prep_window
-                        )
-                    )
-                    updates.extend(encoded)
-                    processed += window_processed
-                    failed += window_failed
-                    total_bytes += window_bytes
+                    if pending_gpu is not None:
+                        await _collect_pending_gpu()
+                    batch_snapshot = list(prep_window)
                     prep_window.clear()
-                    if len(updates) >= 200:
-                        manifest.bulk_update_records(updates, stage="encoding")
-                        updates.clear()
+                    pending_gpu = loop.run_in_executor(
+                        gpu_executor, _encode_preprocessed_window, batch_snapshot
+                    )
+
+                await _collect_pending_gpu()
                 if prep_window:
-                    encoded, window_processed, window_failed, window_bytes = (
-                        await loop.run_in_executor(
-                            gpu_executor, _encode_preprocessed_window, prep_window
-                        )
-                    )
-                    updates.extend(encoded)
-                    processed += window_processed
-                    failed += window_failed
-                    total_bytes += window_bytes
+                    batch_snapshot = list(prep_window)
                     prep_window.clear()
+                    pending_gpu = loop.run_in_executor(
+                        gpu_executor, _encode_preprocessed_window, batch_snapshot
+                    )
+                    await _collect_pending_gpu()
                 await feed_task
                 await asyncio.gather(*worker_tasks)
             finally:
+                if pending_gpu is not None and not pending_gpu.done():
+                    await asyncio.gather(pending_gpu, return_exceptions=True)
                 for task in [feed_task, *worker_tasks]:
                     if not task.done():
                         task.cancel()
