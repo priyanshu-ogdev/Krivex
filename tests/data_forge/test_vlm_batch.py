@@ -308,10 +308,16 @@ async def test_vlm_coordinator_skips_base64_for_local_inference_client(
     dummy_image: Path,
     mock_tier1,
     mock_ocr,
+    monkeypatch,
 ):
     """Local loopback InferenceClient must receive local file path rather than 512px JPEG base64."""
+    import importlib.util
+    import sys
     import httpx
     from data_forge.inference.client import InferenceClient
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
 
     config = PipelineConfig()
     config.data_root = tmp_path
