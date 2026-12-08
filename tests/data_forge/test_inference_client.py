@@ -49,3 +49,23 @@ async def test_complete_batch_bounds_workers_and_preserves_input_order() -> None
 
     assert peak_active == 3
     assert results == [{"prompt": str(index)} for index in range(17)]
+
+
+@pytest.mark.asyncio
+async def test_build_messages_uses_data_url_under_vllm_or_posix(tmp_path: Path, monkeypatch) -> None:
+    img_path = tmp_path / "screen.png"
+    from PIL import Image
+
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(img_path)
+    monkeypatch.setattr("data_forge.inference.client.sys.platform", "linux")
+    client = InferenceClient(
+        httpx.AsyncClient(base_url="http://127.0.0.1:8000/v1"),
+        "Qwen/Qwen3.5-9B",
+    )
+    try:
+        assert client.is_local is False
+        msgs = await client._build_messages("score this", img_path)
+        img_url = msgs[0]["content"][0]["image_url"]["url"]
+        assert img_url.startswith("data:image/") and ";base64," in img_url
+    finally:
+        await client._client.aclose()

@@ -9,9 +9,11 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
+import importlib.util
 import json
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Any, TypeVar
@@ -319,7 +321,13 @@ class InferenceClient:
 
     @property
     def is_local(self) -> bool:
-        """Whether this client talks to a loopback server that can read local image paths."""
+        """Whether raw filesystem image paths can be sent directly (Windows native server only).
+
+        vLLM's OpenAI API requires ``data:``/``http:``/``file:`` URLs and benefits from
+        pre-downscaled ``768px`` base64 JPEG payloads cached in RAM instead of raw 4K PNG paths.
+        """
+        if sys.platform != "win32" or importlib.util.find_spec("vllm") is not None:
+            return False
         return any(h in str(self._client.base_url) for h in ("127.0.0.1", "localhost"))
 
     async def _probe_multimodal_support(self, sample_image: Path | None) -> bool:
@@ -629,7 +637,7 @@ class InferenceClient:
         return [{"role": "user", "content": content}]
 
     @staticmethod
-    def _encode_image(image_path: Path, max_dimension: int = 512) -> tuple[str, str]:
+    def _encode_image(image_path: Path, max_dimension: int = 768) -> tuple[str, str]:
         """Read and base64-encode image with thread-safe LRU caching."""
         return _GLOBAL_IMAGE_CACHE.get_or_encode(image_path, max_dimension=max_dimension)
 
