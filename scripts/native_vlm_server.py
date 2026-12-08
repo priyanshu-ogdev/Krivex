@@ -500,7 +500,7 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
     elif is_caption:
         max_tok_limit = 512
     elif is_short_task:
-        max_tok_limit = 96
+        max_tok_limit = 256
     else:
         max_tok_limit = 512
 

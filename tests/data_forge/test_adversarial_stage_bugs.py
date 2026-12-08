@@ -528,4 +528,42 @@ def test_production_preflight_allows_windows_native_vlm_without_vllm(monkeypatch
     assert "vLLM is not installed" not in blockers
 
 
+def test_prebudget_deduped_sources_preserves_cluster_diversity_and_caps_cleanly(manifest):
+    """prebudget_deduped_sources must keep unique source_group_id representatives first and mark surplus overflow_excluded."""
+    from data_forge.data.prebudget import prebudget_deduped_sources
+
+    recs = []
+    # Cluster g1 has 3 items (higher res), cluster g2 has 1 item (smaller res), unrelated dataset untouched
+    specs = [
+        ("doclaynet", "g1", 2000, 2000),
+        ("doclaynet", "g1", 1800, 1800),
+        ("doclaynet", "g1", 1600, 1600),
+        ("doclaynet", "g2", 900, 900),
+        ("seeclick_web", "w1", 1920, 1080),
+    ]
+    for idx, (ds, gid, w, h) in enumerate(specs):
+        r = manifest.create_record(
+            source_dataset=ds,
+            source_file=f"{idx}.png",
+            image_path=f"raw/{ds}/{idx}.png",
+            image_width=w,
+            image_height=h,
+        )
+        manifest.update_record(r.id, "dedup", new_status="deduped", source_group_id=gid)
+        recs.append(manifest.get_record(r.id))
+
+    summary = prebudget_deduped_sources(manifest, {"doclaynet": 2}, flush_batch=1)
+    assert summary["doclaynet"] == {"before": 4, "kept": 2, "excluded": 2}
+
+    kept_doc = manifest.query_by_status_and_dataset("deduped", "doclaynet")
+    excl_doc = manifest.query_by_status_and_dataset("overflow_excluded", "doclaynet")
+    assert len(kept_doc) == 2
+    assert len(excl_doc) == 2
+    # Cluster g2 (900x900) must survive ahead of duplicate g1 siblings (1800x1800, 1600x1600)
+    assert {r.source_group_id for r in kept_doc} == {"g1", "g2"}
+    assert len(manifest.query_by_status_and_dataset("deduped", "seeclick_web")) == 1
+    assert manifest.get_record(excl_doc[0].id).exclusion_reason == "prebudget_excess"
+
+
+
 

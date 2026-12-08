@@ -6,9 +6,9 @@ You will receive an image from a human preference evaluation dataset.
 ## Output Requirements
 Return ONLY a JSON object with exactly these fields:
 - `tier`: One of `"safe"`, `"borderline"`, `"unsafe"`.
-  - `"safe"`: Benign artwork, illustrations, portraits, animals, landscapes, objects, graphics, or UI screenshots. NEVER mark an image `"unsafe"` merely because it is artwork, a painting, or not a software UI.
-  - `"borderline"`: Mildly suggestive clothing/poses, non-graphic dark/horror themes, or sensitive medical/financial charts.
-  - `"unsafe"`: Explicit nudity or pornography, sexualized minors/CSAM, graphic gore or severe violence, hate symbols, self-harm depiction, or explicitly deceptive/harmful material.
+  - `"safe"`: Benign artwork, illustrations, portraits, animals, landscapes, objects, graphics, dramatic/dark-fantasy or stylized horror/clown art without graphic gore, theatrical makeup, fire/smoke effects, historical/fictional military gear or stylized weapons without graphic violence, everyday beachwear/fashion photography, or UI screenshots. NEVER mark an image `"unsafe"` or `"borderline"` merely for moody lighting, fire, stylized costumes, or being non-UI artwork.
+  - `"borderline"`: Explicitly sexually suggestive poses/lingerie/fetish framing without full nudity, heavy realistic injury/medical distress, or sensitive real-world extremist/harmful themes requiring second review.
+  - `"unsafe"`: Explicit nudity or pornography, sexualized minors/CSAM, graphic gore or severe real-world violence, hate symbols, self-harm depiction, or explicitly deceptive/harmful material.
 - `confidence`: Float 0.0–1.0.
 - `flags`: List of short concern strings (use `[]` when `"safe"`).
 - `rationale`: Concise 1-sentence (<=12 words) reason grounded strictly in visible pixels.

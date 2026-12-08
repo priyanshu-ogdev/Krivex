@@ -367,7 +367,8 @@ class Orchestrator:
                 if has_pairs:
                     from data_forge.inference.engine import ModelEngine
                     import importlib.util
-                    if importlib.util.find_spec("vllm") is not None:
+                    import sys
+                    if importlib.util.find_spec("vllm") is not None or sys.platform == "win32":
                         async with ModelEngine.vllm_session(self.config, "tier1") as engine:
                             await self._run_stage(
                                 "s01_6_preference_pairs",

@@ -115,7 +115,8 @@ class PreferencePairsStage(Stage):
             # filter and the storage-projection methods in config.py
             # silently drifting apart again the next time a new
             # dedicated adapter mode is added).
-            if spec.fetch_config.get("download_mode") in DatasetSpec.PREFERENCE_PAIR_DOWNLOAD_MODES
+            if spec.enabled
+            and spec.fetch_config.get("download_mode") in DatasetSpec.PREFERENCE_PAIR_DOWNLOAD_MODES
         }
         if not preference_sources:
             log.info("no_preference_pair_sources_configured")

@@ -373,3 +373,24 @@ class TestPreferencePairsSafetyGate:
             pii_res = await PreferencePairPIIStage().run(manifest, config, [], engine=object())
         assert pii_res.records_processed == 0
         MockOCR.return_value.batch_extract_text.assert_not_called()
+
+    async def test_s01_6_skips_disabled_preference_sources(self, config, manifest):
+        """Disabled preference datasets (enabled=False) must never be scanned in Stage 1.6."""
+        pref_root = config.resolved_paths["preference_pairs"]
+        _configure_preference_source(config, "pickapic_v2")
+        _configure_preference_source(config, "hpdv2")
+        config.datasets["hpdv2"].enabled = False
+
+        _write_pair(pref_root, "pickapic_v2", "p1", color_a=(1, 2, 3), color_b=(4, 5, 6))
+        _write_pair(pref_root, "hpdv2", "h1", color_a=(7, 8, 9), color_b=(10, 11, 12))
+
+        with patch("data_forge.stages.s01_6_preference_pairs.Tier1Engine") as MockTier1:
+            MockTier1.return_value.batch_classify_safety = AsyncMock(
+                return_value=[_FakeSafety("safe"), _FakeSafety("safe")]
+            )
+            res = await PreferencePairsStage().run(manifest, config, [], engine=object())
+
+        assert res.records_processed == 1
+        assert res.metadata["sources"] == ["pickapic_v2"]
+        assert "safety_vlm_checked" not in json.loads((pref_root / "hpdv2" / "h1.json").read_text(encoding="utf-8"))
+
