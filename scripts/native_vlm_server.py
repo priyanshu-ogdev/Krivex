@@ -479,10 +479,10 @@ _TASK_PART_SIZES: dict[str, int] = {
     "quality": 40,
     "license": 48,
     "caption": 48,
-    "structure": 24,
-    "ocr": 32,
-    "audit_caption": 24,
-    "audit_structure": 24,
+    "structure": 20,
+    "ocr": 20,
+    "audit_caption": 20,
+    "audit_structure": 20,
     "generic": 32,
 }
 

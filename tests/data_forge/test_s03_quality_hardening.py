@@ -720,3 +720,66 @@ def test_black_loading_screen_with_status_bar_flagged_blank(tmp_path: Path) -> N
     assert bg_frac >= 0.985
     assert bbox_area == 0.0
     assert is_void is False
+
+
+@pytest.mark.asyncio
+async def test_s03_quality_skips_vlm_on_uniform_void_and_streams_flushes(tmp_path: Path) -> None:
+    """Streaming Stage 3 must pre-reject boxed uniform-void non-crello images without VLM and flush continuously."""
+    cfg = _make_config(tmp_path)
+    cfg.stages["s03_quality"].params["batch_size"] = 2
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+
+    void_p = tmp_path / "raw" / "void_web.png"
+    void_p.parent.mkdir(parents=True, exist_ok=True)
+    im_v = Image.new("RGB", (640, 640), (60, 60, 60))
+    ImageDraw.Draw(im_v).rectangle([160, 40, 480, 180], fill=(240, 240, 240))
+    im_v.save(void_p)
+
+    good_paths = []
+    for idx in range(3):
+        gp = tmp_path / "raw" / f"good_web_{idx}.png"
+        im_g = Image.new("RGB", (640, 640), (255, 255, 255))
+        draw_g = ImageDraw.Draw(im_g)
+        draw_g.rectangle([30, 20, 610, 100], fill=(30, 60, 120))
+        draw_g.rectangle([60, 160, 580, 580], fill=(220, 230, 245))
+        im_g.save(gp)
+        good_paths.append(gp)
+
+    rows = [
+        {
+            "source_file": void_p.name,
+            "image_path": str(void_p.relative_to(tmp_path)),
+            "content_hash_sha256": "v" * 64,
+            "image_width": 640,
+            "image_height": 640,
+        },
+        *[
+            {
+                "source_file": gp.name,
+                "image_path": str(gp.relative_to(tmp_path)),
+                "content_hash_sha256": f"{i}" * 64,
+                "image_width": 640,
+                "image_height": 640,
+            }
+            for i, gp in enumerate(good_paths)
+        ],
+    ]
+    manifest.bulk_create_records(rows, source_dataset="seeclick_web", license_verified=True)
+    recs = manifest.query_by_dataset("seeclick_web")
+    for r in recs:
+        manifest.update_record(r.id, "test", new_status="deduped")
+    by_file = {r.source_file: r.id for r in recs}
+
+    good_q = QualityOutput(aesthetic_score=0.84, issues=[], rationale="Clean", is_complete_ui=True)
+    with patch("data_forge.stages.s03_quality.Tier1Engine") as mock_t1:
+        mock_t1.return_value.score_quality = AsyncMock(return_value=good_q)
+        res = await QualityStage().run(manifest, cfg, [r.id for r in recs], engine=MagicMock())
+        assert mock_t1.return_value.score_quality.await_count == 3
+
+    assert res.records_processed == 3
+    assert res.records_excluded == 1
+    assert manifest.get_record(by_file["void_web.png"]).status == "excluded_low_quality"
+    assert manifest.get_record(by_file["void_web.png"]).exclusion_reason == "defect_empty_content"
+    for idx in range(3):
+        assert manifest.get_record(by_file[f"good_web_{idx}.png"]).status == "quality_scored"
+    manifest.close()

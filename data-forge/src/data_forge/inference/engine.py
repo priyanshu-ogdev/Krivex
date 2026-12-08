@@ -99,7 +99,7 @@ class ModelEngine:
                     "--model", model_spec.model_id,
                     "--port", str(server_cfg.port),
                     "--load-weights",
-                    "--batch-size", "256",
+                    "--batch-size", "320",
                 ]
                 if model_spec.revision and model_spec.revision != "main":
                     cmd.extend(["--revision", model_spec.revision])

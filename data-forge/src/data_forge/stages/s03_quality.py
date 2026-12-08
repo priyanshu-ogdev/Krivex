@@ -147,6 +147,20 @@ class QualityStage(Stage):
                 }
 
             try:
+                is_void, bg_frac, bbox_area = await asyncio.to_thread(_has_excessive_uniform_border, img_path)
+            except Exception:
+                is_void, bg_frac, bbox_area = False, 0.0, 1.0
+            if is_void and rec.source_dataset not in ("figma_slides", "crello"):
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": f"Excessive uniform border/void (bg_frac={bg_frac:.2f}, content_area={bbox_area:.2f})",
+                    "exclusion_reason": "defect_empty_content",
+                    "w": w,
+                    "h": h,
+                }
+
+            try:
                 quality_out = await tier1.score_quality(img_path)
             except Exception as e:
                 return {"id": rec.id, "status": "excluded_failed", "reason": f"Quality scoring exception: {e}", "exclusion_reason": "inference_failed", "w": w, "h": h}
@@ -215,12 +229,8 @@ class QualityStage(Stage):
                     "h": h,
                 }
 
-            try:
-                is_void, bg_frac, bbox_area = await asyncio.to_thread(_has_excessive_uniform_border, img_path)
-            except Exception:
-                is_void, bg_frac, bbox_area = False, 0.0, 1.0
             is_blank = bg_frac >= 0.985 and bbox_area < 0.01 and quality_out.aesthetic_score <= 0.85
-            if is_blank or (is_void and rec.source_dataset not in ("figma_slides", "crello")):
+            if is_blank:
                 return {
                     "id": rec.id,
                     "status": "excluded_low_quality",
@@ -294,45 +304,67 @@ class QualityStage(Stage):
                     "h": h,
                 }
 
-        batch_concurrency = stage_cfg.get("batch_size", 512)
+        batch_concurrency = max(1, int(stage_cfg.get("batch_size", 512)))
         sem = asyncio.Semaphore(batch_concurrency)
+
         async def _bounded_process(rec):
             async with sem:
-                return await _process(rec)
+                try:
+                    return await _process(rec)
+                except Exception as exc:
+                    return {
+                        "id": rec.id,
+                        "status": "excluded_failed",
+                        "reason": f"Quality unexpected error: {exc}",
+                        "exclusion_reason": "inference_failed",
+                    }
 
-        FLUSH_BATCH = stage_cfg.get("batch_size", 512)
-        for i in range(0, len(records), FLUSH_BATCH):
-            batch_recs = records[i : i + FLUSH_BATCH]
-            tasks = [asyncio.create_task(_bounded_process(rec)) for rec in batch_recs]
-            batch_results = await asyncio.gather(*tasks)
+        FLUSH_BATCH = max(1, int(stage_cfg.get("batch_size", 512)))
+        tasks = [asyncio.create_task(_bounded_process(rec)) for rec in records]
+        updates: list[dict[str, Any]] = []
 
-            updates: list[dict[str, Any]] = []
-            for res in batch_results:
-                w, h = res.get("w"), res.get("h")
-                status = res["status"]
-                update_item: dict[str, Any] = {
-                    "id": res["id"],
-                    "new_status": status,
-                    "aesthetic_score": res.get("score"),
-                    "quality_output": res.get("out"),
-                    "image_width": w,
-                    "image_height": h,
-                }
-                if status == "quality_scored":
-                    processed += 1
-                    update_item["exclusion_reason"] = None
+        def _flush_updates() -> None:
+            if not updates:
+                return
+            flushed_count = len(updates)
+            manifest.bulk_update_records(updates, stage="quality")
+            updates.clear()
+            log.info(
+                "stage3_microbatch_flushed",
+                chunk_processed=flushed_count,
+                total_processed=processed,
+                total_excluded=excluded,
+                total_failed=failed,
+            )
+
+        for fut in asyncio.as_completed(tasks):
+            res = await fut
+            w, h = res.get("w"), res.get("h")
+            status = res["status"]
+            update_item: dict[str, Any] = {
+                "id": res["id"],
+                "new_status": status,
+                "aesthetic_score": res.get("score"),
+                "quality_output": res.get("out"),
+                "image_width": w,
+                "image_height": h,
+            }
+            if status == "quality_scored":
+                processed += 1
+                update_item["exclusion_reason"] = None
+            else:
+                update_item["reason"] = res.get("reason")
+                update_item["exclusion_reason"] = res.get("exclusion_reason")
+                if status == "excluded_failed":
+                    failed += 1
                 else:
-                    update_item["reason"] = res.get("reason")
-                    update_item["exclusion_reason"] = res.get("exclusion_reason")
-                    if status == "excluded_failed":
-                        failed += 1
-                    else:
-                        excluded += 1
-                updates.append(update_item)
+                    excluded += 1
+            updates.append(update_item)
 
-            if updates:
-                manifest.bulk_update_records(updates, stage="quality")
-            log.info("stage3_microbatch_flushed", chunk_processed=len(batch_recs), total_processed=processed, total_excluded=excluded, total_failed=failed)
+            if len(updates) >= FLUSH_BATCH:
+                _flush_updates()
+
+        _flush_updates()
 
         result.records_processed = processed
         result.records_excluded = excluded
