@@ -141,19 +141,19 @@ class StructureStage(Stage):
             async with sem:
                 return await _process(rec)
 
-        # Hardened Subchunk Execution (1,024 records per batch)
-        # Prevents RAM ballooning and commits incremental progress to SQLite
+        # Hardened Subchunk Execution (1,024 records per batch) with streaming 128-record SQLite flushes
         SUBCHUNK_SIZE = 1024
+        FLUSH_SIZE = 128
         total_records = len(records)
         log.info("stage6_subchunked_execution_starting", total_records=total_records, subchunk_size=SUBCHUNK_SIZE)
 
         for chunk_idx in range(0, total_records, SUBCHUNK_SIZE):
             sub_batch = records[chunk_idx : chunk_idx + SUBCHUNK_SIZE]
             tasks = [asyncio.create_task(_bounded_process(rec)) for rec in sub_batch]
-            sub_results = await asyncio.gather(*tasks)
-
             updates: list[dict[str, Any]] = []
-            for res in sub_results:
+            subchunk_committed = 0
+            for fut in asyncio.as_completed(tasks):
+                res = await fut
                 status = res["status"]
                 update_item: dict[str, Any] = {
                     "id": res["id"],
@@ -167,18 +167,21 @@ class StructureStage(Stage):
                     update_item["exclusion_reason"] = res.get("exclusion_reason")
                     failed += 1
                 updates.append(update_item)
+                if len(updates) >= FLUSH_SIZE:
+                    subchunk_committed += len(updates)
+                    manifest.bulk_update_records(updates, stage="structure")
+                    updates.clear()
 
             if updates:
+                subchunk_committed += len(updates)
                 manifest.bulk_update_records(updates, stage="structure")
-                log.info(
-                    "stage6_subchunk_committed",
-                    progress=f"{min(chunk_idx + SUBCHUNK_SIZE, total_records)}/{total_records}",
-                    committed=len(updates),
-                )
                 updates.clear()
-
+            log.info(
+                "stage6_subchunk_committed",
+                progress=f"{min(chunk_idx + SUBCHUNK_SIZE, total_records)}/{total_records}",
+                committed=subchunk_committed,
+            )
             tasks.clear()
-            sub_results.clear()
 
         result.records_processed = processed
         result.records_failed = failed

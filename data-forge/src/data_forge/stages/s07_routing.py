@@ -60,42 +60,37 @@ class RoutingStage(Stage):
                         next_keys.append(k)
                 ds_keys = next_keys
 
-            for start in range(0, len(interleaved), 5000):
-                records = interleaved[start : start + 5000]
-                domain_map = {rec.id: rec.domain for rec in records}
+            domain_map = {rec.id: rec.domain for rec in interleaved}
+            router = ShardRouter(
+                ui_first_ratio=ratio,
+                overflow_action=overflow,
+                records_per_shard=shard_size,
+            )
+            assignments = router.route(interleaved)
 
-                router = ShardRouter(
-                    ui_first_ratio=ratio,
-                    overflow_action=overflow,
-                    records_per_shard=shard_size,
-                )
-                assignments = router.route(records)
-                local_routed = 0
-
-                for assignment in assignments:
-                    rec_id = assignment["record_id"]
-                    status = assignment["status"]
-                    item: dict[str, Any] = {
-                        "id": rec_id,
-                        "new_status": status,
-                        "domain": domain_map[rec_id],
-                    }
-                    if status == "routed":
-                        global_shard = (routed + local_routed) // shard_size
-                        item["shard_id"] = f"shard_{global_shard:04d}"
-                        local_routed += 1
-                        if domain_map[rec_id] == "ui_first":
-                            ui_routed += 1
-                        else:
-                            general_routed += 1
+            for assignment in assignments:
+                rec_id = assignment["record_id"]
+                status = assignment["status"]
+                item: dict[str, Any] = {
+                    "id": rec_id,
+                    "new_status": status,
+                    "domain": domain_map[rec_id],
+                }
+                if status == "routed":
+                    global_shard = routed // shard_size
+                    item["shard_id"] = f"shard_{global_shard:04d}"
+                    routed += 1
+                    if domain_map[rec_id] == "ui_first":
+                        ui_routed += 1
                     else:
-                        excluded += 1
-                    updates.append(item)
+                        general_routed += 1
+                else:
+                    excluded += 1
+                updates.append(item)
 
-                    if len(updates) >= 500:
-                        manifest.bulk_update_records(updates, stage="routing")
-                        updates.clear()
-                routed += local_routed
+                if len(updates) >= 500:
+                    manifest.bulk_update_records(updates, stage="routing")
+                    updates.clear()
 
         if updates:
             manifest.bulk_update_records(updates, stage="routing")

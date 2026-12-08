@@ -153,6 +153,14 @@ class PIITextRedactStage(Stage):
             compiled_patterns["ssn"] = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
         if "credit_card" not in compiled_patterns:
             compiled_patterns["credit_card"] = re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b")
+        if "aws_access_key" not in compiled_patterns:
+            compiled_patterns["aws_access_key"] = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+        if "github_token" not in compiled_patterns:
+            compiled_patterns["github_token"] = re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b")
+        if "api_bearer_key" not in compiled_patterns:
+            compiled_patterns["api_bearer_key"] = re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b")
+        if "slack_token" not in compiled_patterns:
+            compiled_patterns["slack_token"] = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b")
 
         redaction_token = stage_cfg.get("redaction_token", "[REDACTED]")
         paths = config.paths.resolve(config.data_root) if config.paths else config.resolved_paths
@@ -283,6 +291,28 @@ class PIITextRedactStage(Stage):
 
                         w, h = img.size
                         draw = ImageDraw.Draw(img)
+
+                        def _sample_surface_fill(x1_p: float, y1_p: float, x2_p: float, y2_p: float) -> tuple[int, int, int]:
+                            ring_pts: list[tuple[int, int]] = []
+                            ix1, iy1 = max(0, int(x1_p) - 2), max(0, int(y1_p) - 2)
+                            ix2, iy2 = min(w - 1, int(x2_p) + 2), min(h - 1, int(y2_p) + 2)
+                            step_x = max(1, (ix2 - ix1) // 8)
+                            step_y = max(1, (iy2 - iy1) // 6)
+                            for sx in range(ix1, ix2 + 1, step_x):
+                                ring_pts.append((sx, iy1))
+                                ring_pts.append((sx, iy2))
+                            for sy in range(iy1, iy2 + 1, step_y):
+                                ring_pts.append((ix1, sy))
+                                ring_pts.append((ix2, sy))
+                            samples = [img.getpixel(pt) for pt in ring_pts]
+                            if not samples:
+                                return (24, 24, 24)
+                            rs = sorted(p[0] for p in samples)
+                            gs = sorted(p[1] for p in samples)
+                            bs = sorted(p[2] for p in samples)
+                            mid = len(samples) // 2
+                            return (int(rs[mid]), int(gs[mid]), int(bs[mid]))
+
                         for bbox in boxes_to_redact:
                             x1, y1, x2, y2 = bbox
                             if all(0.0 <= coordinate <= 1.0 for coordinate in bbox):
@@ -296,7 +326,12 @@ class PIITextRedactStage(Stage):
                             if px2 <= px1 or py2 <= py1:
                                 log.warning("pii_zero_area_box_skipped", record_id=rec.id, bbox=bbox)
                                 continue
-                            draw.rectangle([px1, py1, px2, py2], fill=(0, 0, 0))
+                            pad_px1 = max(0, px1 - 1)
+                            pad_py1 = max(0, py1 - 1)
+                            pad_px2 = min(w, px2 + 1)
+                            pad_py2 = min(h, py2 + 1)
+                            fill_rgb = _sample_surface_fill(pad_px1, pad_py1, pad_px2, pad_py2)
+                            draw.rectangle([pad_px1, pad_py1, pad_px2, pad_py2], fill=fill_rgb)
 
                         # Target destination: always write to scrubbed/ directory, never mutate raw/
                         if rec.scrubbed_image_path:

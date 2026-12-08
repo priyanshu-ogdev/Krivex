@@ -20,6 +20,7 @@ from data_forge.inference.structured_output import CaptionOutput, OCROutput, Str
 from data_forge.inference.tier1 import Tier1Engine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import ManifestRecord
+from data_forge.utils.caption_hints import resolve_caption_hint
 from data_forge.utils.path_safety import resolve_data_path
 
 log = get_logger("inference.vlm_batch")
@@ -169,20 +170,9 @@ class VLMUnifiedPassCoordinator:
                 ctx.exclusion_reason = "image_corrupt"
                 return ctx
 
-        # Agent trajectory datasets store user navigation commands in source_caption (not visual screen descriptions);
-        # replace with clean screen-domain priors so recaptions describe visible UI instead of off-screen goals.
+        # Agent trajectory / grounding datasets store user commands rather than visual screen descriptions.
         ds = getattr(rec, "source_dataset", None)
-        if ds in ("android_control", "mind2web"):
-            ctx.source_caption = "Mobile application user interface screenshot"
-        elif ds == "omniact":
-            ctx.source_caption = "Desktop operating system and software application UI screenshot"
-        else:
-            ctx.source_caption = rec.source_caption
-            if not ctx.source_caption:
-                if ds == "doclaynet":
-                    ctx.source_caption = "Structured editorial document layout (report/table/magazine/article)"
-                elif ds == "crello":
-                    ctx.source_caption = "Marketing graphic composition, typography banner, or promotional layout"
+        ctx.source_caption = resolve_caption_hint(ds, rec.source_caption)
 
         # Build concurrent tasks
         async def _caption_task() -> CaptionOutput | None:
@@ -206,6 +196,15 @@ class VLMUnifiedPassCoordinator:
         async def _structure_task() -> StructureOutput | None:
             if not run_structure:
                 return None
+            if not self.config.strict_vlm_no_fallback and isinstance(rec.source_structure, dict):
+                valid_source, source_errors = self.validator.validate_structure(rec.source_structure)
+                if valid_source:
+                    try:
+                        return StructureOutput.model_validate(rec.source_structure)
+                    except Exception:
+                        pass
+                else:
+                    log.info("source_structure_not_canonical", record_id=ctx.record_id, errors=source_errors[:2])
             from data_forge.data.domain_tagger import _GENERAL_DESIGN_SOURCES
             if rec.domain == "general_design" or rec.source_dataset in _GENERAL_DESIGN_SOURCES:
                 return StructureOutput(

@@ -123,8 +123,10 @@ TAXONOMY_MAP: dict[str, str] = {
     "toolbar": "container",
     "status_bar": "container",
     "container": "container",
-    "modal": "container",
-    "dialog": "container",
+    "modal": "modal",
+    "dialog": "modal",
+    "popup": "modal",
+    "overlay": "modal",
     "drawer": "container",
     "sheet": "container",
     "sidebar": "container",
@@ -171,28 +173,62 @@ TAXONOMY_MAP: dict[str, str] = {
 }
 
 
+_TEXT_BEARING_FALLBACK_TYPES = frozenset({
+    "button",
+    "input",
+    "badge",
+    "banner",
+    "headline",
+    "subhead",
+    "body_text",
+    "text",
+    "caption",
+    "quote",
+})
+
+
 def _clean_vlm_label(label: str | None, node_type: str) -> str | None:
     """Sanitize descriptive VLM labels when OCR verbatim text is unavailable."""
+    if node_type not in _TEXT_BEARING_FALLBACK_TYPES:
+        return None
     if not label or not label.strip():
         return None
     text = label.strip()
 
-    # Remove generic filler prompt echos
+    # Strip leading article + generic color/component adjectives before falling back
+    stripped = re.sub(
+        r"^(?:a|an|the)\s+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    stripped = re.sub(
+        r"^(?:(?:blue|green|red|white|black|gray|grey|dark|light|primary|secondary|main|action|cta|round|rounded)\s+)+"
+        r"(?:button|input|field|badge|banner|link|icon)\b(?:\s+for\s+)?",
+        "",
+        stripped,
+        flags=re.IGNORECASE,
+    ).strip()
+
     patterns = [
-        r"^(?:a\s+|an\s+|the\s+)?(?:blue|green|red|primary|secondary|action)?\s*button\s*(?:for\s+.*)?$",
-        r"^(?:a\s+|an\s+|the\s+)?search\s*input\s*(?:field)?$",
-        r"^(?:a\s+|an\s+|the\s+)?user\s*avatar$",
-        r"^(?:a\s+|an\s+|the\s+)?(?:navigation|status|tab)\s*bar$",
+        r"^(?:button|search\s*input(?:\s*field)?|user\s*avatar|(?:navigation|status|tab)\s*bar)$",
+        r"^(?:[\w\s]{1,24})\s+(?:button|input|field|avatar|icon|bar)$",
     ]
     for pat in patterns:
-        if re.match(pat, text, flags=re.IGNORECASE):
-            # If label was purely descriptive e.g. "Submit button", extract root verb
-            clean = re.sub(r"\s*(?:button|input|field|avatar|icon|bar)\b", "", text, flags=re.IGNORECASE).strip()
-            return clean if clean else None
+        if re.match(pat, stripped, flags=re.IGNORECASE):
+            clean = re.sub(
+                r"\s*\b(?:button|input|field|avatar|icon|bar|blue|green|red|primary|secondary|action)\b",
+                "",
+                stripped,
+                flags=re.IGNORECASE,
+            ).strip()
+            stripped = clean
+            break
 
-    # Truncate overly long descriptive phrases to avoid unreadable wireframe text
+    if not stripped or len(stripped) <= 1:
+        return None
     max_len = 36 if node_type == "button" else (60 if node_type == "input" else 120)
-    return text[:max_len].strip()
+    return stripped[:max_len].strip()
 
 
 def _sanitize_bbox(raw_bbox: Any) -> tuple[float, float, float, float] | None:
@@ -432,7 +468,7 @@ def structure_to_layout_ir(
 
         def _priority_key(n: LayoutNode) -> tuple[int, float]:
             has_txt = 0 if n.text else 1
-            is_prim = 0 if n.type in ("button", "input", "text", "headline", "subhead", "body_text", "badge", "banner") else (1 if n.type != "divider" else 2)
+            is_prim = 0 if n.type in ("button", "input", "text", "headline", "subhead", "body_text", "badge", "banner", "modal") else (1 if n.type != "divider" else 2)
             return (is_prim * 2 + has_txt, n.bbox.y1)
 
         chosen = sorted(rest, key=_priority_key)[:63]

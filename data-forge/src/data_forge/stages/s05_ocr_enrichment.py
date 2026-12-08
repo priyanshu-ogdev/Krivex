@@ -108,13 +108,13 @@ class OCREnrichmentStage(Stage):
 
         from data_forge.inference.structured_output import OCROutput
         SUBCHUNK_SIZE = 1024
+        FLUSH_SIZE = 128
         for chunk_idx in range(0, len(records), SUBCHUNK_SIZE):
             sub_batch = records[chunk_idx : chunk_idx + SUBCHUNK_SIZE]
             tasks = [asyncio.create_task(_bounded_process(rec)) for rec in sub_batch]
-            results = await asyncio.gather(*tasks)
-
             updates: list[dict[str, Any]] = []
-            for rec_id, ocr_out, error in results:
+            for fut in asyncio.as_completed(tasks):
+                rec_id, ocr_out, error = await fut
                 if error:
                     log.warning("ocr_extraction_failed", record_id=rec_id, error=error)
                     updates.append({
@@ -128,6 +128,9 @@ class OCREnrichmentStage(Stage):
                     ocr_payload = ocr_out.model_dump() if hasattr(ocr_out, "model_dump") else ocr_out
                     updates.append({"id": rec_id, "ocr_output": ocr_payload})
                     processed += 1
+                if len(updates) >= FLUSH_SIZE:
+                    manifest.bulk_update_records(updates, stage="ocr_enrichment")
+                    updates.clear()
 
             if updates:
                 manifest.bulk_update_records(updates, stage="ocr_enrichment")

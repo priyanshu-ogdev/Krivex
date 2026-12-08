@@ -50,15 +50,17 @@ def _compute_renderer_hash() -> str:
         fp = asset_dir / name
         if fp.exists():
             hasher.update(fp.read_bytes())
-    hasher.update(b"krivex.layout_renderer.v2.deterministic_fonts_measured_wrap")
+    hasher.update(b"krivex.layout_renderer.v2.deterministic_fonts_measured_wrap_hidpi")
     return hasher.hexdigest()
+
 
 RENDERER_SPEC_HASH = _compute_renderer_hash()
 RENDERER_VERSION = f"krivex.renderer.v2.{RENDERER_SPEC_HASH[:8]}"
+_FONT_CACHE: dict[float, dict[str, Any]] = {}
 
 
-def _resolve_ui_fonts() -> dict[str, Any]:
-    """Resolves crisp, deterministic, anti-aliased TrueType fonts with a modern typographic hierarchy.
+def _resolve_ui_fonts(scale: float = 1.0) -> dict[str, Any]:
+    """Resolves crisp, deterministic, anti-aliased TrueType fonts scaled for high-DPI viewports.
 
     Guarantees:
     - Bundled DejaVuSans/DejaVuSans-Bold fonts are prioritized first, ensuring bitwise identical
@@ -66,6 +68,10 @@ def _resolve_ui_fonts() -> dict[str, Any]:
     - All font sizes are strictly >= 12px to prevent spatial annihilation through 16x VAE downsampling.
     - Typographic roles: Display (30), Title (22), Header (18), Body (14), Button (14), Caption (12), Badge (12).
     """
+    bucket_scale = round(min(2.5, max(1.0, scale)) * 4.0) / 4.0
+    if bucket_scale in _FONT_CACHE:
+        return _FONT_CACHE[bucket_scale]
+
     from PIL import ImageFont
 
     asset_dir = Path(__file__).parent / "assets" / "fonts"
@@ -106,32 +112,39 @@ def _resolve_ui_fonts() -> dict[str, Any]:
 
     bold_path = bold_path or reg_path
 
+    def _sz(base: int) -> int:
+        return max(12, int(round(base * bucket_scale)))
+
     try:
         if reg_path and bold_path:
-            return {
-                "display": ImageFont.truetype(bold_path, 30),
-                "title": ImageFont.truetype(bold_path, 22),
-                "header": ImageFont.truetype(bold_path, 18),
-                "body": ImageFont.truetype(reg_path, 14),
-                "button": ImageFont.truetype(bold_path, 14),
-                "caption": ImageFont.truetype(reg_path, 12),
-                "badge": ImageFont.truetype(bold_path, 12),
+            resolved = {
+                "display": ImageFont.truetype(bold_path, _sz(30)),
+                "title": ImageFont.truetype(bold_path, _sz(22)),
+                "header": ImageFont.truetype(bold_path, _sz(18)),
+                "body": ImageFont.truetype(reg_path, _sz(14)),
+                "button": ImageFont.truetype(bold_path, _sz(14)),
+                "caption": ImageFont.truetype(reg_path, _sz(12)),
+                "badge": ImageFont.truetype(bold_path, _sz(12)),
             }
+            _FONT_CACHE[bucket_scale] = resolved
+            return resolved
         elif reg_path:
-            return {
-                "display": ImageFont.truetype(reg_path, 30),
-                "title": ImageFont.truetype(reg_path, 22),
-                "header": ImageFont.truetype(reg_path, 18),
-                "body": ImageFont.truetype(reg_path, 14),
-                "button": ImageFont.truetype(reg_path, 14),
-                "caption": ImageFont.truetype(reg_path, 12),
-                "badge": ImageFont.truetype(reg_path, 12),
+            resolved = {
+                "display": ImageFont.truetype(reg_path, _sz(30)),
+                "title": ImageFont.truetype(reg_path, _sz(22)),
+                "header": ImageFont.truetype(reg_path, _sz(18)),
+                "body": ImageFont.truetype(reg_path, _sz(14)),
+                "button": ImageFont.truetype(reg_path, _sz(14)),
+                "caption": ImageFont.truetype(reg_path, _sz(12)),
+                "badge": ImageFont.truetype(reg_path, _sz(12)),
             }
+            _FONT_CACHE[bucket_scale] = resolved
+            return resolved
     except Exception:
         pass
 
     default_font = ImageFont.load_default()
-    return {
+    resolved = {
         "display": default_font,
         "title": default_font,
         "header": default_font,
@@ -140,6 +153,8 @@ def _resolve_ui_fonts() -> dict[str, Any]:
         "caption": default_font,
         "badge": default_font,
     }
+    _FONT_CACHE[bucket_scale] = resolved
+    return resolved
 
 
 def _wrap_text_measured(draw: Any, text: str, font: Any, max_w: int) -> list[str]:
@@ -267,7 +282,7 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
     else:
         image = Image.new("RGB", (canvas_w, canvas_h), bg_color)
     draw = ImageDraw.Draw(image)
-    fonts = _resolve_ui_fonts()
+    fonts = _resolve_ui_fonts(scale=min(canvas_w, canvas_h) / 960.0)
 
     for node in sorted(report.layout.nodes, key=lambda item: (item.z_index, item.id)):
         if node.id == "root" and node.parent is None:
@@ -310,36 +325,39 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
         elif node_type == "button":
             radius = min(8, h // 2)
             draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=accent_color)
-            label = node.text or "Action"
-            btn_text_fill = "#FFFFFF" if not is_dark or accent_color != "#FFFFFF" else "#0F172A"
-            btn_font = fonts["button"]
-            try:
-                tb = draw.textbbox((0, 0), label[:40], font=btn_font)
-                tw = tb[2] - tb[0]
-                th = tb[3] - tb[1]
-                tx = x1 + max(8, (w - tw) // 2)
-                ty = y1 + max(2, (h - th) // 2)
-            except Exception:
-                tx = x1 + 10
-                ty = y1 + max(2, (h - 14) // 2)
-            draw.text((tx, ty), label[:40], fill=btn_text_fill, font=btn_font)
+            label = (node.text or "").strip()
+            if label:
+                btn_text_fill = "#FFFFFF" if not is_dark or accent_color != "#FFFFFF" else "#0F172A"
+                btn_font = fonts["button"]
+                try:
+                    tb = draw.textbbox((0, 0), label[:40], font=btn_font)
+                    tw = tb[2] - tb[0]
+                    th = tb[3] - tb[1]
+                    tx = x1 + max(8, (w - tw) // 2)
+                    ty = y1 + max(2, (h - th) // 2)
+                except Exception:
+                    tx = x1 + 10
+                    ty = y1 + max(2, (h - 14) // 2)
+                draw.text((tx, ty), label[:40], fill=btn_text_fill, font=btn_font)
             continue
 
         # 2b. Badge / Banner Archetype (Promotional pill, tag, highlight ribbon)
         elif node_type in ("badge", "banner"):
             radius = min(6, max(2, h // 2))
             draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=surface_color, outline=accent_color, width=1)
-            label = node.text or "New"
-            badge_font = fonts["badge"]
-            draw.text((x1 + 6, y1 + max(2, (h - 12) // 2)), label[:30], fill=accent_color, font=badge_font)
+            label = (node.text or "").strip()
+            if label:
+                badge_font = fonts["badge"]
+                draw.text((x1 + 6, y1 + max(2, (h - 12) // 2)), label[:30], fill=accent_color, font=badge_font)
             continue
 
         # 3. Input Field Archetype
         elif node_type == "input":
             draw.rounded_rectangle((x1, y1, x2, y2), radius=4, fill=surface_color, outline=border_color, width=1)
-            label = node.text or node.content_ref or "Enter text..."
-            input_font = fonts["caption"]
-            draw.text((x1 + 8, y1 + max(2, (h - 14) // 2)), label[:60], fill="#94A3B8", font=input_font)
+            label = (node.text or node.content_ref or "").strip()
+            if label:
+                input_font = fonts["caption"]
+                draw.text((x1 + 8, y1 + max(2, (h - 14) // 2)), label[:60], fill="#94A3B8", font=input_font)
             continue
 
         # 4. Divider Line
@@ -379,14 +397,9 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
             draw.rectangle((x1, y1, x2, y2), outline=stroke, width=3 if node.locked else 2)
 
         # Render Typographic Silhouette for Text / Labels with TrueType Hierarchy
-        label = node.text or node.content_ref or (node.type if node_type not in ("container", "card", "region") else "")
-        if label:
+        label = (node.text or node.content_ref or "").strip()
+        if label and node_type not in ("container", "card", "list", "table", "region", "modal"):
             avail_w = max(16, w - 16)
-            # Dynamic typographic scaling with bounded hierarchy protection:
-            # - Title/Headline: bounds to Display(30pt)->Title(22pt)->Header(18pt).
-            # - Card/Container/Subhead: bounds to Header(18pt)->Body(14pt).
-            # - Badge/Caption: bounds to Caption(12pt)->Badge(12pt).
-            # All glyphs remain strictly >= 12px to survive 16x VAE latent downsampling.
             if node.id == "title" or node_type in ("headline", "title") or y1 < int(0.22 * canvas_h):
                 font_candidates = [fonts["display"], fonts["title"], fonts["header"]]
             elif node_type in ("card", "container", "subhead", "region"):
@@ -406,22 +419,25 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
                 except Exception:
                     continue
 
+            try:
+                tb = draw.textbbox((0, 0), "Ag", font=active_font)
+                line_h = (tb[3] - tb[1]) + 4
+            except Exception:
+                line_h = 18
+
             # Measured pixel-width wrapping: proportional fonts wrapped by actual rendered footprint
             wrapped_lines = _wrap_text_measured(draw, label, active_font, avail_w)
-            
-            # Explicit height constraint fallback:
-            # - If container height < 36px, render strictly the first measured line (clean prefix, no '...' dots)
-            # - If container height >= 36px, render up to the maximum lines that fit inside the box
-            if h < 36:
+
+            if h < line_h * 2:
                 lines = wrapped_lines[:1]
             else:
-                max_lines = max(1, (h - 16) // 18)
+                max_lines = max(1, (h - 16) // line_h)
                 lines = wrapped_lines[:max_lines]
 
             cur_y = y1 + 8
             for line in lines:
                 draw.text((x1 + 8, cur_y), line, fill=text_color, font=active_font)
-                cur_y += 18
+                cur_y += line_h
 
         # Draw Distinct Locked Region Indicator
         if node.locked:

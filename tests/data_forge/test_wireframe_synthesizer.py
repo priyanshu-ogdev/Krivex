@@ -337,3 +337,23 @@ class TestS12ExportWithSynthesizedWireframe:
             # Unlabeled button must remain clean accent fill (uniform interior row, no fake "Action" glyphs)
             center_row = [wf_img.getpixel((x, 270)) for x in range(int(1920 * 0.18), int(1920 * 0.32))]
             assert len(set(center_row)) == 1
+
+    def test_structure_converter_preserves_modal_and_prunes_color_noise_labels(self):
+        """Modal dialogs keep modal semantics and noisy color/icon VLM labels do not leak into wireframes."""
+        structure = {
+            "layout_type": "modal",
+            "hierarchy_depth": 2,
+            "elements": [
+                {"type": "modal", "bbox": [0.15, 0.15, 0.85, 0.85], "label": "Confirm dialog"},
+                {"type": "button", "bbox": [0.2, 0.6, 0.4, 0.7], "label": "Blue button"},
+                {"type": "button", "bbox": [0.5, 0.6, 0.7, 0.7], "label": "Submit button"},
+                {"type": "icon", "bbox": [0.2, 0.2, 0.25, 0.25], "label": "Search icon"},
+            ],
+        }
+        layout = structure_to_layout_ir(structure, None, canvas_w=1024, canvas_h=1024)
+        by_raw = [n for n in layout.nodes if n.id != "root"]
+        assert by_raw[0].type == "modal"
+        assert by_raw[0].text is None
+        assert by_raw[1].text is None  # "Blue button" stripped cleanly instead of rendering "Blue"
+        assert by_raw[2].text == "Submit"
+        assert by_raw[3].text is None  # icon without OCR match renders cleanly without text

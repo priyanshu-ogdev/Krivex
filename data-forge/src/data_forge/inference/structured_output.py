@@ -237,29 +237,36 @@ class StructureOutput(BaseModel):
     def _validate_elements(cls, v: Any) -> list:
         if not isinstance(v, list):
             return []
-        # Filter degenerate bounding boxes (hallucination artifacts)
-        filtered = []
-        for el in v:
-            if isinstance(el, dict):
+
+        def _filter_tree(items: list[Any], depth: int) -> list[Any]:
+            cleaned: list[Any] = []
+            for el in items:
+                if not isinstance(el, dict):
+                    cleaned.append(el)
+                    continue
                 bbox = el.get("bbox", [])
                 el_type = str(el.get("type", "")).strip().lower()
-                children = el.get("children", [])
+                raw_children = el.get("children", [])
+                has_children = isinstance(raw_children, list) and bool(raw_children)
                 if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
                     try:
                         x1, y1, x2, y2 = [float(c) for c in bbox]
                         w = abs(x2 - x1)
                         h = abs(y2 - y1)
-                        # Filter 0-area degenerate points/lines
                         if w <= 0.001 or h <= 0.001:
                             continue
-                        # Filter full-screen leaf element hallucinations
-                        if not children and el_type not in ("container", "canvas", "background", "image"):
+                        if depth == 0 and not has_children and el_type not in ("container", "canvas", "background", "image"):
                             if w >= 0.95 and h >= 0.95:
                                 continue
                     except (ValueError, TypeError):
                         pass
-            filtered.append(el)
-        return filtered
+                item_copy = dict(el)
+                if has_children:
+                    item_copy["children"] = _filter_tree(raw_children, depth + 1) if depth < 5 else []
+                cleaned.append(item_copy)
+            return cleaned
+
+        return _filter_tree(v, 0)
 
     @field_validator("layout_type", mode="before")
     @classmethod
@@ -680,11 +687,20 @@ class OCROutput(BaseModel):
             "specialized ocr model",
             "as an ai",
         )
-        return [
-            r for r in v
-            if r.text.strip()
-            and not any(phrase in r.text.strip().lower() for phrase in prompt_echos)
-        ]
+        seen_keys: set[tuple[str, tuple[float, ...]]] = set()
+        cleaned: list[TextRegion] = []
+        for r in v:
+            txt = r.text.strip()
+            if not txt or any(phrase in txt.lower() for phrase in prompt_echos):
+                continue
+            if abs(r.bbox[2] - r.bbox[0]) <= 0.001 or abs(r.bbox[3] - r.bbox[1]) <= 0.001:
+                continue
+            key = (txt, tuple(round(c, 3) for c in r.bbox))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            cleaned.append(r)
+        return cleaned
 
     @model_validator(mode="after")
     def _sync_total_count(self) -> OCROutput:

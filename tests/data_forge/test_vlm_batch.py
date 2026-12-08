@@ -379,3 +379,46 @@ async def test_vlm_coordinator_filters_android_control_goal_hints(
         source_caption_hint="Mobile application user interface screenshot",
         image_payload=res_ctx.image_payload,
     )
+
+
+@pytest.mark.asyncio
+async def test_vlm_coordinator_reuses_valid_source_structure_and_strips_grounding_hints(
+    tmp_path: Path,
+    dummy_image: Path,
+    mock_tier1,
+    mock_ocr,
+):
+    """Canonical source_structure is reused without redundant VLM inference and grounding commands are stripped."""
+    config = PipelineConfig()
+    config.data_root = tmp_path
+    coordinator = VLMUnifiedPassCoordinator(
+        config=config,
+        tier1_engine=mock_tier1,
+        ocr_engine=mock_ocr,
+        image_cache=ImagePayloadCache(max_size=10),
+    )
+    canonical_struct = {
+        "elements": [{"type": "button", "bbox": [0.1, 0.2, 0.4, 0.3], "label": "Save"}],
+        "layout_type": "form",
+        "hierarchy_depth": 1,
+        "background_style": "solid_light",
+    }
+    rec = ManifestRecord(
+        id="rec_seeclick_001",
+        source_dataset="seeclick_web",
+        image_path=dummy_image.name,
+        source_caption="Click the Save icon at [0.25, 0.25]",
+        source_structure=canonical_struct,
+        safety_tier="safe",
+        status="safety_classified",
+    )
+    ctx = VLMRecordContext(record_id=rec.id, manifest_record=rec)
+    res_ctx = await coordinator.process_record(ctx, run_recaption=True, run_structure=True, run_ocr=True)
+    assert res_ctx.status == "structured"
+    mock_tier1.extract_structure.assert_not_awaited()
+    assert len(res_ctx.structure_output.elements) == 1
+    mock_tier1.generate_caption.assert_awaited_once_with(
+        res_ctx.image_path,
+        source_caption_hint="Web or application user interface screenshot",
+        image_payload=res_ctx.image_payload,
+    )

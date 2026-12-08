@@ -520,8 +520,8 @@ _TASK_MAX_TOKENS: dict[str, int] = {
     "caption": 512,
     "audit_caption": 512,
     "audit_structure": 512,
-    "structure": 1536,
-    "ocr": 1536,
+    "structure": 2048,
+    "ocr": 2048,
     "generic": 512,
 }
 

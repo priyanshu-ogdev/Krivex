@@ -282,14 +282,31 @@ def test_deterministic_flexbox_partitions_colliding_components():
     assert box_a.x2 < box_b.x1 or box_b.x2 < box_a.x1
 
 
-def test_truetype_font_hierarchy_resolution():
-    """Verify TrueType font resolution resolves modern typography scale without error."""
+def test_truetype_font_hierarchy_resolution(tmp_path):
+    """Verify TrueType font resolution scales on HiDPI and avoids synthetic placeholder labels."""
+    from krivex_inference.layout_ir import BBox, LayoutIR, LayoutNode
     from krivex_inference.layout_renderer import _resolve_ui_fonts
 
     fonts = _resolve_ui_fonts()
+    fonts_2x = _resolve_ui_fonts(scale=2.0)
     for role in ("display", "title", "header", "body", "button", "caption", "badge"):
         assert role in fonts
         assert fonts[role] is not None
+    if hasattr(fonts["body"], "size") and hasattr(fonts_2x["body"], "size"):
+        assert fonts_2x["body"].size > fonts["body"].size
+
+    ir = LayoutIR(
+        canvas_width=1920,
+        canvas_height=1080,
+        nodes=[
+            LayoutNode(id="root", type="container", bbox=BBox(x1=0.0, y1=0.0, x2=1.0, y2=1.0), style_tokens={"style": "light"}),
+            LayoutNode(id="btn_clean", type="button", bbox=BBox(x1=0.1, y1=0.2, x2=0.4, y2=0.3), parent="root"),
+        ],
+    )
+    out = render_wireframe(ir, tmp_path / "clean_inf.png", style="light")
+    with Image.open(out) as wf_img:
+        row_pixels = [wf_img.getpixel((x, 270)) for x in range(int(1920 * 0.18), int(1920 * 0.32))]
+        assert len(set(row_pixels)) == 1
 
 
 def test_locked_nodes_strictly_exempt_from_flex_repartitioning():

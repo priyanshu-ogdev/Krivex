@@ -730,6 +730,60 @@ async def test_routing_interleaves_datasets_and_audit_sample_stratifies(manifest
     assert {r.source_dataset for r in sample} == {"rico_core", "enrico", "screenspot"}
 
 
+@pytest.mark.asyncio
+async def test_s05_5_redacts_secrets_with_surface_fill_and_prunes_nested_bad_boxes(manifest, config, data_root):
+    """Stage 5.5 masks secret tokens with local surface color and schemas prune zero-area nested children/OCR dups."""
+    from data_forge.inference.structured_output import OCROutput, StructureOutput
+
+    white_img_path = data_root / "raw" / "white_ui.png"
+    white_img_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (400, 400), (242, 244, 247)).save(white_img_path)
+
+    rec = manifest.create_record(source_dataset="ui2app", image_path=str(white_img_path.relative_to(data_root)))
+    token = "ghp_" + "A" * 24
+    manifest.update_record(
+        rec.id, "test",
+        new_status="structured",
+        ocr_output={"text_regions": [{"text": f"Token {token}", "bbox": [0.2, 0.2, 0.8, 0.3], "role": "body"}]},
+        caption="Developer settings page showing token " + token,
+    )
+    res = await PIITextRedactStage().run(manifest, config, [rec.id])
+    assert res.records_processed == 1
+    assert res.metadata["regions_redacted"] == 1
+    updated = manifest.get_record(rec.id)
+    assert token not in (updated.caption or "")
+    assert "github_token_in_ocr_text" in updated.pii_detections
+    with Image.open(data_root / updated.scrubbed_image_path) as scrubbed_im:
+        # Adaptive background-ring fill matches light UI surface instead of black (0, 0, 0) stamp
+        assert scrubbed_im.getpixel((200, 100)) == (242, 244, 247)
+
+    struct_clean = StructureOutput.model_validate({
+        "elements": [{
+            "type": "container",
+            "bbox": [0.0, 0.0, 1.0, 1.0],
+            "children": [
+                {"type": "button", "bbox": [0.5, 0.5, 0.5, 0.5]},
+                {"type": "button", "bbox": [0.1, 0.2, 0.3, 0.3], "label": "OK"},
+            ],
+        }],
+        "layout_type": "form",
+        "hierarchy_depth": 2,
+    })
+    assert len(struct_clean.elements[0].children) == 1
+    assert struct_clean.elements[0].children[0].label == "OK"
+
+    ocr_clean = OCROutput.model_validate({
+        "text_regions": [
+            {"text": "Save", "bbox": [0.1, 0.1, 0.2, 0.2], "role": "button_label"},
+            {"text": "Save", "bbox": [0.1, 0.1, 0.2, 0.2], "role": "button_label"},
+            {"text": "Ghost", "bbox": [0.5, 0.5, 0.5, 0.6], "role": "body"},
+        ],
+        "confidence": 0.98,
+    })
+    assert len(ocr_clean.text_regions) == 1
+    assert ocr_clean.total_text_regions == 1
+
+
 
 
 
