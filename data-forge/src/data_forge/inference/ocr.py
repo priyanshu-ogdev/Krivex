@@ -49,16 +49,20 @@ class OCREngine:
         return result if isinstance(result, OCROutput) else None
 
     async def batch_extract_text(
-        self, image_paths: list[Path]
+        self, image_paths: list[Path], max_tokens: int | None = None
     ) -> list[OCROutput | None]:
         """Batch OCR extraction."""
         prompt = self._config.get_prompt("ocr_extraction")
-        max_tokens = self._config.get_stage("s05_ocr_enrichment").get("max_ocr_tokens", 4096)
+        resolved_max_tokens = (
+            int(max_tokens)
+            if max_tokens is not None
+            else int(self._config.get_stage("s05_ocr_enrichment").get("max_ocr_tokens", 4096))
+        )
         items = [{"_image_path": str(p), "_id": str(p)} for p in image_paths]
         results = await self._client.complete_batch(
             items=items,
             prompt_template=prompt,
             schema=OCROutput,
-            max_tokens=max_tokens,
+            max_tokens=resolved_max_tokens,
         )
         return [r if isinstance(r, OCROutput) else None for r in results]

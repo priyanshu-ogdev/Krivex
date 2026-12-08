@@ -67,6 +67,56 @@ from pathlib import Path
 
 log = logging.getLogger("krivex_training.polish.train_dpo")
 
+_DEFAULT_BASE_LORA_CANDIDATES: tuple[str, ...] = (
+    "./checkpoints/qwen_image21_lora_a6000_max",
+    "./checkpoints/qwen_image21_lora",
+    "./checkpoints/polish_default_lora",
+)
+
+
+def _find_default_base_lora_dir(candidates: tuple[str, ...] = _DEFAULT_BASE_LORA_CANDIDATES) -> Path | None:
+    """Return the first base SFT LoRA/DoRA checkpoint directory containing `.safetensors` weights."""
+    for raw in candidates:
+        base_path = Path(raw)
+        if base_path.exists() and any(base_path.glob("*.safetensors")):
+            return base_path
+        final_path = base_path / "final"
+        if final_path.exists() and any(final_path.glob("*.safetensors")):
+            return final_path
+    return None
+
+
+def extract_prompt_embeds(pipe, prompts, device):
+    """Normalize diffusers `encode_prompt()` output into a list of device tensors."""
+    encoded = pipe.encode_prompt(prompts, do_classifier_free_guidance=False)
+    prompt_embeds = encoded[0] if isinstance(encoded, (tuple, list)) else encoded
+    if isinstance(prompt_embeds, list):
+        return [t.to(device) if hasattr(t, "to") else t for t in prompt_embeds]
+    if hasattr(prompt_embeds, "to"):
+        return [prompt_embeds.to(device)]
+    return [prompt_embeds]
+
+
+def forward_velocity(model, noisy_latents, timestep, prompt_embeds):
+    """Run flow-matching velocity forward pass for Z-Image list-signature or standard MMDiT tensor transformers."""
+    import torch
+
+    try:
+        noisy_list = list(noisy_latents.unsqueeze(2).unbind(dim=0))
+        pred = model(noisy_list, timestep, prompt_embeds, return_dict=False)[0]
+        return -torch.stack(pred, dim=0).squeeze(2)
+    except (TypeError, RuntimeError):
+        try:
+            out = model(noisy_latents, timestep, prompt_embeds)
+        except TypeError:
+            enc = prompt_embeds[0] if isinstance(prompt_embeds, (list, tuple)) else prompt_embeds
+            out = model(hidden_states=noisy_latents, timestep=timestep, encoder_hidden_states=enc, return_dict=False)
+        if hasattr(out, "sample"):
+            return out.sample
+        if isinstance(out, (tuple, list)):
+            return out[0]
+        return out
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -241,6 +291,21 @@ def build_parser() -> argparse.ArgumentParser:
             "keep --max-train-steps exactly as given."
         ),
     )
+    p.add_argument(
+        "--dataloader-num-workers", type=int, default=None,
+        help="Number of PyTorch DataLoader workers (auto-tuned on Linux/0 on Windows if unset).",
+    )
+    p.add_argument(
+        "--allow-tf32", action="store_true", default=False,
+        help="Enable TF32 matrix math on Ampere/Ada/Hopper CUDA GPUs.",
+    )
+    p.add_argument(
+        "--offload-ref", action=argparse.BooleanOptionalAction, default=True,
+        help=(
+            "Keep frozen ref_transformer on CPU between micro-batch forward passes to save ~14GB VRAM. "
+            "Pass --no-offload-ref only when GPU VRAM accommodates both policy and reference models simultaneously."
+        ),
+    )
     return p
 
 
@@ -284,8 +349,12 @@ def main() -> int:
     )
 
     mixed_precision = args.mixed_precision if torch.cuda.is_available() else "no"
-    if torch.cuda.is_available() and hasattr(torch, "set_float32_matmul_precision"):
-        torch.set_float32_matmul_precision("high")
+    if torch.cuda.is_available():
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+        if args.allow_tf32:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
     accelerator = Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=mixed_precision,
@@ -313,22 +382,8 @@ def main() -> int:
     # which case this is loud about falling back to a fresh adapter
     # rather than silently doing so.
     if args.lora_adapter_path is None:
-        _DEFAULT_BASE_LORA_OUTPUT_DIR = "./checkpoints/polish_default_lora"
-        base_lora_path = Path(_DEFAULT_BASE_LORA_OUTPUT_DIR)
-        # BUG FIX (this review pass): must check for the SAME criterion
-        # scripts/training/dpo_lora_autodetect.py uses (a real
-        # *.safetensors file, matching what diffusers' dreambooth-LoRA
-        # scripts actually save and what load_lora_weights() actually
-        # needs) — not merely "the directory exists and has any file in
-        # it at all". This layer is a defense-in-depth duplicate for
-        # anyone invoking this module directly (bypassing
-        # train_polish_dpo.sh's shell wrapper, which resolves this first
-        # via that same helper) — using a looser check here than the
-        # wrapper uses would mean a directory with only a stray log file
-        # or a half-written/failed run passes this check, gets handed to
-        # load_lora_weights(), and fails with a confusing diffusers-level
-        # error instead of this file's own clear warning.
-        if base_lora_path.exists() and any(base_lora_path.glob("*.safetensors")):
+        base_lora_path = _find_default_base_lora_dir()
+        if base_lora_path is not None:
             args.lora_adapter_path = str(base_lora_path)
             log.warning(
                 "auto_detected_base_lora_adapter",
@@ -344,9 +399,9 @@ def main() -> int:
             log.warning(
                 "dpo_training_fresh_adapter_no_base_finetune",
                 extra={
-                    "checked_path": _DEFAULT_BASE_LORA_OUTPUT_DIR,
+                    "checked_paths": list(_DEFAULT_BASE_LORA_CANDIDATES),
                     "note": "No --lora-adapter-path given and no base fine-tune checkpoint "
-                             "found at the conventional output_dir. DPO will train a FRESH "
+                             "found at any candidate output_dir. DPO will train a FRESH "
                              "adapter on top of the raw pretrained weights, NOT the "
                              "UI-domain-adapted ones — this means the base fine-tune stage "
                              "is being skipped for this run. This is intentional only if "
@@ -357,7 +412,11 @@ def main() -> int:
 
     dataset = build_dataset(args, split="train")
     is_cuda = torch.cuda.is_available()
-    dl_workers = 0 if os.name == "nt" else min(8, max(2, (os.cpu_count() or 4) // 2))
+    dl_workers = 0 if os.name == "nt" else (
+        args.dataloader_num_workers
+        if args.dataloader_num_workers is not None
+        else min(8, max(2, (os.cpu_count() or 4) // 2))
+    )
     dl_kwargs = {
         "num_workers": dl_workers,
         "pin_memory": is_cuda,
@@ -484,7 +543,7 @@ def main() -> int:
             "--lora-target-modules against the real module names on this pipeline's "
             "transformer class, or that --lora-adapter-path points at a real LoRA checkpoint."
         )
-    log.info("policy_adapter_ready", extra={"trainable_params": _n_trainable, "matched_modules": len(_matched_lora_modules) if 'target_modules' in locals() else None})
+    log.info("policy_adapter_ready", extra={"trainable_params": _n_trainable, "matched_modules": len(_matched_lora_modules) if "_matched_lora_modules" in locals() else None})
 
     # Reference model — frozen COPY of the same base weights (NOT the
     # same object as the policy — the whole DPO formulation depends on
@@ -529,7 +588,10 @@ def main() -> int:
     # forward passes cuts peak memory by ~10GB). ref_transformer needs no
     # gradients and is only used inside `with torch.no_grad()` below, so it
     # stays on CPU by default and is swapped to GPU only for its brief forward call.
-    ref_transformer.to("cpu")
+    if args.offload_ref:
+        ref_transformer.to("cpu")
+    else:
+        ref_transformer.to(accelerator.device)
 
     vae = policy_pipe.vae
     vae.requires_grad_(False)
@@ -595,20 +657,35 @@ def main() -> int:
             for ema_p, p in zip(ema_params, trainable_params):
                 ema_p.mul_(decay).add_(p.detach(), alpha=1.0 - decay)
 
-    def _save_adapter(path: str, use_ema: bool) -> None:
+    def _save_adapter(path: str | Path, use_ema: bool) -> None:
+        from peft.utils import get_peft_model_state_dict
+
+        save_dir = str(path)
         unwrapped = accelerator.unwrap_model(policy_transformer)
+        adapter_name = list(unwrapped.peft_config.keys())[0] if (hasattr(unwrapped, "peft_config") and unwrapped.peft_config) else "default"
+
+        def _write_weights() -> None:
+            transformer_lora_layers = get_peft_model_state_dict(unwrapped, adapter_name=adapter_name)
+            save_fn = getattr(type(policy_pipe), "save_lora_weights", None)
+            if callable(save_fn):
+                save_fn(save_directory=save_dir, transformer_lora_layers=transformer_lora_layers)
+            else:
+                unwrapped.save_pretrained(save_dir)
+
         if use_ema and ema_params is not None:
             trainable_params = [p for p in unwrapped.parameters() if p.requires_grad]
             originals = [p.detach().clone() for p in trainable_params]
             with torch.no_grad():
                 for p, ema_p in zip(trainable_params, ema_params):
                     p.copy_(ema_p)
-            unwrapped.save_pretrained(path)
-            with torch.no_grad():
-                for p, orig in zip(trainable_params, originals):
-                    p.copy_(orig)
+            try:
+                _write_weights()
+            finally:
+                with torch.no_grad():
+                    for p, orig in zip(trainable_params, originals):
+                        p.copy_(orig)
         else:
-            unwrapped.save_pretrained(path)
+            _write_weights()
 
     def _run_dpo_validation() -> dict | None:
         """Heldout implicit-reward-margin eval (finding #3) — the metric
@@ -620,19 +697,6 @@ def main() -> int:
             return None
         policy_transformer.eval()
         margins, losses = [], []
-
-        def _forward_v(model, noisy_latents, timestep, embeds):
-            try:
-                noisy_list = list(noisy_latents.unsqueeze(2).unbind(dim=0))
-                pred = model(noisy_list, timestep, embeds, return_dict=False)[0]
-                return -torch.stack(pred, dim=0).squeeze(2)
-            except Exception:
-                out = model(noisy_latents, timestep, embeds)
-                if hasattr(out, "sample"):
-                    return out.sample
-                elif isinstance(out, (tuple, list)):
-                    return out[0]
-                return out
 
         try:
             with torch.no_grad():
@@ -662,26 +726,21 @@ def main() -> int:
                     target_c = flow_matching_velocity_target(chosen_latents, noise_c)
                     target_r = flow_matching_velocity_target(rejected_latents, noise_r)
 
-                    encoded = policy_pipe.encode_prompt(
-                        batch["prompt"],
-                        do_classifier_free_guidance=False,
-                    )
-                    prompt_embeds = encoded[0] if isinstance(encoded, (tuple, list)) else encoded
-                    if isinstance(prompt_embeds, list):
-                        prompt_embeds = [t.to(accelerator.device) if isinstance(t, torch.Tensor) else t for t in prompt_embeds]
-                    elif isinstance(prompt_embeds, torch.Tensor):
-                        prompt_embeds = [prompt_embeds.to(accelerator.device)]
+                    prompt_embeds = extract_prompt_embeds(policy_pipe, batch["prompt"], accelerator.device)
 
-                    timestep_normalized = sigma_c.flatten()
-                    pv_c = _forward_v(policy_transformer, noisy_c, timestep_normalized, prompt_embeds)
-                    pv_r = _forward_v(policy_transformer, noisy_r, timestep_normalized, prompt_embeds)
+                    t_c = sigma_c.flatten()
+                    t_r = sigma_r.flatten()
+                    pv_c = forward_velocity(policy_transformer, noisy_c, t_c, prompt_embeds)
+                    pv_r = forward_velocity(policy_transformer, noisy_r, t_r, prompt_embeds)
 
-                    ref_transformer.to(accelerator.device)
-                    rv_c = _forward_v(ref_transformer, noisy_c, timestep_normalized, prompt_embeds)
-                    rv_r = _forward_v(ref_transformer, noisy_r, timestep_normalized, prompt_embeds)
-                    ref_transformer.to("cpu")
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    if args.offload_ref:
+                        ref_transformer.to(accelerator.device)
+                    rv_c = forward_velocity(ref_transformer, noisy_c, t_c, prompt_embeds)
+                    rv_r = forward_velocity(ref_transformer, noisy_r, t_r, prompt_embeds)
+                    if args.offload_ref:
+                        ref_transformer.to("cpu")
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
 
                     out = flow_matching_dpo_loss(
                         policy_v_chosen=pv_c, policy_v_rejected=pv_r, ref_v_chosen=rv_c, ref_v_rejected=rv_r,
@@ -741,54 +800,21 @@ def main() -> int:
                 target_chosen = flow_matching_velocity_target(chosen_latents, noise_chosen)
                 target_rejected = flow_matching_velocity_target(rejected_latents, noise_rejected)
 
-                # Z-Image encode_prompt returns (prompt_embeds, negative_prompt_embeds)
-                prompt_embeds, _ = policy_pipe.encode_prompt(
-                    batch["prompt"],
-                    do_classifier_free_guidance=False,
-                )
-                if isinstance(prompt_embeds, list):
-                    prompt_embeds = [t.to(accelerator.device) if isinstance(t, torch.Tensor) else t for t in prompt_embeds]
-                elif isinstance(prompt_embeds, torch.Tensor):
-                    prompt_embeds = [prompt_embeds.to(accelerator.device)]
+                prompt_embeds = extract_prompt_embeds(policy_pipe, batch["prompt"], accelerator.device)
 
-                timestep_normalized = sigma_chosen.flatten()
+                t_chosen = sigma_chosen.flatten()
+                t_rejected = sigma_rejected.flatten()
 
-                noisy_chosen_list = list(noisy_chosen.unsqueeze(2).unbind(dim=0))
-                policy_pred_chosen = policy_transformer(
-                    noisy_chosen_list,
-                    timestep_normalized,
-                    prompt_embeds,
-                    return_dict=False,
-                )[0]
-                policy_v_chosen = -torch.stack(policy_pred_chosen, dim=0).squeeze(2)
-
-                noisy_rejected_list = list(noisy_rejected.unsqueeze(2).unbind(dim=0))
-                policy_pred_rejected = policy_transformer(
-                    noisy_rejected_list,
-                    timestep_normalized,
-                    prompt_embeds,
-                    return_dict=False,
-                )[0]
-                policy_v_rejected = -torch.stack(policy_pred_rejected, dim=0).squeeze(2)
+                policy_v_chosen = forward_velocity(policy_transformer, noisy_chosen, t_chosen, prompt_embeds)
+                policy_v_rejected = forward_velocity(policy_transformer, noisy_rejected, t_rejected, prompt_embeds)
 
                 with torch.no_grad():
-                    ref_transformer.to(accelerator.device)
-                    ref_pred_chosen = ref_transformer(
-                        noisy_chosen_list,
-                        timestep_normalized,
-                        prompt_embeds,
-                        return_dict=False,
-                    )[0]
-                    ref_v_chosen = -torch.stack(ref_pred_chosen, dim=0).squeeze(2)
-
-                    ref_pred_rejected = ref_transformer(
-                        noisy_rejected_list,
-                        timestep_normalized,
-                        prompt_embeds,
-                        return_dict=False,
-                    )[0]
-                    ref_v_rejected = -torch.stack(ref_pred_rejected, dim=0).squeeze(2)
-                    ref_transformer.to("cpu")
+                    if args.offload_ref:
+                        ref_transformer.to(accelerator.device)
+                    ref_v_chosen = forward_velocity(ref_transformer, noisy_chosen, t_chosen, prompt_embeds)
+                    ref_v_rejected = forward_velocity(ref_transformer, noisy_rejected, t_rejected, prompt_embeds)
+                    if args.offload_ref:
+                        ref_transformer.to("cpu")
 
                 out = flow_matching_dpo_loss(
                     policy_v_chosen=policy_v_chosen, policy_v_rejected=policy_v_rejected,
@@ -832,29 +858,11 @@ def main() -> int:
                         },
                     )
                 if global_step % args.checkpointing_steps == 0:
-                    from peft.utils import get_peft_model_state_dict
-                    from diffusers import ZImagePipeline
-
-                    unwrapped = accelerator.unwrap_model(policy_transformer)
-                    adapter_name = list(unwrapped.peft_config.keys())[0] if (hasattr(unwrapped, 'peft_config') and unwrapped.peft_config) else 'default'
-                    transformer_lora_layers = get_peft_model_state_dict(unwrapped, adapter_name=adapter_name)
-                    ZImagePipeline.save_lora_weights(
-                        save_directory=str(output_dir / f"checkpoint-{global_step}"),
-                        transformer_lora_layers=transformer_lora_layers,
-                    )
+                    _save_adapter(output_dir / f"checkpoint-{global_step}", use_ema=False)
                 if global_step >= args.max_train_steps:
                     break
 
-    from peft.utils import get_peft_model_state_dict
-    from diffusers import ZImagePipeline
-
-    unwrapped = accelerator.unwrap_model(policy_transformer)
-    adapter_name = list(unwrapped.peft_config.keys())[0] if (hasattr(unwrapped, 'peft_config') and unwrapped.peft_config) else 'default'
-    transformer_lora_layers = get_peft_model_state_dict(unwrapped, adapter_name=adapter_name)
-    ZImagePipeline.save_lora_weights(
-        save_directory=str(output_dir / "final"),
-        transformer_lora_layers=transformer_lora_layers,
-    )
+    _save_adapter(output_dir / "final", use_ema=True)
     log.info("dpo_training_complete", extra={"output_dir": str(output_dir)})
     return 0
 

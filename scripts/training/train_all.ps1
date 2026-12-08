@@ -397,10 +397,10 @@ if receipt_file.is_file():
 import subprocess, sys, yaml
 from pathlib import Path
 sys.path.insert(0, "scripts/training")
-from dpo_lora_autodetect import resolve_lora_adapter_path
+from dpo_lora_autodetect import DEFAULT_BASE_LORA_CANDIDATES, resolve_lora_adapter_path
 
 config_path = sys.argv[1]
-base_lora_output_dir = sys.argv[2] if len(sys.argv) > 2 else "./checkpoints/polish_default_lora"
+base_lora_output_dir = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_BASE_LORA_CANDIDATES
 cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
 cfg, msg = resolve_lora_adapter_path(cfg, base_lora_output_dir)
 print(msg)

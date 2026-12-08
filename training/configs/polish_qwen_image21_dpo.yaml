@@ -9,7 +9,7 @@ preference_db: "./data/krivex_preference_pairs.db"
 blob_root: "data/blobs"
 pretrained_model_name_or_path: "Qwen/Qwen-Image-2.1"
 output_dir: "./checkpoints/polish_qwen_image21_dpo"
-lora_adapter_path: null  # Auto-continues from ./checkpoints/polish_default_lora via launcher
+lora_adapter_path: null  # Auto-continues from ./checkpoints/qwen_image21_lora_a6000_max or ./checkpoints/qwen_image21_lora via launcher
 
 # High-fidelity single-stream MMDiT resolution
 resolution: 1024

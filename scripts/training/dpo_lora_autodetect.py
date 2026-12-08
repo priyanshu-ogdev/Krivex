@@ -21,51 +21,74 @@ exercised by a full end-to-end training run.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
+DEFAULT_BASE_LORA_CANDIDATES: tuple[str, ...] = (
+    "./checkpoints/qwen_image21_lora_a6000_max",
+    "./checkpoints/qwen_image21_lora",
+    "./checkpoints/polish_default_lora",
+)
 
-def resolve_lora_adapter_path(cfg: dict, base_lora_output_dir: str | Path) -> tuple[dict, str]:
+
+def _find_lora_weights_dir(candidate: Path) -> Path | None:
+    if candidate.exists() and any(
+        p.suffix == ".safetensors" for p in candidate.glob("*.safetensors")
+    ):
+        return candidate
+    final_dir = candidate / "final"
+    if final_dir.exists() and any(
+        p.suffix == ".safetensors" for p in final_dir.glob("*.safetensors")
+    ):
+        return final_dir
+    return None
+
+
+def resolve_lora_adapter_path(
+    cfg: dict, base_lora_output_dir: str | Path | Iterable[str | Path]
+) -> tuple[dict, str]:
     """Given a parsed DPO training config dict, fill in `lora-adapter-path`
-    when the config itself leaves it unset (None or missing), by pointing
-    it at the base fine-tune's canonical output directory — but ONLY if a
-    real checkpoint is actually present there.
+    (or `lora_adapter_path`) when the config leaves it unset (None or missing),
+    by probing the base SFT LoRA/DoRA output directories in priority order and
+    picking the first one with a real `.safetensors` checkpoint.
 
-    Never silently continues without an adapter when one was expected: if
-    lora-adapter-path is unset AND no base checkpoint is found, the config
-    is returned unmodified but the returned message is a loud warning, not
-    a quiet confirmation, so the caller can print it regardless of outcome.
-
-    An explicit value already in `cfg` (including an explicit domain-stage
-    override, e.g. the Stage 2/domain DPO recipe) is never touched.
+    An explicit value already in `cfg` (under either hyphenated or underscored
+    key) is never touched.
 
     Returns (possibly-updated cfg, human-readable message to print).
     """
     cfg = dict(cfg)  # don't mutate the caller's dict
 
-    if cfg.get("lora-adapter-path") is not None:
-        return cfg, (
-            f"[polish-dpo] Using explicit lora-adapter-path from config: "
-            f"{cfg['lora-adapter-path']}"
-        )
-
-    base_lora_dir = Path(base_lora_output_dir)
-    # diffusers' dreambooth-LoRA scripts save directly into --output_dir
-    # (e.g. pytorch_lora_weights.safetensors there), not a subdirectory —
-    # matching what policy_pipe.load_lora_weights()/train_dpo.py's own
-    # `--lora-adapter-path` expects.
-    has_weights = base_lora_dir.exists() and any(
-        p.suffix == ".safetensors" for p in base_lora_dir.glob("*.safetensors")
+    explicit = (
+        cfg.get("lora-adapter-path")
+        if cfg.get("lora-adapter-path") is not None
+        else cfg.get("lora_adapter_path")
     )
-    if has_weights:
-        cfg["lora-adapter-path"] = str(base_lora_dir)
+    if explicit is not None:
         return cfg, (
-            f"[polish-dpo] lora-adapter-path was unset — auto-continuing "
-            f"from the base fine-tune at {base_lora_dir}."
+            f"[polish-dpo] Using explicit lora-adapter-path from config: {explicit}"
         )
 
+    if isinstance(base_lora_output_dir, (str, Path)):
+        candidates = [Path(base_lora_output_dir)]
+    else:
+        candidates = [Path(p) for p in base_lora_output_dir]
+
+    for candidate in candidates:
+        resolved = _find_lora_weights_dir(candidate)
+        if resolved is not None:
+            if cfg.get("lora_adapter_path") is None:
+                cfg.pop("lora_adapter_path", None)
+            cfg["lora-adapter-path"] = str(resolved)
+            return cfg, (
+                f"[polish-dpo] lora-adapter-path was unset — auto-continuing "
+                f"from the base fine-tune at {resolved}."
+            )
+
+    checked_display = ", ".join(str(c) for c in candidates)
     return cfg, (
         f"[polish-dpo] WARNING: lora-adapter-path is unset and no base LoRA "
-        f"fine-tune was found at {base_lora_dir} (run "
+        f"fine-tune was found at {checked_display} (run "
         "./scripts/training/train_polish_default_lora.sh first). Proceeding "
         "WITHOUT it — DPO will train a fresh adapter on top of the base "
         "pretrained weights, NOT the UI-domain fine-tune. This is very "

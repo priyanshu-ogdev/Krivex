@@ -54,8 +54,11 @@ stages:
     max_concurrent_pairs: 512
   s01_7_preference_pair_pii:
     enabled: true
-    max_concurrent_pairs: 32
-    batch_size: 128
+    max_concurrent_pairs: 64
+    batch_size: 512
+    ocr_concurrency: 8
+    ocr_sub_batch_size: 64
+    max_ocr_tokens: 1024
   s02_dedup:
     enabled: true
     exact_hash_dedup: true

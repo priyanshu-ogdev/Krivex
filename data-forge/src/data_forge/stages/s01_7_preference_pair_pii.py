@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import json
 import math
 import os
@@ -101,14 +103,21 @@ class PreferencePairPIIStage(Stage):
         root = config.resolved_paths["preference_pairs"]
         stage_cfg = config.get_stage("s01_7_preference_pair_pii")
         token = config.get_stage("s05_5_pii_text_redact").get("redaction_token", "[REDACTED]")
+        raw_patterns = dict(config.get_stage("s05_5_pii_text_redact").get("regex_patterns", {}) or {})
+        if not raw_patterns:
+            raise ValueError("Preference-pair PII scrub requires at least one configured detection pattern")
+        for secret_name, secret_regex in (
+            ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
+            ("github_token", r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
+            ("api_bearer_key", r"\bsk-[A-Za-z0-9]{20,}\b"),
+        ):
+            raw_patterns.setdefault(secret_name, secret_regex)
         patterns: dict[str, re.Pattern] = {}
-        for name, pattern in config.get_stage("s05_5_pii_text_redact").get("regex_patterns", {}).items():
+        for name, pattern in raw_patterns.items():
             try:
                 patterns[name] = re.compile(pattern)
             except re.error as error:
                 raise ValueError(f"Invalid configured PII pattern {name!r}: {error}") from error
-        if not patterns:
-            raise ValueError("Preference-pair PII scrub requires at least one configured detection pattern")
 
         ocr = OCREngine(engine, config)
         cache_path = root / ".ocr_sha_cache.jsonl"
@@ -165,15 +174,16 @@ class PreferencePairPIIStage(Stage):
                     or meta.get("dedup_status") != "unique"
                     or meta.get("safety_tier") != "safe"
                     or meta.get("pii_scrubbed") is not True
+                    or not isinstance(meta.get("prompt"), str)
+                    or not meta["prompt"].strip()
                 ):
                     return "skip", meta_path, None, None, None, None, None, None
                 pa = _safe_path(meta_path.parent, meta.get("image_a"))
                 pb = _safe_path(meta_path.parent, meta.get("image_b"))
                 if pa is None or pb is None:
                     return "err", meta_path, meta, None, None, None, None, "Preference pair image path is missing or unsafe"
-                import hashlib
                 ha = hashlib.sha256(pa.read_bytes()).hexdigest()
-                hb = hashlib.sha256(pb.read_bytes()).hexdigest()
+                hb = ha if pa == pb else hashlib.sha256(pb.read_bytes()).hexdigest()
                 return "ok", meta_path, meta, pa, pb, ha, hb, None
             except Exception as err:
                 return "err", meta_path, None, None, None, None, None, str(err)
@@ -219,8 +229,23 @@ class PreferencePairPIIStage(Stage):
 
         import concurrent.futures
 
-        batch_size = max(128, int(stage_cfg.get("batch_size", 128)))
-        meta_paths = sorted(root.glob("*/*.json"))
+        batch_size = max(128, int(stage_cfg.get("batch_size", 512)))
+        ocr_sub_batch = max(16, int(stage_cfg.get("ocr_sub_batch_size", 64)))
+        ocr_concurrency = max(4, int(stage_cfg.get("ocr_concurrency", 8)))
+        max_ocr_tokens = int(stage_cfg.get("max_ocr_tokens", 1024))
+        supports_max_tokens = "max_tokens" in inspect.signature(ocr.batch_extract_text).parameters
+        disabled_sources = {
+            name for name, spec in getattr(config, "datasets", {}).items()
+            if getattr(spec, "enabled", True) is False
+        }
+        meta_paths: list[Path] = []
+        if root.is_dir():
+            for src_entry in sorted(os.scandir(root), key=lambda e: e.name):
+                if not src_entry.is_dir() or src_entry.name in disabled_sources:
+                    continue
+                for file_entry in sorted(os.scandir(src_entry.path), key=lambda e: e.name):
+                    if file_entry.is_file() and file_entry.name.endswith(".json"):
+                        meta_paths.append(Path(file_entry.path))
         max_workers = min(24, max(4, os.cpu_count() or 4))
         loop = asyncio.get_running_loop()
 
@@ -263,12 +288,17 @@ class PreferencePairPIIStage(Stage):
 
                 if unique_ocr_needed:
                     ocr_items = list(unique_ocr_needed.items())
-                    sem = asyncio.Semaphore(4)
+                    sem = asyncio.Semaphore(ocr_concurrency)
 
                     async def _run_ocr_sub(sub: list[tuple[str, Path]]) -> None:
                         async with sem:
+                            paths = [p for _, p in sub]
                             try:
-                                outs = await ocr.batch_extract_text([p for _, p in sub])
+                                outs = (
+                                    await ocr.batch_extract_text(paths, max_tokens=max_ocr_tokens)
+                                    if supports_max_tokens
+                                    else await ocr.batch_extract_text(paths)
+                                )
                             except Exception:
                                 outs = [None] * len(sub)
                             new_lines: list[str] = []
@@ -285,8 +315,8 @@ class PreferencePairPIIStage(Stage):
                                 await loop.run_in_executor(executor, _append_cache)
 
                     await asyncio.gather(*(
-                        _run_ocr_sub(ocr_items[i : i + 64])
-                        for i in range(0, len(ocr_items), 64)
+                        _run_ocr_sub(ocr_items[i : i + ocr_sub_batch])
+                        for i in range(0, len(ocr_items), ocr_sub_batch)
                     ))
 
                 to_finalize = []

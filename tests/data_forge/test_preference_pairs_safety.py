@@ -457,4 +457,80 @@ class TestPreferencePairsSafetyGate:
         assert res2.records_processed == 1
         assert calls == []
 
+    async def test_s01_7_redacts_secrets_skips_disabled_and_empty_prompts_and_forwards_max_tokens(
+        self, config, manifest
+    ):
+        """s01_7 catches AWS/GitHub/API keys, skips empty prompts/disabled sources, and forwards max_tokens."""
+        from data_forge.stages.s01_7_preference_pair_pii import PreferencePairPIIStage
+
+        pref_root = config.resolved_paths["preference_pairs"]
+        _configure_preference_source(config, "pickapic_v2")
+        _configure_preference_source(config, "hpdv2")
+        config.datasets["hpdv2"].enabled = False
+        config.stages["s01_7_preference_pair_pii"] = {
+            "batch_size": 512,
+            "max_ocr_tokens": 1024,
+        }
+        config.stages["s05_5_pii_text_redact"] = {
+            "redaction_token": "[REDACTED]",
+            "regex_patterns": {"email": r"[\w.+-]+@[\w-]+\.[\w.]+"},
+        }
+
+        _write_pair(pref_root, "pickapic_v2", "sec1", color_a=(12, 24, 36), color_b=(48, 60, 72))
+        _write_pair(pref_root, "pickapic_v2", "blank1", color_a=(90, 91, 92), color_b=(93, 94, 95))
+        _write_pair(pref_root, "hpdv2", "disabled1", color_a=(10, 10, 10), color_b=(20, 20, 20))
+
+        for name, prompt in (
+            ("pickapic_v2/sec1.json", "use AKIA1234567890ABCDEF and ghp_abcdefghijklmnopqrst1234"),
+            ("pickapic_v2/blank1.json", "   "),
+            ("hpdv2/disabled1.json", "enabled prompt that is in a disabled source"),
+        ):
+            mp = pref_root / name
+            d = json.loads(mp.read_text(encoding="utf-8"))
+            d["prompt"] = prompt
+            d["dedup_status"] = "unique"
+            d["safety_tier"] = "safe"
+            d["pii_scrubbed"] = True
+            mp.write_text(json.dumps(d), encoding="utf-8")
+
+        @dataclass
+        class _FakeOCR:
+            text_regions: list
+
+            def model_dump(self):
+                return {"text_regions": self.text_regions}
+
+        captured_max_tokens: list[int | None] = []
+
+        async def _fake_ocr_with_tokens(image_paths, max_tokens: int | None = None):
+            captured_max_tokens.append(max_tokens)
+            return [
+                _FakeOCR([{"text": "sk-abcdefghijklmnopqrst123456", "bbox": [0.0, 0.0, 0.5, 0.5]}])
+                for _ in image_paths
+            ]
+
+        with patch("data_forge.stages.s01_7_preference_pair_pii.OCREngine") as MockOCR:
+            MockOCR.return_value.batch_extract_text = _fake_ocr_with_tokens
+            res = await PreferencePairPIIStage().run(manifest, config, [], engine=object())
+
+        assert res.records_processed == 1
+        assert res.records_failed == 0
+        assert captured_max_tokens == [1024]
+
+        sec1 = json.loads((pref_root / "pickapic_v2" / "sec1.json").read_text(encoding="utf-8"))
+        assert sec1["text_pii_scrubbed"] is True
+        assert "AKIA1234567890ABCDEF" not in sec1["prompt"]
+        assert "ghp_abcdefghijklmnopqrst1234" not in sec1["prompt"]
+        assert "[REDACTED]" in sec1["prompt"]
+        assert "api_bearer_key" in sec1["pii_detections"]
+        # Pixel region [0.0..0.5] must be redacted black
+        with Image.open(pref_root / "pickapic_v2" / "sec1_a.png") as im:
+            assert im.getpixel((5, 5)) == (0, 0, 0)
+
+        blank1 = json.loads((pref_root / "pickapic_v2" / "blank1.json").read_text(encoding="utf-8"))
+        assert "text_pii_scrubbed" not in blank1
+
+        dis1 = json.loads((pref_root / "hpdv2" / "disabled1.json").read_text(encoding="utf-8"))
+        assert "text_pii_scrubbed" not in dis1
+
 
