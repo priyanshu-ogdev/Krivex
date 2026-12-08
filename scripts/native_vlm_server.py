@@ -608,7 +608,7 @@ def _build_json_stopping_criteria(prefixes: list[str], tokenizer: Any, eos_ids: 
     return _JsonObjectStoppingCriteria()
 
 _TASK_PART_SIZES: dict[str, int] = {
-    "safety": 64,
+    "safety": 44,
     "quality": 40,
     "license": 48,
     "caption": 40,
@@ -761,7 +761,7 @@ def _infer_prepared_part(prepared: tuple[list[InferenceRequest], list[str], list
     in_len = inputs["input_ids"].shape[1]
     decoded_list = PROCESSOR.batch_decode(gen_tokens[:, in_len:], skip_special_tokens=True)
     del inputs, gen_tokens
-    if torch.cuda.is_available() and torch.cuda.memory_reserved() > 43 * (1024 ** 3):
+    if torch.cuda.is_available() and torch.cuda.memory_reserved() > 39 * (1024 ** 3):
         torch.cuda.empty_cache()
     gpu_s = time.perf_counter() - t_gpu
     SERVER_METRICS["parts"] += 1.0
