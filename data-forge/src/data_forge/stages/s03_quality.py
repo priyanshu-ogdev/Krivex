@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -35,6 +36,15 @@ _SOFTWARE_UI_DATASETS = frozenset({
     "os_atlas_desktop_windows",
     "os_atlas_mobile",
     "showui_web",
+    "figma_slides",
+})
+
+# Scarce high-value curated pillars (<1k samples) where clean native OS/4K slide screens
+# often score 0.60-0.69 due to restrained utilitarian chrome; still guarded by all defect gates.
+_SCARCE_CURATED_PILLARS = frozenset({
+    "omniact",
+    "os_atlas_desktop",
+    "ui2app",
     "figma_slides",
 })
 
@@ -104,6 +114,7 @@ class QualityStage(Stage):
             return result
 
         tier1 = Tier1Engine(engine, config)
+        supports_domain_hint = True
         processed = 0
         excluded = 0
         failed = 0
@@ -113,6 +124,7 @@ class QualityStage(Stage):
         require_complete_ui = stage_cfg.get("require_complete_ui", False)
 
         async def _process(rec):
+            nonlocal supports_domain_hint
             if not rec.image_path:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
             p = Path(rec.image_path)
@@ -161,7 +173,14 @@ class QualityStage(Stage):
                 }
 
             try:
-                quality_out = await tier1.score_quality(img_path)
+                if supports_domain_hint:
+                    try:
+                        quality_out = await tier1.score_quality(img_path, source_dataset=getattr(rec, "source_dataset", None))
+                    except TypeError:
+                        supports_domain_hint = False
+                        quality_out = await tier1.score_quality(img_path)
+                else:
+                    quality_out = await tier1.score_quality(img_path)
             except Exception as e:
                 return {"id": rec.id, "status": "excluded_failed", "reason": f"Quality scoring exception: {e}", "exclusion_reason": "inference_failed", "w": w, "h": h}
             if quality_out is None:
@@ -170,31 +189,51 @@ class QualityStage(Stage):
             if quality_out.aesthetic_score is None or math.isnan(quality_out.aesthetic_score) or math.isinf(quality_out.aesthetic_score):
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Invalid aesthetic score (NaN/Inf)", "exclusion_reason": "inference_failed", "w": w, "h": h}
 
-            # 1. Fatal technical defect filter with exhaustive stem matching
+            ds_name = getattr(rec, "source_dataset", None)
+            is_software_ui = ds_name in _SOFTWARE_UI_DATASETS
+
+            # 1. Fatal technical defect filter with negated-phrase guard & domain-aware UI label scoping
             def _detect_fatal_defect(issues_list: list[str]) -> str | None:
                 for raw_iss in (issues_list or []):
-                    ilow = raw_iss.lower()
-                    if "watermark" in ilow:
+                    ilow = raw_iss.strip().lower().replace("-", "_").replace(" ", "_")
+                    if not ilow:
+                        continue
+                    tokens = set(re.split(r"[^a-z0-9]+", ilow))
+                    if ilow.startswith(("no_", "non_", "without_")) or ilow.endswith(("_free", "_absent", "_none")):
+                        continue
+                    if "watermark" in tokens or "watermark" in ilow:
                         return "defect_watermark_visible"
-                    if "error" in ilow:
+                    if "error" in tokens or "error_state" in ilow or "error_message" in ilow or "offline_state" in ilow:
                         return "defect_error_state"
-                    if "debug" in ilow:
+                    if "debug" in tokens or "debug_view" in ilow:
                         return "defect_debug_view"
-                    if "broken" in ilow or "partial_render" in ilow or "wireframe" in ilow:
+                    if (
+                        "broken_layout" in ilow
+                        or "partial_render" in ilow
+                        or "wireframe" in tokens
+                        or "broken" in tokens
+                    ):
                         return "defect_broken_layout"
-                    if "loading" in ilow or "spinner" in ilow:
-                        return "defect_loading_state"
-                    if "crash" in ilow or "not_a_production_ui" in ilow:
+                    if "loading" in tokens or "spinner" in tokens or "loading_state" in ilow:
+                        if "lazy_loading" not in ilow:
+                            return "defect_loading_state"
+                    if "crash" in tokens or "not_a_production_ui" in ilow:
                         return "defect_broken_layout"
                     if "screenshot_artifact" in ilow or "partial_screenshot" in ilow or "partial_view" in ilow:
                         return "defect_broken_layout"
                     if "placeholder_content" in ilow or "unloaded_hero" in ilow:
                         return "defect_broken_layout"
                     if "license_page" in ilow or "readme_cover" in ilow:
-                        return "defect_non_design_content"
+                        if ds_name != "doclaynet":
+                            return "defect_non_design_content"
                     if "system_overlay" in ilow or "share_sheet" in ilow or "cookie_banner" in ilow:
                         return "defect_broken_layout"
-                    if "not_a_software_interface" in ilow or "not_a_ui" in ilow or "abstract_composition" in ilow or "product_photography" in ilow:
+                    if is_software_ui and (
+                        "not_a_software_interface" in ilow
+                        or "not_a_ui" in ilow
+                        or "abstract_composition" in ilow
+                        or "product_photography" in ilow
+                    ):
                         return "defect_non_design_content"
                 return None
 
@@ -211,13 +250,13 @@ class QualityStage(Stage):
                     "h": h,
                 }
 
-            # 2. Content emptiness / Minimal canvas leak filter (False Positive prevention)
-            # Rejects solid color blocks, single-URL corporate back covers, and near-empty layouts
+            # 2. Content emptiness / Minimal canvas leak filter (software UIs tighter; design/slide layouts permit generous negative space)
             has_empty_content = any(
                 iss.lower() in ("excessive_whitespace", "minimal_content", "empty_content")
                 for iss in (quality_out.issues or [])
             )
-            if has_empty_content and quality_out.aesthetic_score <= 0.72:
+            empty_score_cap = 0.72 if is_software_ui else 0.60
+            if has_empty_content and quality_out.aesthetic_score <= empty_score_cap:
                 return {
                     "id": rec.id,
                     "status": "excluded_low_quality",
@@ -242,10 +281,8 @@ class QualityStage(Stage):
                     "h": h,
                 }
 
-            # 3. Uniform Legacy Era Purging
-            is_software_ui = getattr(rec, "source_dataset", None) in _SOFTWARE_UI_DATASETS
-
-            if purge_legacy_era and quality_out.design_era == "legacy":
+            # 3. Legacy era purge applies only to software UI corpora (not print/editorial docs or posters)
+            if purge_legacy_era and is_software_ui and quality_out.design_era == "legacy":
                 return {
                     "id": rec.id,
                     "status": "excluded_low_quality",
@@ -282,12 +319,19 @@ class QualityStage(Stage):
                     "h": h,
                 }
 
-            # 5. Aesthetic Score Threshold
-            if quality_out.aesthetic_score < threshold:
+            # 5. Domain-calibrated Aesthetic Score Threshold
+            if ds_name == "doclaynet":
+                effective_threshold = min(threshold, 0.55)
+            elif ds_name in _SCARCE_CURATED_PILLARS:
+                effective_threshold = min(threshold, 0.60)
+            else:
+                effective_threshold = threshold
+
+            if quality_out.aesthetic_score < effective_threshold:
                 return {
                     "id": rec.id,
                     "status": "excluded_low_quality",
-                    "reason": f"Aesthetic score {quality_out.aesthetic_score:.3f} < {threshold}",
+                    "reason": f"Aesthetic score {quality_out.aesthetic_score:.3f} < {effective_threshold}",
                     "exclusion_reason": "below_aesthetic_threshold",
                     "score": quality_out.aesthetic_score,
                     "out": quality_out.model_dump(),
@@ -319,7 +363,7 @@ class QualityStage(Stage):
                         "exclusion_reason": "inference_failed",
                     }
 
-        FLUSH_BATCH = max(1, int(stage_cfg.get("batch_size", 512)))
+        FLUSH_BATCH = min(max(batch_concurrency, 128), 256)
         tasks = [asyncio.create_task(_bounded_process(rec)) for rec in records]
         updates: list[dict[str, Any]] = []
 

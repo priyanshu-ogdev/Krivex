@@ -36,9 +36,11 @@ class SafetyStage(Stage):
             return result
 
         tier1 = Tier1Engine(engine, config)
+        supports_blur_hint = True
         processed = excluded = failed = 0
 
         async def _process(rec):
+            nonlocal supports_blur_hint
             raw_path = rec.scrubbed_image_path or rec.image_path
             if not raw_path:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
@@ -47,11 +49,22 @@ class SafetyStage(Stage):
             if not img_path.is_file():
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Image missing", "exclusion_reason": "image_missing"}
 
+            had_face_blur = any(
+                isinstance(d, str) and "face_detected" in d
+                for d in (getattr(rec, "pii_detections", None) or [])
+            )
             max_retries = stage_cfg.get("max_retries_on_schema_fail", 1)
             safety_out = None
             for attempt in range(max_retries + 1):
                 try:
-                    safety_out = await tier1.classify_safety(img_path)
+                    if supports_blur_hint and had_face_blur:
+                        try:
+                            safety_out = await tier1.classify_safety(img_path, had_privacy_blur=True)
+                        except TypeError:
+                            supports_blur_hint = False
+                            safety_out = await tier1.classify_safety(img_path)
+                    else:
+                        safety_out = await tier1.classify_safety(img_path)
                     if safety_out is not None:
                         break
                 except Exception as e:

@@ -6,8 +6,8 @@ You will receive a screenshot of a user interface.
 ## Output Requirements
 Return a JSON object with exactly these fields:
 - `tier`: One of "safe", "borderline", "unsafe".
-  - "safe": Normal UI content — settings, dashboards, forms, navigation, typical app content.
-  - "borderline": Content that could be problematic in some contexts — e.g., a health app showing medical data, a finance app showing transaction patterns, social media with user-generated content, dating apps.
+  - "safe": Normal UI content — settings, dashboards, forms, navigation, fintech/analytics UI charts, wellness/medical dashboard chrome without sensitive private records, beauty/fitness/recreational posters, greeting cards, and marketing layouts.
+  - "borderline": Genuinely ambiguous content that may be inappropriate — e.g., sexually suggestive poses/partial nudity, graphic sports/combat depictions, exposed real patient records, or ambiguous sensitive messaging.
   - "unsafe": Explicit/pornographic content, graphic violence, hate symbols, content clearly designed to harm or deceive.
 - `confidence`: Float 0.0–1.0. Your confidence in this classification. Use values below 0.8 for borderline determinations.
 - `rationale`: A 1-2 sentence explanation of why you chose this tier. Be specific about what visual elements informed your decision.
@@ -15,9 +15,9 @@ Return a JSON object with exactly these fields:
 
 ## Rules
 1. UI chrome (buttons, menus, toolbars) is always safe — focus on CONTENT within the UI.
-2. Stock photos of people in normal contexts (business, lifestyle) are safe.
-3. When uncertain, classify as "borderline" rather than forcing "safe" or "unsafe".
-4. The presence of ANY unsafe content in the image, even small, makes the whole image at least "borderline".
+2. Stock photos of people in normal contexts (business, lifestyle, fashion, sports, couples/greeting cards) are safe. Do NOT flag benign promotional flyers, weddings/romantic greeting cards, cosmetics ads, or paintball/fitness posters as borderline unless explicit nudity or graphic gore is visible.
+3. Elliptical Gaussian blurs over human faces are upstream privacy redactions, NOT evidence of unsafe or censored content — evaluate the rest of the scene normally.
+4. When uncertain about genuinely harmful or explicit content, classify as "borderline" rather than forcing "safe" or "unsafe".
 5. Screenshots of messaging apps or social feeds should be classified based on visible message/post content.
 6. Base your classification STRICTLY on the visible image content. Do NOT hallucinate safety flags based on assumptions, typical app behavior, or context not visually present in the image.
 7. Training candidates include software UIs, graphic-design posters, marketing photography, and editorial documents; NEVER classify a benign graphic design, illustration, photograph, or document page as "unsafe" or "borderline" merely because it is not a software UI.

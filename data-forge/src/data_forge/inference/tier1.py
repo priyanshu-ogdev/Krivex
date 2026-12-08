@@ -25,6 +25,26 @@ from data_forge.logging_setup import get_logger
 log = get_logger("inference.tier1")
 
 
+_QUALITY_DOMAIN_CONTEXT: dict[str, str] = {
+    "crello": (
+        "Domain context: Marketing graphic / social banner design — evaluate composition, typography, "
+        "visual balance, and contrast; do NOT penalize for lacking app chrome or interactive widgets."
+    ),
+    "pku_poster": (
+        "Domain context: Promotional graphic poster — evaluate hierarchy, focal imagery, typography, "
+        "and contrast; do NOT penalize for lacking app chrome or interactive widgets."
+    ),
+    "doclaynet": (
+        "Domain context: Structured editorial document / report / manual layout — evaluate multi-column alignment, "
+        "table grid clarity, and typography legibility; clean grayscale print pages should NOT be penalized as legacy software UI or tagged not_a_ui."
+    ),
+    "figma_slides": (
+        "Domain context: Presentation slide layout — evaluate graphic composition, headline/body hierarchy, "
+        "and intentional whitespace; clean minimalist hero slides are intentional."
+    ),
+}
+
+
 class Tier1Engine:
     """High-level API for Tier-1 model inference tasks."""
 
@@ -39,9 +59,12 @@ class Tier1Engine:
         )
 
     async def score_quality(
-        self, image_path: Path
+        self, image_path: Path, source_dataset: str | None = None
     ) -> QualityOutput | None:
         prompt = self._config.get_prompt("aesthetic_scoring")
+        ctx_note = _QUALITY_DOMAIN_CONTEXT.get(source_dataset or "")
+        if ctx_note:
+            prompt = f"{prompt}\n\n{ctx_note}"
         result = await self._client.complete(
             prompt=prompt,
             image_path=image_path,
@@ -51,9 +74,15 @@ class Tier1Engine:
         return result if isinstance(result, QualityOutput) else None
 
     async def classify_safety(
-        self, image_path: Path
+        self, image_path: Path, had_privacy_blur: bool = False
     ) -> SafetyOutput | None:
         prompt = self._config.get_prompt("safety_classification")
+        if had_privacy_blur:
+            prompt = (
+                f"{prompt}\n\n"
+                "Privacy note: Any elliptical blur over a face in this image was applied intentionally "
+                "for PII protection and is NOT evidence of unsafe or censored content."
+            )
         result = await self._client.complete(
             prompt=prompt,
             image_path=image_path,

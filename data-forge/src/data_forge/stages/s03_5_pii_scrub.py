@@ -18,7 +18,7 @@ from pathlib import Path
 import threading
 from typing import Any, ClassVar
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from data_forge.config import PipelineConfig
 from data_forge.logging_setup import get_logger
@@ -127,15 +127,18 @@ class PIIScrubStage(Stage):
                 scrubbed_path = scrubbed_dir / rec.source_dataset / f"{rec.id}{img_path.suffix.lower()}"
                 with Image.open(img_path) as source_image:
                     image_format = source_image.format
-                    img = source_image.convert("RGB")
+                    exif_orientation = source_image.getexif().get(274, 1)
+                    transposed = ImageOps.exif_transpose(source_image)
+                    exif_rotated = exif_orientation not in (None, 1)
+                    img = transposed.convert("RGB")
                 detector = _get_detector()
                 if detector is None:
                     raise RuntimeError("Face detector failed to initialize in worker")
                 img, modified, detections = blur_faces(img, detector, blur_kernel)
-                
+
                 scrubbed_path.parent.mkdir(parents=True, exist_ok=True)
                 temp_path = scrubbed_path.with_name(f".{scrubbed_path.name}.tmp")
-                if modified:
+                if modified or exif_rotated:
                     if image_format not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
                         raise ValueError(f"Unsupported image format for face redaction: {image_format}")
                     save_options = {"quality": 95} if image_format == "JPEG" else {}

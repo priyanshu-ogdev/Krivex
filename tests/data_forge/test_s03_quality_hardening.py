@@ -783,3 +783,111 @@ async def test_s03_quality_skips_vlm_on_uniform_void_and_streams_flushes(tmp_pat
     for idx in range(3):
         assert manifest.get_record(by_file[f"good_web_{idx}.png"]).status == "quality_scored"
     manifest.close()
+
+
+@pytest.mark.asyncio
+async def test_s03_domain_calibrated_floors_negated_issues_and_s04_blur_hint(tmp_path: Path) -> None:
+    """Domain-calibrated quality gates preserve clean docs/scarce pillars, ignore negated issues, and inform s04 on privacy blurs."""
+    from data_forge.config import StageConfig
+    from data_forge.inference.structured_output import SafetyOutput
+    from data_forge.stages.s04_safety import SafetyStage
+
+    cfg = _make_config(tmp_path)
+    cfg.stages["s03_quality"] = StageConfig(
+        enabled=True,
+        params={
+            "aesthetic_score_threshold": 0.70,
+            "purge_legacy_era": True,
+            "require_complete_ui": True,
+            "batch_size": 16,
+        },
+    )
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+
+    created_paths: dict[str, Path] = {}
+    for ds, name in (("doclaynet", "fin_table.png"), ("omniact", "desktop.png"), ("crello", "poster.png")):
+        p = tmp_path / "raw" / f"{ds}_{name}"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        im = Image.new("RGB", (640, 640), (250, 250, 250))
+        ImageDraw.Draw(im).rectangle([40, 40, 600, 600], fill=(35, 55, 95))
+        im.save(p)
+        manifest.bulk_create_records(
+            [{
+                "source_file": name,
+                "image_path": str(p.relative_to(tmp_path)),
+                "content_hash_sha256": f"{ds[:2]}" + "1" * 62,
+                "image_width": 640,
+                "image_height": 640,
+                "source_caption": "financial_reports" if ds == "doclaynet" else None,
+            }],
+            source_dataset=ds,
+            license_verified=True,
+        )
+        created_paths[ds] = p
+
+    for ds in ("doclaynet", "omniact", "crello"):
+        recs = manifest.query_by_dataset(ds)
+        for r in recs:
+            manifest.update_record(r.id, "test", new_status="deduped")
+
+    mock_by_name = {
+        "doclaynet_fin_table.png": QualityOutput(
+            aesthetic_score=0.62,
+            resolution_adequate=True,
+            is_complete_ui=True,
+            design_era="legacy",
+            issues=["not_a_ui", "readme_cover"],
+            confidence=0.95,
+        ),
+        "omniact_desktop.png": QualityOutput(
+            aesthetic_score=0.64,
+            resolution_adequate=True,
+            is_complete_ui=True,
+            design_era="modern",
+            issues=["lazy_loading"],
+            confidence=0.95,
+        ),
+        "crello_poster.png": QualityOutput(
+            aesthetic_score=0.82,
+            resolution_adequate=True,
+            is_complete_ui=True,
+            design_era="modern",
+            issues=["no_error", "not_a_ui"],
+            confidence=0.95,
+        ),
+    }
+
+    seen_sources: list[str | None] = []
+
+    async def _score(image_path: Path, source_dataset: str | None = None):
+        seen_sources.append(source_dataset)
+        return mock_by_name[image_path.name]
+
+    all_ids = [r.id for r in manifest.query_by_status("deduped")]
+    with patch("data_forge.stages.s03_quality.Tier1Engine.score_quality", side_effect=_score):
+        res = await QualityStage().run(manifest, cfg, all_ids, engine=MagicMock())
+
+    assert res.records_processed == 3
+    assert res.records_excluded == 0
+    assert set(seen_sources) == {"doclaynet", "omniact", "crello"}
+
+    # Verify Stage 4 receives had_privacy_blur=True when Stage 3.5 flagged a blurred face
+    crello_rec = manifest.query_by_dataset("crello")[0]
+    manifest.update_record(
+        crello_rec.id, "pii_scrub",
+        new_status="pii_scrubbed",
+        scrubbed_image_path=str(created_paths["crello"].relative_to(tmp_path)),
+        pii_detections=["face_detected_at_100_120"],
+    )
+    blur_flags: list[bool] = []
+
+    async def _safety(image_path: Path, had_privacy_blur: bool = False):
+        blur_flags.append(had_privacy_blur)
+        return SafetyOutput(tier="safe", confidence=0.98, rationale="Privacy blur benign portrait", flags=[])
+
+    with patch("data_forge.stages.s04_safety.Tier1Engine.classify_safety", side_effect=_safety):
+        s4_res = await SafetyStage().run(manifest, cfg, [crello_rec.id], engine=MagicMock())
+
+    assert s4_res.records_processed == 1
+    assert blur_flags == [True]
+    manifest.close()
