@@ -1,16 +1,22 @@
 """Focused Stage 3 -> 12 UI/Design pipeline runner for the 48-hour SLA.
 
-Pre-budgets strictly over-capped doclaynet records while preserving 100% of
-seeclick_web (~21% Stage 3 pass rate) and scarce Mobile/Web/Desktop/Slides/Crello
-records, then executes Stages 3 through 12 via Orchestrator(resume=True).
+Pre-budgets strictly over-capped doclaynet/crello deduped records while preserving
+100% of seeclick_web (~21% Stage 3 pass rate) and scarce Mobile/Web/Desktop/Slides
+records, monitors live GPU/CPU/RAM telemetry every 30s, and runs Stages 3 through 12
+via Orchestrator(resume=True).
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import glob
 import json
+import psutil
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -45,13 +51,51 @@ UI_EXPORT_STAGES = [
 UI_PIPELINE_STAGES = UI_VLM_STAGES + UI_EXPORT_STAGES
 
 
+def _start_telemetry_thread(stop_event: threading.Event, interval_s: float = 30.0) -> threading.Thread:
+    smi_cands = glob.glob(r"C:\Windows\System32\DriverStore\FileRepository\nv*\nvidia-smi.exe")
+    smi_exe = smi_cands[0] if smi_cands else "nvidia-smi"
+
+    def _worker() -> None:
+        psutil.cpu_percent(interval=None)
+        while not stop_event.wait(interval_s):
+            try:
+                cpu = psutil.cpu_percent(interval=1.0)
+                vm = psutil.virtual_memory()
+                gpu_line = subprocess.run(
+                    [
+                        smi_exe,
+                        "--query-gpu=utilization.gpu,utilization.memory,memory.used,memory.total,power.draw",
+                        "--format=csv,noheader",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout.strip()
+                print(
+                    f"[TELEMETRY] CPU={cpu:.1f}% RAM={vm.used/1e9:.1f}/{vm.total/1e9:.1f}GB ({vm.percent:.1f}%) GPU=[{gpu_line}]",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[TELEMETRY_ERR] {exc}", flush=True)
+
+    t = threading.Thread(target=_worker, daemon=True, name="PipelineTelemetry")
+    t.start()
+    return t
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--doclaynet-cap",
         type=int,
-        default=11000,
+        default=7500,
         help="Max deduped doclaynet records to advance into Stage 3 (export_sample_cap=4500).",
+    )
+    parser.add_argument(
+        "--crello-cap",
+        type=int,
+        default=5600,
+        help="Max remaining deduped crello records to advance into Stage 3 (on top of already-scored crello rows; export_sample_cap=8500).",
     )
     parser.add_argument(
         "--seeclick-cap",
@@ -75,11 +119,16 @@ async def _async_main(args: argparse.Namespace) -> None:
     )
     setup_logging(cfg.resolved_paths["logs"])
     manifest = Manifest(cfg.data_root / "manifests" / "manifest.db")
+    stop_mon = threading.Event()
+    mon_t = _start_telemetry_thread(stop_mon)
+    t0 = time.monotonic()
     try:
         if not args.skip_prebudget:
             caps: dict[str, int] = {}
             if args.doclaynet_cap > 0:
                 caps["doclaynet"] = args.doclaynet_cap
+            if args.crello_cap > 0:
+                caps["crello"] = args.crello_cap
             if args.seeclick_cap > 0:
                 caps["seeclick_web"] = args.seeclick_cap
             if caps:
@@ -93,7 +142,10 @@ async def _async_main(args: argparse.Namespace) -> None:
             await orchestrator.execute_pipeline(stages_filter=UI_VLM_STAGES, resume=True)
         await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
     finally:
+        stop_mon.set()
+        mon_t.join(timeout=3.0)
         manifest.close()
+        print(f"UI_PIPELINE_DONE elapsed={time.monotonic()-t0:.1f}s", flush=True)
 
 
 def main() -> None:

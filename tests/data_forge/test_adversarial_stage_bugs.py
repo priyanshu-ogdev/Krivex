@@ -618,6 +618,61 @@ def test_orchestrator_registers_all_stages_when_one_stage_preimported(config, ma
         _STAGE_REGISTRY.update(saved)
 
 
+def test_native_vlm_server_double_buffered_batch_preserves_order_and_part_sizes():
+    """_infer_batch_sync must group mixed tasks into adaptive parts and restore original batch order."""
+    import importlib.util
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    srv_path = repo_root / "scripts" / "native_vlm_server.py"
+    spec = importlib.util.spec_from_file_location("native_vlm_server_db_test", srv_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        assert mod._TASK_PART_SIZES["safety"] == 80
+        assert mod._TASK_PART_SIZES["ocr"] == 48
+        assert mod.MAX_RAM_IMAGES == 60_000
+
+        seen_parts: list[tuple[str, int]] = []
+
+        def _fake_prep(sub):
+            tasks = [mod._classify_prompt_task(it.prompt_text) for it in sub]
+            seen_parts.append((tasks[0], len(sub)))
+            return (sub, tasks, [], {}, 64, 0.01)
+
+        def _fake_infer(prep):
+            sub, tasks, *_ = prep
+            return [f"{t}:{it.max_tokens}" for it, t in zip(sub, tasks)]
+
+        orig_prep, orig_infer = mod._prepare_part_tensors, mod._infer_prepared_part
+        mod._prepare_part_tensors = _fake_prep
+        mod._infer_prepared_part = _fake_infer
+        try:
+            safety_prompt = (repo_root / "data-forge" / "configs" / "prompts" / "safety_classification.txt").read_text(encoding="utf-8")
+            ocr_prompt = (repo_root / "data-forge" / "configs" / "prompts" / "ocr_extraction.txt").read_text(encoding="utf-8")
+            reqs = []
+            for idx in range(100):
+                p = safety_prompt if idx % 2 == 0 else ocr_prompt
+                reqs.append(mod.InferenceRequest(prompt_text=p, pil_image=None, max_tokens=idx, temperature=0.0, future=None))  # type: ignore[arg-type]
+            out = mod._infer_batch_sync(reqs)
+            assert len(out) == 100
+            for idx, val in enumerate(out):
+                exp_t = "safety" if idx % 2 == 0 else "ocr"
+                assert val == f"{exp_t}:{idx}"
+            # 50 safety fit in 1 part (<=80), 50 ocr split into 48 + 2
+            assert ("safety", 50) in seen_parts
+            assert ("ocr", 48) in seen_parts
+            assert ("ocr", 2) in seen_parts
+        finally:
+            mod._prepare_part_tensors = orig_prep
+            mod._infer_prepared_part = orig_infer
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
+
 
 
 

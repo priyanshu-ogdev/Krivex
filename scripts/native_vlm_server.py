@@ -289,8 +289,18 @@ def build_structured_response(prompt: str, pil_image: Image.Image | None) -> str
 # ==============================================================================
 RAM_IMAGE_CACHE: OrderedDict[str, Image.Image] = OrderedDict()
 RAM_CACHE_LOCK = threading.Lock()
-MAX_RAM_IMAGES: int = 30_000
+MAX_RAM_IMAGES: int = 60_000
 MIN_FREE_RAM_BYTES: int = 24 * (1024 ** 3)
+RAM_CACHE_HITS: int = 0
+RAM_CACHE_MISSES: int = 0
+SERVER_METRICS: dict[str, float] = {
+    "parts": 0.0,
+    "prep_s": 0.0,
+    "gpu_s": 0.0,
+    "oom_splits": 0.0,
+}
+_PREP_POOL = ThreadPoolExecutor(max_workers=16)
+_ASYNC_PREP_POOL = ThreadPoolExecutor(max_workers=1)
 
 
 def get_or_load_ram_image(path_str: str) -> Image.Image | None:
@@ -299,12 +309,15 @@ def get_or_load_ram_image(path_str: str) -> Image.Image | None:
     Loads and scales oversized images once, retaining hot items in RAM while
     evicting oldest entries so long-running stages never exhaust host memory.
     """
+    global RAM_CACHE_HITS, RAM_CACHE_MISSES
     norm_p = os.path.normpath(path_str)
     with RAM_CACHE_LOCK:
         cached = RAM_IMAGE_CACHE.get(norm_p)
         if cached is not None:
             RAM_IMAGE_CACHE.move_to_end(norm_p)
+            RAM_CACHE_HITS += 1
             return cached
+        RAM_CACHE_MISSES += 1
 
     if not os.path.isfile(norm_p):
         return None
@@ -450,8 +463,8 @@ _TASK_TARGET_RES: dict[str, float] = {
 }
 
 _TASK_MAX_TOKENS: dict[str, int] = {
-    "safety": 256,
-    "quality": 256,
+    "safety": 160,
+    "quality": 160,
     "license": 512,
     "caption": 512,
     "audit_caption": 512,
@@ -459,6 +472,18 @@ _TASK_MAX_TOKENS: dict[str, int] = {
     "structure": 1024,
     "ocr": 1536,
     "generic": 512,
+}
+
+_TASK_PART_SIZES: dict[str, int] = {
+    "safety": 80,
+    "quality": 80,
+    "license": 80,
+    "caption": 64,
+    "structure": 48,
+    "ocr": 48,
+    "audit_caption": 48,
+    "audit_structure": 48,
+    "generic": 48,
 }
 
 
@@ -494,30 +519,38 @@ def _classify_prompt_task(prompt_text: str) -> str:
     return "generic"
 
 
-def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
-    """Execute synchronous micro-batch forward pass on CUDA using PROCESSOR and MODEL."""
-    import torch
+def _resize_for_task(arg: tuple[Image.Image | None, float, bool]) -> Image.Image | None:
+    pil_img, target_res, is_short_task = arg
+    if pil_img is None:
+        return None
+    w, h = pil_img.size
+    if max(w, h) > target_res:
+        scale = min(1.0, target_res / max(w, h))
+        tw = max(384, int(w * scale)) if (not is_short_task and w < h) else max(1, int(w * scale))
+        th = max(384, int(h * scale)) if (not is_short_task and h < w) else max(1, int(h * scale))
+        return pil_img.resize((tw, th), Image.Resampling.BICUBIC)
+    return pil_img
+
+
+def _prepare_part_tensors(batch: list[InferenceRequest]) -> tuple[list[InferenceRequest], list[str], list[str], dict[str, Any], int, float]:
+    """Prepare CPU resized images, chat prompts, and tokenized batch tensors (safe to run ahead of GPU)."""
+    t0 = time.perf_counter()
+    item_tasks = [_classify_prompt_task(item.prompt_text) for item in batch]
+    resize_args = [
+        (item.pil_image, _TASK_TARGET_RES.get(task, 768.0), task in ("safety", "quality", "license"))
+        for item, task in zip(batch, item_tasks)
+    ]
+    resized_imgs = list(_PREP_POOL.map(_resize_for_task, resize_args)) if len(batch) > 8 else [_resize_for_task(a) for a in resize_args]
 
     convs = []
     images = []
     prefixes = []
     has_any_image = False
 
-    item_tasks = [_classify_prompt_task(item.prompt_text) for item in batch]
-
-    for item, task in zip(batch, item_tasks):
-        target_res = _TASK_TARGET_RES.get(task, 768.0)
-        is_short_task = task in ("safety", "quality", "license")
+    for item, task, pil_img in zip(batch, item_tasks, resized_imgs):
         conv = []
         user_content = []
-        if item.pil_image is not None:
-            pil_img = item.pil_image
-            w, h = pil_img.size
-            if max(w, h) > target_res:
-                scale = min(1.0, target_res / max(w, h))
-                tw = max(384, int(w * scale)) if (not is_short_task and w < h) else max(1, int(w * scale))
-                th = max(384, int(h * scale)) if (not is_short_task and h < w) else max(1, int(h * scale))
-                pil_img = pil_img.resize((tw, th), Image.Resampling.LANCZOS)
+        if pil_img is not None:
             user_content.append({"type": "image", "image": pil_img})
             images.append(pil_img)
             has_any_image = True
@@ -542,13 +575,21 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
         return_tensors="pt",
         padding=True,
     )
+    max_tok_limit = max(_TASK_MAX_TOKENS.get(t, 512) for t in item_tasks)
+    max_tok = min(max_tok_limit, max(item.max_tokens for item in batch))
+    return batch, item_tasks, prefixes, raw_inputs, max_tok, (time.perf_counter() - t0)
+
+
+def _infer_prepared_part(prepared: tuple[list[InferenceRequest], list[str], list[str], dict[str, Any], int, float]) -> list[str]:
+    """Execute GPU forward pass on pre-tokenized tensors and decode/repair JSON outputs."""
+    import torch
+
+    batch, item_tasks, prefixes, raw_inputs, max_tok, prep_s = prepared
+    t_gpu = time.perf_counter()
     inputs = {
         k: v.to(DEVICE, non_blocking=True) if hasattr(v, "to") else v
         for k, v in raw_inputs.items()
     }
-
-    max_tok_limit = max(_TASK_MAX_TOKENS.get(t, 512) for t in item_tasks)
-    max_tok = min(max_tok_limit, max(item.max_tokens for item in batch))
 
     gen_kwargs: dict[str, Any] = {
         "max_new_tokens": max_tok,
@@ -564,6 +605,10 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
 
     in_len = inputs["input_ids"].shape[1]
     decoded_list = PROCESSOR.batch_decode(gen_tokens[:, in_len:], skip_special_tokens=True)
+    gpu_s = time.perf_counter() - t_gpu
+    SERVER_METRICS["parts"] += 1.0
+    SERVER_METRICS["prep_s"] += prep_s
+    SERVER_METRICS["gpu_s"] += gpu_s
 
     out_results = []
     for item, pref, decoded, task in zip(batch, prefixes, decoded_list, item_tasks):
@@ -804,11 +849,24 @@ def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
     return out_results
 
 
+def _infer_single_micro_part(batch: list[InferenceRequest]) -> list[str]:
+    """Convenience single-part wrapper with automatic OOM half-split recovery."""
+    import torch
+
+    try:
+        return _infer_prepared_part(_prepare_part_tensors(batch))
+    except torch.cuda.OutOfMemoryError:
+        if len(batch) <= 1:
+            raise
+        SERVER_METRICS["oom_splits"] += 1.0
+        torch.cuda.empty_cache()
+        mid = len(batch) // 2
+        return _infer_single_micro_part(batch[:mid]) + _infer_single_micro_part(batch[mid:])
+
+
 def _infer_batch_sync(batch: list[InferenceRequest]) -> list[str]:
-    """Execute synchronous batched forward pass grouped by task type into homogeneous 64-item parts."""
-    PART_SIZE = 64
-    if len(batch) <= PART_SIZE and len({_classify_prompt_task(item.prompt_text) for item in batch}) == 1:
-        return _infer_single_micro_part(batch)
+    """Execute double-buffered batched inference grouped by task type into adaptive GPU parts."""
+    import torch
 
     # Group by prompt task so caption/structure/ocr don't pad each other to max length/res
     indexed_groups: dict[str, list[tuple[int, InferenceRequest]]] = {}
@@ -816,13 +874,44 @@ def _infer_batch_sync(batch: list[InferenceRequest]) -> list[str]:
         task = _classify_prompt_task(item.prompt_text)
         indexed_groups.setdefault(task, []).append((orig_idx, item))
 
+    ordered_parts: list[list[tuple[int, InferenceRequest]]] = []
+    for task, pairs in indexed_groups.items():
+        part_sz = _TASK_PART_SIZES.get(task, 64)
+        for idx in range(0, len(pairs), part_sz):
+            ordered_parts.append(pairs[idx : idx + part_sz])
+
+    if len(ordered_parts) == 1:
+        part_items = [item for _, item in ordered_parts[0]]
+        res_list = _infer_single_micro_part(part_items)
+        all_out = [""] * len(batch)
+        for (orig_idx, _), res_str in zip(ordered_parts[0], res_list):
+            all_out[orig_idx] = res_str
+        return all_out
+
+    # Overlap CPU resizing + PROCESSOR tokenization of part k+1 with GPU generate() on part k
     all_out: list[str] = [""] * len(batch)
-    for pairs in indexed_groups.values():
-        for idx in range(0, len(pairs), PART_SIZE):
-            sub_pairs = pairs[idx : idx + PART_SIZE]
-            sub_res = _infer_single_micro_part([item for _, item in sub_pairs])
-            for (orig_idx, _), res_str in zip(sub_pairs, sub_res):
-                all_out[orig_idx] = res_str
+    cur_future = _ASYNC_PREP_POOL.submit(_prepare_part_tensors, [item for _, item in ordered_parts[0]])
+    for part_i, sub_pairs in enumerate(ordered_parts):
+        prepared = cur_future.result()
+        next_future = (
+            _ASYNC_PREP_POOL.submit(_prepare_part_tensors, [item for _, item in ordered_parts[part_i + 1]])
+            if part_i + 1 < len(ordered_parts)
+            else None
+        )
+        try:
+            sub_res = _infer_prepared_part(prepared)
+        except torch.cuda.OutOfMemoryError:
+            if len(sub_pairs) <= 1:
+                raise
+            SERVER_METRICS["oom_splits"] += 1.0
+            torch.cuda.empty_cache()
+            mid = len(sub_pairs) // 2
+            part_items = [item for _, item in sub_pairs]
+            sub_res = _infer_single_micro_part(part_items[:mid]) + _infer_single_micro_part(part_items[mid:])
+
+        for (orig_idx, _), res_str in zip(sub_pairs, sub_res):
+            all_out[orig_idx] = res_str
+        cur_future = next_future  # type: ignore[assignment]
     return all_out
 
 
@@ -890,6 +979,9 @@ async def health():
     mem = psutil.virtual_memory()
     with RAM_CACHE_LOCK:
         cached_count = len(RAM_IMAGE_CACHE)
+        hits = RAM_CACHE_HITS
+        misses = RAM_CACHE_MISSES
+    parts = SERVER_METRICS["parts"]
     return {
         "status": "ok",
         "model": MODEL_ID,
@@ -897,6 +989,12 @@ async def health():
         "fast_mode": FAST_MODE,
         "max_batch_size": MAX_BATCH_SIZE,
         "ram_cached_images": cached_count,
+        "ram_cache_hits": hits,
+        "ram_cache_misses": misses,
+        "parts_completed": int(parts),
+        "avg_prep_ms": round((SERVER_METRICS["prep_s"] / parts) * 1000.0, 1) if parts else 0.0,
+        "avg_gpu_ms": round((SERVER_METRICS["gpu_s"] / parts) * 1000.0, 1) if parts else 0.0,
+        "oom_splits": int(SERVER_METRICS["oom_splits"]),
         "host_ram_avail_gb": round(mem.available / (1024 ** 3), 2),
         "host_ram_used_gb": round(mem.used / (1024 ** 3), 2),
     }
@@ -1005,6 +1103,9 @@ def load_model(model_name: str, revision: str = "c202236235762e1c871ad0ccb60c8ee
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
     if torch.cuda.is_available():
         torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
 
     model_cls = Qwen3_5ForConditionalGeneration
     if "qwen3.5" not in model_name.lower() and "qwen3_5" not in model_name.lower():
