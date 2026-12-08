@@ -121,6 +121,30 @@ async def test_pii_text_redact_handles_both_normalized_and_pixel_bboxes(manifest
     assert "phone_in_ocr_text" in updated.pii_detections
 
 
+def test_phase4_truncation_recovery_language_norm_and_financial_phone_guard():
+    """Verify truncated JSON array trimming, OCR primary_language normalization, and financial table safety."""
+    from data_forge.inference.client import _parse_json_robustly
+    from data_forge.inference.structured_output import OCROutput
+    from data_forge.stages.s05_5_pii_text_redact import _contains_phone_number, _redact_phone_numbers
+
+    # Truncated mid-element JSON array must recover intact elements without corrupt [0,0,1,1] boxes
+    trunc_json = '{"elements": [{"type": "button", "bbox": [0.1, 0.2, 0.3, 0.4], "label": "Save"}, {"type": "input", "bbo'
+    parsed = _parse_json_robustly(trunc_json)
+    assert len(parsed["elements"]) == 1
+    assert parsed["elements"][0]["label"] == "Save"
+
+    # OCR primary_language full names normalize cleanly inside 2..5 char schema limit
+    ocr_norm = OCROutput.model_validate({"text_regions": [], "primary_language": "English", "confidence": 0.99})
+    assert ocr_norm.primary_language == "en"
+
+    # Financial figures, decimals, and spaced dates must NOT be masked; real phones MUST be masked
+    assert _contains_phone_number("2024 03 15") is False
+    assert _contains_phone_number("1234.567") is False
+    assert _contains_phone_number("10000000") is False
+    assert _contains_phone_number("+1 415-555-0199") is True
+    assert _redact_phone_numbers("Revenue 2024 03 15 call 415-555-0199") == "Revenue 2024 03 15 call [REDACTED]"
+
+
 @pytest.mark.asyncio
 async def test_routing_accepts_recaptioned_records_when_structure_skipped(manifest, config):
     """Stage 7 routing must route records in recaptioned status if structure extraction was skipped."""

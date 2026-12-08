@@ -106,12 +106,18 @@ class RecaptionStage(Stage):
             if not img_path.is_file():
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Image missing", "exclusion_reason": "image_missing"}
 
-            # Domain-sensitive caption hint
-            hint = rec.source_caption
-            if not hint and getattr(rec, "source_dataset", None) == "doclaynet":
-                hint = "Structured document layout page (PDF/table/report)"
-            elif not hint and getattr(rec, "source_dataset", None) == "crello":
-                hint = "Marketing graphic banner composition"
+            # Domain-sensitive caption hint (filter out agent goal instructions on trajectory corpora)
+            ds = getattr(rec, "source_dataset", None)
+            if ds in ("android_control", "mind2web"):
+                hint = "Mobile application user interface screenshot"
+            elif ds == "omniact":
+                hint = "Desktop operating system and software application UI screenshot"
+            else:
+                hint = rec.source_caption
+                if not hint and ds == "doclaynet":
+                    hint = "Structured document layout page (PDF/table/report)"
+                elif not hint and ds == "crello":
+                    hint = "Marketing graphic banner composition"
 
             caption_out = None
             for attempt in range(max_retries + 1):

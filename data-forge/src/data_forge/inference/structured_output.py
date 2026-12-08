@@ -624,6 +624,40 @@ class OCROutput(BaseModel):
                 data["primary_language"] = "en"
         return data
 
+    @field_validator("primary_language", mode="before")
+    @classmethod
+    def _validate_primary_language(cls, v: Any) -> str:
+        if not isinstance(v, str) or not v.strip():
+            return "en"
+        low = v.strip().lower().replace("_", "-")
+        lang_map = {
+            "english": "en",
+            "chinese": "zh",
+            "mandarin": "zh",
+            "simplified chinese": "zh",
+            "traditional chinese": "zh",
+            "spanish": "es",
+            "french": "fr",
+            "german": "de",
+            "japanese": "ja",
+            "korean": "ko",
+            "portuguese": "pt",
+            "russian": "ru",
+            "arabic": "ar",
+            "hindi": "hi",
+            "italian": "it",
+            "dutch": "nl",
+            "unknown": "en",
+        }
+        if low in lang_map:
+            return lang_map[low]
+        base = low.split("-")[0]
+        if 2 <= len(low) <= 5 and low.replace("-", "").isalpha():
+            return low
+        if 2 <= len(base) <= 5 and base.isalpha():
+            return base
+        return "en"
+
     @field_validator("confidence", mode="before")
     @classmethod
     def _validate_conf(cls, v: Any) -> float:

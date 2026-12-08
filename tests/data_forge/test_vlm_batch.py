@@ -345,3 +345,37 @@ async def test_vlm_coordinator_skips_base64_for_local_inference_client(
         )
     finally:
         await async_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vlm_coordinator_filters_android_control_goal_hints(
+    tmp_path: Path,
+    dummy_image: Path,
+    mock_tier1,
+    mock_ocr,
+):
+    """Trajectory instructions in android_control.source_caption must not leak into caption prompts."""
+    config = PipelineConfig()
+    config.data_root = tmp_path
+    coordinator = VLMUnifiedPassCoordinator(
+        config=config,
+        tier1_engine=mock_tier1,
+        ocr_engine=mock_ocr,
+        image_cache=ImagePayloadCache(max_size=10),
+    )
+    rec = ManifestRecord(
+        id="rec_ac_001",
+        source_dataset="android_control",
+        image_path=dummy_image.name,
+        source_caption="Open Google Maps and make sure the restaurant rating is above 4.5",
+        safety_tier="safe",
+        status="safety_classified",
+    )
+    ctx = VLMRecordContext(record_id=rec.id, manifest_record=rec)
+    res_ctx = await coordinator.process_record(ctx, run_recaption=True, run_structure=True, run_ocr=True)
+    assert res_ctx.status == "structured"
+    mock_tier1.generate_caption.assert_awaited_once_with(
+        res_ctx.image_path,
+        source_caption_hint="Mobile application user interface screenshot",
+        image_payload=res_ctx.image_payload,
+    )

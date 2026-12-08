@@ -86,9 +86,46 @@ def _clean_json_str(content: str) -> str:
     return content
 
 
+def _trim_truncated_array_tail(text: str) -> str:
+    """When truncated inside a JSON array of objects, drop the incomplete trailing object."""
+    text = text.strip()
+    in_str = False
+    escaped = False
+    depth = 0
+    in_root_array = False
+    last_complete_item_end = -1
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_str:
+            escaped = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch in "{[":
+            depth += 1
+            if ch == "[" and depth == 2:
+                in_root_array = True
+        elif ch in "}]":
+            if ch == "}" and depth == 3 and in_root_array:
+                last_complete_item_end = idx + 1
+            elif ch == "]" and depth == 2:
+                in_root_array = False
+            depth = max(0, depth - 1)
+    if last_complete_item_end != -1 and (depth > 0 or in_str):
+        tail = text[last_complete_item_end:].strip()
+        if tail and not tail.startswith("]"):
+            return text[:last_complete_item_end]
+    return text
+
+
 def _balance_json_brackets(text: str) -> str:
     """Balance unclosed strings, square brackets, and curly braces in truncated JSON strings."""
-    text = text.strip()
+    text = _trim_truncated_array_tail(text.strip())
     if not text:
         return "{}"
 
@@ -106,16 +143,30 @@ def _balance_json_brackets(text: str) -> str:
     if in_str:
         text += '"'
 
-    # 2. Balance brackets & braces
+    # 2. Balance brackets & braces cleanly in stack order
     text = re.sub(r",\s*$", "", text)
-    open_sq = text.count("[") - text.count("]")
-    if open_sq > 0:
-        text += "]" * open_sq
-
-    text = re.sub(r",\s*$", "", text)
-    open_cu = text.count("{") - text.count("}")
-    if open_cu > 0:
-        text += "}" * open_cu
+    stack: list[str] = []
+    in_s = False
+    esc = False
+    for ch in text:
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_s:
+            esc = True
+            continue
+        if ch == '"':
+            in_s = not in_s
+            continue
+        if not in_s:
+            if ch == "{":
+                stack.append("}")
+            elif ch == "[":
+                stack.append("]")
+            elif ch in ("}", "]") and stack and stack[-1] == ch:
+                stack.pop()
+    if stack:
+        text += "".join(reversed(stack))
 
     return text
 
@@ -469,7 +520,7 @@ _TASK_MAX_TOKENS: dict[str, int] = {
     "caption": 512,
     "audit_caption": 512,
     "audit_structure": 512,
-    "structure": 1024,
+    "structure": 1536,
     "ocr": 1536,
     "generic": 512,
 }

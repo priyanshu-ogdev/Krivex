@@ -327,7 +327,9 @@ def structure_to_layout_ir(
             })
 
     # Step 3: Verbatim OCR Spatial Fusion
-    # Match each OCR text region to the smallest enclosing leaf element
+    # Match each OCR text region to the smallest enclosing leaf element; preserve unmatched
+    # OCR regions (e.g. text directly inside non-leaf banners/containers) as fallback text nodes.
+    unmatched_ocr_nodes: list[dict[str, Any]] = []
     for region in ocr_regions:
         cx, cy = region["cx"], region["cy"]
         best_candidate: dict[str, Any] | None = None
@@ -349,6 +351,25 @@ def structure_to_layout_ir(
 
         if best_candidate is not None:
             best_candidate["matched_texts"].append((region["cy"], region["cx"], region["text"]))
+        else:
+            node_id = f"ocr_fallback_{node_counter}"
+            node_counter += 1
+            unmatched_ocr_nodes.append({
+                "id": node_id,
+                "type": "text",
+                "raw_type": "text_label",
+                "bbox": region["bbox"],
+                "parent": "root",
+                "z_index": 15,
+                "raw_label": region["text"],
+                "depth": 1,
+                "is_leaf": True,
+                "area": region["area"],
+                "matched_texts": [(region["cy"], region["cx"], region["text"])],
+            })
+
+    if unmatched_ocr_nodes:
+        flat_nodes.extend(unmatched_ocr_nodes)
 
     # Step 4: Construct LayoutNode objects
     layout_nodes: list[LayoutNode] = []
@@ -401,6 +422,30 @@ def structure_to_layout_ir(
                 style_tokens={"depth": node["depth"]},
             )
         )
+
+    # Preserve up to 64 nodes per LayoutIR contract, prioritizing leaf UI controls/text
+    # over dividers/deeply nested structural wrappers when dense pages exceed 64 nodes.
+    if len(layout_nodes) > 64:
+        root_node = layout_nodes[0]
+        rest = layout_nodes[1:]
+        node_by_id = {n.id: n for n in layout_nodes}
+
+        def _priority_key(n: LayoutNode) -> tuple[int, float]:
+            has_txt = 0 if n.text else 1
+            is_prim = 0 if n.type in ("button", "input", "text", "headline", "subhead", "body_text", "badge", "banner") else (1 if n.type != "divider" else 2)
+            return (is_prim * 2 + has_txt, n.bbox.y1)
+
+        chosen = sorted(rest, key=_priority_key)[:63]
+        chosen_ids = {n.id for n in chosen} | {"root"}
+        safe_chosen = [
+            n if (n.parent is None or n.parent in chosen_ids) else n.model_copy(update={"parent": "root"})
+            for n in chosen
+        ]
+        # Keep deterministic top-to-bottom / original relative ordering among chosen nodes
+        order_idx = {n.id: i for i, n in enumerate(rest)}
+        safe_chosen.sort(key=lambda n: order_idx.get(n.id, 0))
+        layout_nodes = [root_node, *safe_chosen]
+        del node_by_id
 
     return LayoutIR(
         version="krivex.layout.v1",

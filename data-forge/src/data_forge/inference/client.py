@@ -173,9 +173,46 @@ def _repair_json_str(text: str) -> str:
     return text
 
 
+def _trim_truncated_array_tail(text: str) -> str:
+    """Drop an incomplete trailing object inside a truncated JSON array before bracket balancing."""
+    text = text.strip()
+    in_str = False
+    escaped = False
+    depth = 0
+    in_root_array = False
+    last_complete_item_end = -1
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_str:
+            escaped = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch in "{[":
+            depth += 1
+            if ch == "[" and depth == 2:
+                in_root_array = True
+        elif ch in "}]":
+            if ch == "}" and depth == 3 and in_root_array:
+                last_complete_item_end = idx + 1
+            elif ch == "]" and depth == 2:
+                in_root_array = False
+            depth = max(0, depth - 1)
+    if last_complete_item_end != -1 and (depth > 0 or in_str):
+        tail = text[last_complete_item_end:].strip()
+        if tail and not tail.startswith("]"):
+            return text[:last_complete_item_end]
+    return text
+
+
 def _balance_json_brackets(text: str) -> str:
     """Balance unclosed strings, brackets, and braces in truncated JSON text."""
-    text = text.strip()
+    text = _trim_truncated_array_tail(text.strip())
     text = re.sub(r",\s*$", "", text)
 
     in_string = False

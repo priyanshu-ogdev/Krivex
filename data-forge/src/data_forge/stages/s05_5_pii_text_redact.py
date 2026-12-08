@@ -48,40 +48,49 @@ PHONE_CANDIDATE = re.compile(
 
 # Negative filter against dates, timestamps, year ranges, resolutions, and software versions
 DATE_OR_NON_PHONE = re.compile(
-    r'^(?:19|20)\d\d[-/.](?:0[1-9]|1[0-2])[-/.](?:0[1-9]|[12]\d|3[01])$|'  # ISO / Slash date YYYY-MM-DD
-    r'^(?:0[1-9]|1[0-2])[-/.](?:0[1-9]|[12]\d|3[01])[-/.](?:19|20)\d\d$|'  # US date MM-DD-YYYY
-    r'^(?:0[1-9]|[12]\d|3[01])[-/.](?:0[1-9]|1[0-2])[-/.](?:19|20)\d\d$|'  # EU date DD-MM-YYYY
+    r'^(?:19|20)\d\d[-/. ](?:0?[1-9]|1[0-2])[-/. ](?:0?[1-9]|[12]\d|3[01])$|'  # ISO / Slash / Spaced date YYYY-MM-DD
+    r'^(?:0?[1-9]|1[0-2])[-/. ](?:0?[1-9]|[12]\d|3[01])[-/. ](?:19|20)\d\d$|'  # US date MM-DD-YYYY
+    r'^(?:0?[1-9]|[12]\d|3[01])[-/. ](?:0?[1-9]|1[0-2])[-/. ](?:19|20)\d\d$|'  # EU date DD-MM-YYYY
     r'^(?:19|20)\d\d\s*[-–—]\s*(?:19|20)\d\d$|'                             # Year range 2024-2026
     r'^\d{1,4}x\d{1,4}$|'                                                   # Resolution 1920x1080
     r'^v?\d{1,2}\.\d{1,3}(?:\.\d{1,3})?$'                                  # Version 2.1.0
 )
 
 
+def _is_plausible_phone(span_text: str) -> bool:
+    """Require real phone-like formatting so table IDs, spaced dates, and counters are spared."""
+    stripped = span_text.strip()
+    digits = re.sub(r'\D', '', stripped)
+    if len(digits) < 7 or len(digits) > 15:
+        return False
+    if DATE_OR_NON_PHONE.match(stripped):
+        return False
+    if len(digits) == 4 and (digits.startswith('19') or digits.startswith('20')):
+        return False
+    has_intl_or_parens = stripped.startswith('+') or ('(' in stripped and ')' in stripped)
+    if not has_intl_or_parens:
+        # Reject raw bare integer blocks or single-dot decimals (e.g. financial amounts / IDs)
+        if not any(sep in stripped for sep in ('-', ' ')):
+            if len(digits) != 10:
+                return False
+        # Require >= 2 separated digit groups when separated by hyphen/space
+        parts = [p for p in re.split(r'[-.\s]+', stripped) if p]
+        if len(parts) < 2 and len(digits) != 10:
+            return False
+    return True
+
+
 def _redact_phone_numbers(text: str, token: str = "[REDACTED]") -> str:
     """Accurately redacts domestic & international phone numbers while strictly protecting dates & specs."""
     def _repl(match: re.Match[str]) -> str:
         span_text = match.group(0)
-        digits = re.sub(r'\D', '', span_text)
-        if len(digits) < 7 or len(digits) > 15:
-            return span_text
-        if DATE_OR_NON_PHONE.match(span_text.strip()):
-            return span_text
-        if len(digits) == 4 and (digits.startswith('19') or digits.startswith('20')):
-            return span_text
-        return token
+        return token if _is_plausible_phone(span_text) else span_text
     return PHONE_CANDIDATE.sub(_repl, text)
 
 
 def _contains_phone_number(text: str) -> bool:
     """Returns True if text contains a verified domestic or international phone number."""
-    for m in PHONE_CANDIDATE.finditer(text):
-        span_text = m.group(0).strip()
-        digits = re.sub(r'\D', '', span_text)
-        if 7 <= len(digits) <= 15:
-            if not DATE_OR_NON_PHONE.match(span_text):
-                if not (len(digits) == 4 and (digits.startswith('19') or digits.startswith('20'))):
-                    return True
-    return False
+    return any(_is_plausible_phone(m.group(0)) for m in PHONE_CANDIDATE.finditer(text))
 
 
 @register_stage("s05_5_pii_text_redact")

@@ -267,3 +267,34 @@ class TestS12ExportWithSynthesizedWireframe:
         assert entry["record_id"] == rec.id
         assert Path(model_dir / entry["condition_image"]).is_file()
         assert Path(model_dir / entry["target_image"]).is_file()
+
+    def test_retains_unmatched_container_ocr_text_and_respects_64_node_cap_with_priority(self):
+        """OCR text inside non-leaf containers must not vanish, and >64 node screens keep bottom controls."""
+        elements = []
+        # 50 top dividers + 1 non-leaf container banner + bottom controls beyond index 64
+        for idx in range(45):
+            y = round(0.05 + idx * 0.01, 3)
+            elements.append({"type": "divider", "bbox": [0.05, y, 0.95, y + 0.005]})
+        elements.append({
+            "type": "container",
+            "bbox": [0.05, 0.50, 0.95, 0.70],
+            "children": [{"type": "image", "bbox": [0.06, 0.52, 0.25, 0.68]}],
+        })
+        for idx in range(25):
+            y = round(0.71 + idx * 0.01, 3)
+            elements.append({
+                "type": "button",
+                "bbox": [0.1, y, 0.4, min(0.99, y + 0.008)],
+                "label": f"Submit {idx}",
+            })
+        structure = {"layout_type": "dashboard", "hierarchy_depth": 2, "elements": elements}
+        ocr = {
+            "text_regions": [
+                {"text": "Banner Headline Offer", "bbox": [0.35, 0.55, 0.85, 0.63]},
+            ]
+        }
+        layout = structure_to_layout_ir(structure, ocr, canvas_w=1080, canvas_h=1920)
+        assert len(layout.nodes) <= 64
+        texts = [n.text for n in layout.nodes if n.text]
+        assert "Banner Headline Offer" in texts
+        assert any("Submit 24" in t for t in texts)

@@ -169,13 +169,20 @@ class VLMUnifiedPassCoordinator:
                 ctx.exclusion_reason = "image_corrupt"
                 return ctx
 
-        ctx.source_caption = rec.source_caption
-        if not ctx.source_caption:
-            ds = getattr(rec, "source_dataset", None)
-            if ds == "doclaynet":
-                ctx.source_caption = "Structured editorial document layout (report/table/magazine/article)"
-            elif ds == "crello":
-                ctx.source_caption = "Marketing graphic composition, typography banner, or promotional layout"
+        # Agent trajectory datasets store user navigation commands in source_caption (not visual screen descriptions);
+        # replace with clean screen-domain priors so recaptions describe visible UI instead of off-screen goals.
+        ds = getattr(rec, "source_dataset", None)
+        if ds in ("android_control", "mind2web"):
+            ctx.source_caption = "Mobile application user interface screenshot"
+        elif ds == "omniact":
+            ctx.source_caption = "Desktop operating system and software application UI screenshot"
+        else:
+            ctx.source_caption = rec.source_caption
+            if not ctx.source_caption:
+                if ds == "doclaynet":
+                    ctx.source_caption = "Structured editorial document layout (report/table/magazine/article)"
+                elif ds == "crello":
+                    ctx.source_caption = "Marketing graphic composition, typography banner, or promotional layout"
 
         # Build concurrent tasks
         async def _caption_task() -> CaptionOutput | None:
