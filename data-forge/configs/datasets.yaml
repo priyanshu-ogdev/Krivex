@@ -4,7 +4,7 @@ datasets:
     display_name: PD12M (Public Domain 12M)
     source_type: huggingface
     repo_id: Spawning/PD12M
-    revision: main
+    revision: "main"
     category: general_visual
     expected_record_count: 12400000
     training_eligible: false
@@ -15,18 +15,13 @@ datasets:
     training_targets: []
     license_url: https://cdla.dev/permissive-2-0/
     license_status: unverified
-    license_notes: 'CDLA-Permissive-2.0, entirely public domain / CC0 sourced. Should
-      be a clean pass through the License Agent, but still runs through it rather
-      than being assumed. NOTE: this dataset ships as parquet metadata + external
-      image URLs (hosted on the pd12m S3 bucket), not bundled image files â€” the
-      fetcher needs an img2dataset-style download path, not a plain file-pattern glob.
+    license_notes: 'CDLA-Permissive-2.0, entirely public domain / CC0 sourced. Should be a clean pass through the License Agent, but still runs through it rather than being assumed. NOTE: this dataset ships as parquet metadata + external image URLs (hosted on the pd12m S3 bucket), not bundled image files â€” the fetcher needs an img2dataset-style download path, not a plain file-pattern glob.
 
       '
-    note: 'Quarantined: general web imagery is irrelevant to the UI wireframe-to-screenshot
-      objective and external URL rights are not a training receipt.'
+    note: 'Quarantined: general web imagery is irrelevant to the UI wireframe-to-screenshot objective and external URL rights are not a training receipt.'
     fetch_config:
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       download_mode: url_list
       image_url_column: url
       caption_column: caption
@@ -48,15 +43,11 @@ datasets:
     provenance_url: https://huggingface.co/datasets/cyberagent/crello
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://cdla.dev/permissive-2-0/
     license_status: verified
-    license_notes: CDLA-Permissive-2.0 / MIT upstream. Peer-reviewed benchmark (CyberAgent
-      AI Lab, ACM MM 2021). High-resolution social media marketing templates, banners,
-      and posters with full vector layer geometries, typography bounding boxes, and
-      images.
-    note: Primary graphic design & marketing collateral training corpus for Polish
-      tier.
+    license_notes: CDLA-Permissive-2.0 / MIT upstream. Peer-reviewed benchmark (CyberAgent AI Lab, ACM MM 2021). High-resolution social media marketing templates, banners, and posters with full vector layer geometries, typography bounding boxes, and images.
+    note: Primary graphic design & marketing collateral training corpus for Polish tier.
     # BALANCE-PLAN 2026-12-08: Keep top 5,000 aesthetic Crello layouts so square marketing posters
     # don't overshadow interactive desktop/web UIs. Records ranked by aesthetic_score DESC before cap.
     export_sample_cap: 5000
@@ -64,7 +55,7 @@ datasets:
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: preview
       caption_column: title
       sample_size: 25000
@@ -84,14 +75,12 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/creative-graphic-design/PKU-PosterLayout
     license_status: verified
-    license_notes: CC-BY-SA-4.0. Peer-reviewed benchmark (CVPR 2023). High-resolution
-      commercial marketing and e-commerce posters paired with structured presentation
-      layout annotations.
+    license_notes: CC-BY-SA-4.0. Peer-reviewed benchmark (CVPR 2023). High-resolution commercial marketing and e-commerce posters paired with structured presentation layout annotations.
     note: "Quarantined after Stage 1-3 visual audit: upstream image_column canvas stores textless studio product backdrops without typography or graphic overlays."
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: canvas
       sample_size: 10000
   publaynet:
@@ -110,15 +99,12 @@ datasets:
     training_targets: []
     license_url: https://cdla.dev/permissive-1-0/
     license_status: verified
-    license_notes: CDLA-Permissive-1.0. Peer-reviewed benchmark (IBM Research, ICDAR
-      2019).
-    note: 'Quarantined: 360k pages of PubMed medical articles represent monochrome
-      academic LaTeX PDF redundancy; DocLayNet covers diverse real-world documents
-      without scientific paper aesthetic collapse.'
+    license_notes: CDLA-Permissive-1.0. Peer-reviewed benchmark (IBM Research, ICDAR 2019).
+    note: 'Quarantined: 360k pages of PubMed medical articles represent monochrome academic LaTeX PDF redundancy; DocLayNet covers diverse real-world documents without scientific paper aesthetic collapse.'
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: image
       sample_size: 10000
   docbank:
@@ -138,12 +124,11 @@ datasets:
     license_url: https://www.apache.org/licenses/LICENSE-2.0
     license_status: verified
     license_notes: Apache-2.0. Peer-reviewed benchmark (COLING 2020).
-    note: 'Quarantined: 500k pages of arXiv academic papers represent monochrome LaTeX
-      redundancy; purged to maintain high-aesthetic visual design.'
+    note: 'Quarantined: 500k pages of arXiv academic papers represent monochrome LaTeX redundancy; purged to maintain high-aesthetic visual design.'
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: image
       sample_size: 10000
   doclaynet:
@@ -160,20 +145,17 @@ datasets:
     provenance_url: https://huggingface.co/datasets/docling-project/DocLayNet-v1.1
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://cdla.io/permissive-1-0/
     license_status: verified
-    license_notes: 'CDLA-Permissive-1.0. Peer-reviewed benchmark (ACM SIGKDD 2022).
-      80,863 real-world document pages across 6 categories: financial reports, manuals,
-      laws, patents, tenders, and scientific articles with 11 distinct layout units.'
-    note: Cross-domain real-world document layout corpus preventing scientific paper
-      distribution collapse.
+    license_notes: 'CDLA-Permissive-1.0. Peer-reviewed benchmark (ACM SIGKDD 2022). 80,863 real-world document pages across 6 categories: financial reports, manuals, laws, patents, tenders, and scientific articles with 11 distinct layout units.'
+    note: Cross-domain real-world document layout corpus preventing scientific paper distribution collapse.
     export_sample_cap: 2500
     resample_weight: 1
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - 'data/*.parquet'
+        - 'data/*.parquet'
       image_column: image
       caption_column: metadata.doc_category
       group_column: metadata.original_filename
@@ -192,17 +174,15 @@ datasets:
     provenance_url: https://huggingface.co/datasets/wardana/amazon-berkeley-objects
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://amazon-berkeley-objects.s3.amazonaws.com/index.html
     license_status: verified
-    license_notes: Amazon Open Data / CC-BY-NC 4.0. Peer-reviewed benchmark (CVPR
-      2022). High-resolution commercial catalog images with isolated products and
-      clean backgrounds.
+    license_notes: Amazon Open Data / CC-BY-NC 4.0. Peer-reviewed benchmark (CVPR 2022). High-resolution commercial catalog images with isolated products and clean backgrounds.
     note: Commercial product showcases and isolated asset composition.
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: pixel_values
       sample_size: 35000
   rico_semantic:
@@ -219,11 +199,10 @@ datasets:
     provenance_url: https://huggingface.co/datasets/creative-graphic-design/Rico
     quality_tier: silver
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://creativecommons.org/licenses/by/4.0/
     license_status: verified
-    license_notes: CC BY 4.0 confirmed directly on the live dataset card.
-      Mobile UI layout and screenshot baseline.
+    license_notes: CC BY 4.0 confirmed directly on the live dataset card. Mobile UI layout and screenshot baseline.
     note: Mobile UI application screen baseline.
     fetch_config:
       download_mode: hf_parquet_images
@@ -244,21 +223,16 @@ datasets:
     provenance_url: https://huggingface.co/datasets/liuhuohuo2/pick-a-pic-v2
     quality_tier: gold
     training_targets:
-    - dpo_alignment
+      - dpo_alignment
     license_url: https://opensource.org/licenses/MIT
     license_status: verified
-    license_notes: 'Real, web-collected human preference comparisons (pickapic.io),
-      MIT license per the PickScore repo. General text-to-image domain, not UI-specific
-      â€” this is Stage-1 DPO signal (broad aesthetic alignment), not a substitute
-      for the UI-domain datasets below. Image bytes are embedded directly in columns
-      jpg_0/jpg_1 per the dataset card â€” no external URL fetch needed.
+    license_notes: 'Real, web-collected human preference comparisons (pickapic.io), MIT license per the PickScore repo. General text-to-image domain, not UI-specific â€” this is Stage-1 DPO signal (broad aesthetic alignment), not a substitute for the UI-domain datasets below. Image bytes are embedded directly in columns jpg_0/jpg_1 per the dataset card â€” no external URL fetch needed.
 
       '
-    note: 'Approved for server run: human preference pairwise comparisons (pickapic.io)
-      for Phase 2 continuous flow DPO alignment.'
+    note: 'Approved for server run: human preference pairwise comparisons (pickapic.io) for Phase 2 continuous flow DPO alignment.'
     fetch_config:
       file_patterns:
-      - 'data/*.parquet'
+        - 'data/*.parquet'
       download_mode: preference_pair
       image_a_column: jpg_0
       image_b_column: jpg_1
@@ -280,13 +254,11 @@ datasets:
     provenance_url: https://huggingface.co/datasets/ymhao/HPDv2
     quality_tier: gold
     training_targets:
-    - dpo_alignment
+      - dpo_alignment
     license_url: https://www.apache.org/licenses/LICENSE-2.0
     license_status: verified
-    license_notes: Apache 2.0, confirmed on the dataset card. Real human annotator
-      rankings, general T2I domain.
-    note: 'Approved for server run: human annotator preference rankings for Phase
-      2 continuous flow DPO alignment.'
+    license_notes: Apache 2.0, confirmed on the dataset card. Real human annotator rankings, general T2I domain.
+    note: 'Approved for server run: human annotator preference rankings for Phase 2 continuous flow DPO alignment.'
     fetch_config:
       download_mode: hpdv2_ranked_list
       annotation_file: train.json
@@ -305,30 +277,28 @@ datasets:
     provenance_url: https://huggingface.co/datasets/xcodemind/Figma2Code
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://opensource.org/licenses/MIT
     license_status: verified
-    license_notes: MIT License. Extremely high-quality UI/UX design aesthetic sourced
-      from Figma.
-    note: Active SaaS/Figma design source for polish_qwen_image21; deterministic Stage 8
-      wireframe synthesis pairs validated layout hierarchies with scrubbed Figma screens.
+    license_notes: MIT License. Extremely high-quality UI/UX design aesthetic sourced from Figma.
+    note: Active SaaS/Figma design source for polish_qwen_image21; deterministic Stage 8 wireframe synthesis pairs validated layout hierarchies with scrubbed Figma screens.
     # BALANCE-PLAN 2026-12-08: High-value SaaS/Figma pillar (AR<=4.0 rescued in Stage 3);
     # resample_weight=4 strengthens SaaS/Figma UI signal without adding wild scrapes.
     resample_weight: 4
     fetch_config:
       download_mode: figma2code
       file_patterns:
-      - data_test/*.parquet
-      - data_rest/*.parquet
+        - data_test/*.parquet
+        - data_rest/*.parquet
       image_column: root
       parquet_columns:
-      - root
-      - filekey
-      - node_id
-      - annotation
-      - statistics
-      - raw_metadata
-      - processed_metadata
+        - root
+        - filekey
+        - node_id
+        - annotation
+        - statistics
+        - raw_metadata
+        - processed_metadata
       parquet_batch_size: 256
       sample_size: 2817
   magicbrush:
@@ -347,15 +317,12 @@ datasets:
     training_targets: []
     license_url: https://creativecommons.org/licenses/by/4.0/
     license_status: verified
-    license_notes: CC-BY-4.0. Peer-reviewed human-annotated image-to-image editing
-      benchmark (NeurIPS 2023 Oral). Pairs include source photo, editing instruction,
-      and target photo over real people, animals, objects, and natural scenes.
-    note: Evaluation and conversational editing benchmark; isolated from wireframe-to-UI
-      screenshot SFT exports.
+    license_notes: CC-BY-4.0. Peer-reviewed human-annotated image-to-image editing benchmark (NeurIPS 2023 Oral). Pairs include source photo, editing instruction, and target photo over real people, animals, objects, and natural scenes.
+    note: Evaluation and conversational editing benchmark; isolated from wireframe-to-UI screenshot SFT exports.
     fetch_config:
       download_mode: eval_reference
       file_patterns:
-      - data/*.parquet
+        - data/*.parquet
       sample_size: 10500
     eval_only: true
   ui_vision:
@@ -374,17 +341,14 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/ServiceNow/ui-vision
     license_status: verified
-    license_notes: MIT dataset card; official card describes real desktop GUI demonstrations
-      and dense annotations. Evaluation/grounding source, not a Qwen paired-training
-      source.
+    license_notes: MIT dataset card; official card describes real desktop GUI demonstrations and dense annotations. Evaluation/grounding source, not a Qwen paired-training source.
     eval_only: true
-    note: Retained for desktop UI evaluation and structure QA; isolated from model-data
-      training exports.
+    note: Retained for desktop UI evaluation and structure QA; isolated from model-data training exports.
     fetch_config:
       download_mode: eval_reference
       file_patterns:
-      - images/**/*.png
-      - images/*/*.png
+        - images/**/*.png
+        - images/*/*.png
       sample_size: 10000
   screenspot:
     enabled: true
@@ -402,18 +366,15 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/bevaya/ScreenSpot
     license_status: verified
-    license_notes: 'CONFIRMED Apache-2.0 directly on the live dataset card. Multi-OS
-      UI screenshots (macOS, Windows, iOS) with element bounding boxes and natural
-      language instructions. Eliminates single-OS bias.
+    license_notes: 'CONFIRMED Apache-2.0 directly on the live dataset card. Multi-OS UI screenshots (macOS, Windows, iOS) with element bounding boxes and natural language instructions. Eliminates single-OS bias.
 
       '
     eval_only: true
-    note: Retained as cross-platform GUI grounding evaluation only; the upstream card
-      exposes a test split, not edit pairs.
+    note: Retained as cross-platform GUI grounding evaluation only; the upstream card exposes a test split, not edit pairs.
     fetch_config:
       download_mode: eval_reference
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: image
       caption_column: instruction
   seeclick:
@@ -432,19 +393,14 @@ datasets:
     training_targets: []
     license_url: https://www.apache.org/licenses/LICENSE-2.0
     license_status: verified
-    license_notes: 'CONFIRMED Apache-2.0 upstream (SeeClick GUI agent foundation).
-      Pristine 1920x1080 Full HD desktop and web application screens with structured
-      element hierarchies. Ingested via streaming parquet reader to prevent memory
-      blowup.
+    license_notes: 'CONFIRMED Apache-2.0 upstream (SeeClick GUI agent foundation). Pristine 1920x1080 Full HD desktop and web application screens with structured element hierarchies. Ingested via streaming parquet reader to prevent memory blowup.
 
       '
-    note: 'Quarantined / Purged: VLM click-grounding and action-prediction dataset
-      represents a task mismatch for generative UI diffusion; imperative coordinate
-      prompts corrupt visual synthesis.'
+    note: 'Quarantined / Purged: VLM click-grounding and action-prediction dataset represents a task mismatch for generative UI diffusion; imperative coordinate prompts corrupt visual synthesis.'
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: image
       sample_size: 25000
   mind2web:
@@ -463,18 +419,14 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/osunlp/Multimodal-Mind2Web
     license_status: verified
-    license_notes: 'CONFIRMED OpenRAIL license on dataset card. Web interaction screenshots
-      with confirmed task prompts across 2,000+ domains. Uses viewport cropping (max_aspect_ratio:
-      2.0) to convert tall full-page scroll captures into standard above-the-fold
-      UI screens.
+    license_notes: 'CONFIRMED OpenRAIL license on dataset card. Web interaction screenshots with confirmed task prompts across 2,000+ domains. Uses viewport cropping (max_aspect_ratio: 2.0) to convert tall full-page scroll captures into standard above-the-fold UI screens.
 
       '
-    note: 'Quarantined: the official card warns that training screenshots may be improperly
-      rendered and the source is an action-prediction corpus, not UI polish pairs.'
+    note: 'Quarantined: the official card warns that training screenshots may be improperly rendered and the source is an action-prediction corpus, not UI polish pairs.'
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: screenshot
       caption_column: confirmed_task
       viewport_crop: true
@@ -496,14 +448,12 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/showlab/ShowUI-desktop
     license_status: verified
-    license_notes: Fills the desktop UI domain gap. High-fidelity desktop UIs with
-      functional spatial info.
-    note: 'Quarantined: dataset contains augmented annotations and the accessible
-      card did not provide a sufficient derivative-content rights receipt for training.'
+    license_notes: Fills the desktop UI domain gap. High-fidelity desktop UIs with functional spatial info.
+    note: 'Quarantined: dataset contains augmented annotations and the accessible card did not provide a sufficient derivative-content rights receipt for training.'
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: image
   wave_ui:
     enabled: false
@@ -521,13 +471,12 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/agentsea/wave-ui
     license_status: verified
-    license_notes: AgentSea UI automation dataset. Highly curated for text-rich OCR
-      and coordinate automation.
+    license_notes: AgentSea UI automation dataset. Highly curated for text-rich OCR and coordinate automation.
     note: Quarantined pending independent license, provenance, and schema validation.
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: image
       sample_size: 10000
   websight:
@@ -546,14 +495,12 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/HuggingFaceM4/WebSight
     license_status: unverified
-    license_notes: Massive synthetic web UI dataset. Pairs HTML/CSS with rendered
-      screenshots.
-    note: 'Removed from training: explicitly synthetic/LLM-generated HTML and screenshots
-      can teach renderer artifacts and contaminate the real-data objective.'
+    license_notes: Massive synthetic web UI dataset. Pairs HTML/CSS with rendered screenshots.
+    note: 'Removed from training: explicitly synthetic/LLM-generated HTML and screenshots can teach renderer artifacts and contaminate the real-data objective.'
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: image
       sample_size: 25000
   gamelabel_10k:
@@ -572,16 +519,10 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/Jonathan-Zhou/GameLabel-10k
     license_status: verified
-    license_notes: 'Apache 2.0, confirmed on the live dataset card. Real crowdsourced
-      human preference votes (mobile-game players, rewarded with in-game currency
-      â€” arXiv:2409.19830), NOT AI-judge/synthetic labeling. General T2I domain (game-style/illustrative
-      prompts), same category as Pick-a-Pic/HPDv2 above â€” supplements Stage-1 general
-      DPO signal, does not close the Stage-2 UI-domain gap (designsense_10k/designpref
-      below remain unreleased for that).
+    license_notes: 'Apache 2.0, confirmed on the live dataset card. Real crowdsourced human preference votes (mobile-game players, rewarded with in-game currency â€” arXiv:2409.19830), NOT AI-judge/synthetic labeling. General T2I domain (game-style/illustrative prompts), same category as Pick-a-Pic/HPDv2 above â€” supplements Stage-1 general DPO signal, does not close the Stage-2 UI-domain gap (designsense_10k/designpref below remain unreleased for that).
 
       '
-    note: 'Quarantined per forensic negative audit: mobile-game player fantasy art
-      voting is out-of-domain and adversarial to clean UI/UX design aesthetics.'
+    note: 'Quarantined per forensic negative audit: mobile-game player fantasy art voting is out-of-domain and adversarial to clean UI/UX design aesthetics.'
     fetch_config:
       download_mode: gamelabel_csv
       parquet_revision: 1ed0ee6ebe28faefcd3f640ad7ad1bb9017c10cd
@@ -602,19 +543,15 @@ datasets:
     training_targets: []
     license_url: https://github.com/google-research-datasets/uicrit
     license_status: verified
-    license_notes: 'GitHub README (google-research-datasets/uicrit) explicitly states
-      Creative Commons Attribution 4.0 International License (CC BY 4.0), superseding
-      the older CC BY-ND citation in the UIST 2024 paper. Restricted to product-side
-      planner_rag_corpus (annotation_only: true), never used for diffusion SFT.
+    license_notes: 'GitHub README (google-research-datasets/uicrit) explicitly states Creative Commons Attribution 4.0 International License (CC BY 4.0), superseding the older CC BY-ND citation in the UIST 2024 paper. Restricted to product-side planner_rag_corpus (annotation_only: true), never used for diffusion SFT.
 
       '
     annotation_only: true
-    note: Quarantined until a pinned, legally cleared RICO target source is configured;
-      the join is disabled in the production pipeline.
+    note: Quarantined until a pinned, legally cleared RICO target source is configured; the join is disabled in the production pipeline.
     fetch_config:
       file_patterns:
-      - '*.json'
-      - '*.csv'
+        - '*.json'
+        - '*.csv'
   taste:
     enabled: true
     display_name: TASTE (multi-axis design-preference benchmark)
@@ -631,26 +568,17 @@ datasets:
     training_targets: []
     license_url: https://github.com/purvanshi-lica/taste/blob/main/LICENSE
     license_status: verified
-    license_notes: 'CONFIRMED real and public. Two disjoint cohorts of five professional
-      designers each (ten total), nine criteria (typography, aesthetics, spatial,
-      tone, ...), ranking outputs from four current T2I models â€” 1,600 ratings per
-      criterion, both pairwise comparisons and derived 4-way rankings released. Ships
-      with its own signal-validation framework (Kendall''s tau, majority-vote probability,
-      Condorcet cycles against iid-uniform nulls) â€” worth adopting for this project''s
-      own DPO ablation reporting, not just using the labels. Too small to train on
-      but genuinely multi-dimensional and human-expert â€” used as held-out evaluation
-      only.
+    license_notes: 'CONFIRMED real and public. Two disjoint cohorts of five professional designers each (ten total), nine criteria (typography, aesthetics, spatial, tone, ...), ranking outputs from four current T2I models â€” 1,600 ratings per criterion, both pairwise comparisons and derived 4-way rankings released. Ships with its own signal-validation framework (Kendall''s tau, majority-vote probability, Condorcet cycles against iid-uniform nulls) â€” worth adopting for this project''s own DPO ablation reporting, not just using the labels. Too small to train on but genuinely multi-dimensional and human-expert â€” used as held-out evaluation only.
 
       '
-    note: Retained as a high-quality human-designer evaluation benchmark; never a
-      training source.
+    note: Retained as a high-quality human-designer evaluation benchmark; never a training source.
     eval_only: true
     fetch_config:
       download_mode: eval_reference
       file_patterns:
-      - '*.parquet'
-      - '*.json'
-      - '*.jsonl'
+        - '*.parquet'
+        - '*.json'
+        - '*.jsonl'
   partiprompts:
     enabled: true
     display_name: PartiPrompts (P2)
@@ -667,16 +595,13 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/nateraw/parti-prompts
     license_status: verified
-    license_notes: Apache 2.0, confirmed on the dataset card. Prompts only (PartiPrompts.tsv),
-      no images â€” used to diversify the held-out evaluation prompt set, never for
-      training.
+    license_notes: Apache 2.0, confirmed on the dataset card. Prompts only (PartiPrompts.tsv), no images â€” used to diversify the held-out evaluation prompt set, never for training.
     eval_only: true
-    note: Retained as prompt-diversity evaluation only; it contains text prompts,
-      not UI targets.
+    note: Retained as prompt-diversity evaluation only; it contains text prompts, not UI targets.
     fetch_config:
       download_mode: eval_reference
       file_patterns:
-      - '*.tsv'
+        - '*.tsv'
   mobileviews:
     enabled: false
     display_name: MobileViews (Modern Google Play Apps)
@@ -694,22 +619,20 @@ datasets:
     license_url: https://huggingface.co/datasets/mllmTeam/MobileViews
     license_status: verified
     license_notes: MIT License. Massive scale, modern UI screenshots.
-    note: 'Quarantined: official card reports a 475 GB repository of third-party Google
-      Play app captures; MIT metadata is not sufficient evidence for redistribution
-      of every screenshot/app asset.'
+    note: 'Quarantined: official card reports a 475 GB repository of third-party Google Play app captures; MIT metadata is not sufficient evidence for redistribution of every screenshot/app asset.'
     fetch_config:
       download_mode: mobileviews
       file_patterns:
-      - MobileViews_Screenshots_ViewHierarchies/Parquets/*.parquet
+        - MobileViews_Screenshots_ViewHierarchies/Parquets/*.parquet
       image_column: image_content
       structure_column: json_content
       parquet_columns:
-      - image_content
-      - json_content
-      - app_id
-      - package_name
-      - screen_id
-      - state_id
+        - image_content
+        - json_content
+        - app_id
+        - package_name
+        - screen_id
+        - state_id
       parquet_batch_size: 256
       sample_size: 25000
   aria_ui:
@@ -728,13 +651,12 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/Aria-UI/Aria-UI_Data
     license_status: unverified
-    license_notes: Massive UI grounding dataset. Contains detailed spatial instruction
-      following.
+    license_notes: Massive UI grounding dataset. Contains detailed spatial instruction following.
     note: Quarantined pending archive/schema, provenance, and asset-rights verification.
     fetch_config:
       file_patterns:
-      - desktop/*.zip
-      - desktop/*.json
+        - desktop/*.zip
+        - desktop/*.json
       sample_size: 20000
   webui:
     enabled: false
@@ -752,16 +674,12 @@ datasets:
     training_targets: []
     license_url: https://github.com/js0nwu/webui/blob/main/COPYRIGHT.txt
     license_status: unverified
-    license_notes: biglab/webui-350k is the HF-published, explicit-content-filtered
-      subset (biglab/webui-all is the unfiltered 550GB superset deliberately NOT used
-      here). License terms are per the source repo's own COPYRIGHT.txt, not a standard
-      OSS license - review before treating as clear.
-    note: 'Removed from active fetch: nonstandard copyright terms and no configured
-      annotation consumer.'
+    license_notes: biglab/webui-350k is the HF-published, explicit-content-filtered subset (biglab/webui-all is the unfiltered 550GB superset deliberately NOT used here). License terms are per the source repo's own COPYRIGHT.txt, not a standard OSS license - review before treating as clear.
+    note: 'Removed from active fetch: nonstandard copyright terms and no configured annotation consumer.'
     annotation_only: true
     fetch_config:
       file_patterns:
-      - train_split_web350k.json
+        - train_split_web350k.json
   atomblock_webui:
     enabled: false
     display_name: AtomBlock-WebUI
@@ -779,13 +697,12 @@ datasets:
     license_url: https://huggingface.co/datasets/ZhihaoNan/AtomBlock-WebUI
     license_status: unverified
     license_notes: Synthetic, pixel-perfect structural layouts.
-    note: 'Removed from training: synthetic LLM-generated HTML, injected CC3M imagery,
-      and CC BY-NC-SA restrictions create distribution and rights risks.'
+    note: 'Removed from training: synthetic LLM-generated HTML, injected CC3M imagery, and CC BY-NC-SA restrictions create distribution and rights risks.'
     fetch_config:
       download_mode: hf_parquet_images
       config_subfolder: parquet
       file_patterns:
-      - parquet/*.parquet
+        - parquet/*.parquet
       image_column: image
       sample_size: 15000
   magazine:
@@ -804,16 +721,12 @@ datasets:
     training_targets: []
     license_url: https://huggingface.co/datasets/creative-graphic-design/Magazine
     license_status: unverified
-    license_notes: ACM SIGGRAPH 2019 / ACM TOG (Xiaotian Qiao et al.). Exactly 3,919
-      editorial magazine pages scanned from Condé Nast publications (Vogue, BRIDES,
-      Architectural Digest) with structured polygon element annotations and multi-column
-      article typography.
-    note: High-aesthetic editorial publication spreads augmenting DocLayNet; verified
-      record count is 3,919 pages.
+    license_notes: ACM SIGGRAPH 2019 / ACM TOG (Xiaotian Qiao et al.). Exactly 3,919 editorial magazine pages scanned from Condé Nast publications (Vogue, BRIDES, Architectural Digest) with structured polygon element annotations and multi-column article typography.
+    note: High-aesthetic editorial publication spreads augmenting DocLayNet; verified record count is 3,919 pages.
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - data/*.parquet
+        - data/*.parquet
       image_column: images
       sample_size: 3919
   hq_edit:
@@ -832,15 +745,12 @@ datasets:
     training_targets: []
     license_url: https://creativecommons.org/licenses/by-nc/4.0/
     license_status: verified
-    license_notes: CC-BY-NC-4.0. Peer-reviewed benchmark (ICLR 2025). 197,350 high-resolution
-      diptych pairs synthesized via GPT-4V and DALL-E 3 with verified alignment and
-      visual coherence metrics.
-    note: High-resolution instruction editing corpus replacing noisy SD 1.5 InstructPix2Pix
-      data.
+    license_notes: CC-BY-NC-4.0. Peer-reviewed benchmark (ICLR 2025). 197,350 high-resolution diptych pairs synthesized via GPT-4V and DALL-E 3 with verified alignment and visual coherence metrics.
+    note: High-resolution instruction editing corpus replacing noisy SD 1.5 InstructPix2Pix data.
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - data/*.parquet
+        - data/*.parquet
       image_column: output_image
       caption_column: edit
       sample_size: 197350
@@ -860,15 +770,12 @@ datasets:
     training_targets: []
     license_url: https://www.apache.org/licenses/LICENSE-2.0
     license_status: verified
-    license_notes: Apache-2.0. Peer-reviewed benchmark (ICLR 2024 Spotlight). 3M image-text
-      pairs with line- and word-level polygon OCR annotations. Requires filtering
-      out outdoor scene OCR to retain exclusively digital marketing posters and packaging.
-    note: Typographic text rendering ground truth; quarantined pending digital-only
-      subset extraction.
+    license_notes: Apache-2.0. Peer-reviewed benchmark (ICLR 2024 Spotlight). 3M image-text pairs with line- and word-level polygon OCR annotations. Requires filtering out outdoor scene OCR to retain exclusively digital marketing posters and packaging.
+    note: Typographic text rendering ground truth; quarantined pending digital-only subset extraction.
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: image
       sample_size: 100000
   design2code:
@@ -887,14 +794,13 @@ datasets:
     training_targets: []
     license_url: https://opendatacommons.org/licenses/by/1-0/
     license_status: verified
-    license_notes: ODC-By / MIT. Peer-reviewed benchmark (Stanford, ACL 2025). 484
-      real-world web page screenshots paired with HTML/CSS code.
+    license_notes: ODC-By / MIT. Peer-reviewed benchmark (Stanford, ACL 2025). 484 real-world web page screenshots paired with HTML/CSS code.
     eval_only: true
     note: High-fidelity real-world web design benchmark and held-out evaluation suite.
     fetch_config:
       download_mode: eval_reference
       file_patterns:
-      - '*.parquet'
+        - '*.parquet'
       image_column: image
       sample_size: 484
   android_control:
@@ -911,7 +817,7 @@ datasets:
     provenance_url: https://huggingface.co/datasets/ckg/AndroidControlParsedWithImages-20k
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://www.apache.org/licenses/LICENSE-2.0
     license_status: verified
     license_notes: Apache-2.0 (AndroidControl Google Research upstream). Real 1080x2400 Material Design 3 mobile app UI screenshots without baked bounding-box overlays.
@@ -921,8 +827,8 @@ datasets:
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - data/train-0000*.parquet
-      - data/train-0001*.parquet
+        - data/train-0000*.parquet
+        - data/train-0001*.parquet
       image_column: png
       caption_column: json.messages
       group_column: json.episode_id
@@ -941,24 +847,23 @@ datasets:
     provenance_url: https://huggingface.co/datasets/moondream/seeclick
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://www.apache.org/licenses/LICENSE-2.0
     license_status: verified
     license_notes: Apache-2.0 (moondream/seeclick mirror of NJU-Link/SeeClick). Real 1920x1080 desktop/web screenshots; Stage 3 quality gate filters legacy blogs and missing-font pages.
-    note: Closes the Web/Desktop UI pillar gap alongside Figma2Code; strict Stage 3 defect
-      gating filters broken pages while export_sample_cap=5000 prevents web-crawl bloat.
+    note: Closes the Web/Desktop UI pillar gap alongside Figma2Code; strict Stage 3 defect gating filters broken pages while export_sample_cap=5000 prevents web-crawl bloat.
     export_sample_cap: 5000
     resample_weight: 1
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
-      - data/train-0000*.parquet
-      - data/train-0001*.parquet
-      - data/train-0002*.parquet
-      - data/train-0003*.parquet
-      - data/train-0004*.parquet
-      - data/train-0005*.parquet
-      - data/train-0006*.parquet
+        - data/train-0000*.parquet
+        - data/train-0001*.parquet
+        - data/train-0002*.parquet
+        - data/train-0003*.parquet
+        - data/train-0004*.parquet
+        - data/train-0005*.parquet
+        - data/train-0006*.parquet
       image_column: image
       sample_size: 45000
   ui2app:
@@ -975,7 +880,7 @@ datasets:
     provenance_url: https://huggingface.co/datasets/UI2App/UI2App
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://creativecommons.org/licenses/by/4.0/
     license_status: verified
     license_notes: CC-BY-4.0 (confirmed in repo LICENSE and README). 600 real 1440x900 screenshots across 95 open-source Admin, Commerce, Content, and SaaS applications.
@@ -984,7 +889,7 @@ datasets:
     fetch_config:
       download_mode: hf_sanitized_files
       file_patterns:
-      - screenshots/**/*.png
+        - screenshots/**/*.png
       sample_size: 600
   omniact:
     enabled: true
@@ -1000,7 +905,7 @@ datasets:
     provenance_url: https://huggingface.co/datasets/Writer/omniact
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://opensource.org/licenses/MIT
     license_status: verified
     license_notes: MIT (confirmed in repo metadata and README). Real Windows, macOS Retina (2880x1800), and Linux (1920x1080) desktop application screens; filtered strictly to train.json.
@@ -1009,8 +914,8 @@ datasets:
     resample_weight: 5
     fetch_config:
       file_patterns:
-      - data.zip
-      - train.json
+        - data.zip
+        - train.json
       include_manifest_json: train.json
       manifest_image_key: image
       sample_size: 101
@@ -1028,7 +933,7 @@ datasets:
     provenance_url: https://huggingface.co/datasets/OS-Copilot/OS-Atlas-data
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://www.apache.org/licenses/LICENSE-2.0
     license_status: verified
     license_notes: Apache-2.0 (confirmed in OS-Copilot/OS-Atlas-data README). Real macOS and Linux desktop environment screenshots; _sub* crops excluded via exclude_path_substrings.
@@ -1037,13 +942,13 @@ datasets:
     resample_weight: 4
     fetch_config:
       file_patterns:
-      - desktop_domain/macos_images.zip
-      - desktop_domain/linux_images.zip
+        - desktop_domain/macos_images.zip
+        - desktop_domain/linux_images.zip
       exclude_path_substrings:
-      - _sub0
-      - _sub1
-      - _sub2
-      - _sub3
+        - _sub0
+        - _sub1
+        - _sub2
+        - _sub3
       sample_size: 613
   os_atlas_desktop_windows:
     enabled: true
@@ -1059,7 +964,7 @@ datasets:
     provenance_url: https://huggingface.co/datasets/OS-Copilot/OS-Atlas-data
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://www.apache.org/licenses/LICENSE-2.0
     license_status: verified
     license_notes: Apache-2.0 (confirmed in OS-Copilot/OS-Atlas-data README). 11,769 unique full-resolution Windows desktop screenshots; _sub* crops excluded.
@@ -1068,15 +973,15 @@ datasets:
     resample_weight: 3
     fetch_config:
       file_patterns:
-      - desktop_domain/windows_image_aa
-      - desktop_domain/windows_image_ab
-      - desktop_domain/windows_image_ac
-      - desktop_domain/windows_image_ad
+        - desktop_domain/windows_image_aa
+        - desktop_domain/windows_image_ab
+        - desktop_domain/windows_image_ac
+        - desktop_domain/windows_image_ad
       exclude_path_substrings:
-      - _sub0
-      - _sub1
-      - _sub2
-      - _sub3
+        - _sub0
+        - _sub1
+        - _sub2
+        - _sub3
       max_archive_members: 200000
       max_unpacked_bytes: 160000000000
       sample_size: 11769
@@ -1094,7 +999,7 @@ datasets:
     provenance_url: https://huggingface.co/datasets/BloomBerry/figma-slide-benchmark
     quality_tier: gold
     training_targets:
-    - polish_qwen_image21
+      - polish_qwen_image21
     license_url: https://creativecommons.org/licenses/by/4.0/
     license_status: verified
     license_notes: CC-BY-4.0 (confirmed on live HF dataset card). 409 real 3840x2160 16:9 Figma presentation slides from *_GroundTruthA/frames/.
@@ -1102,20 +1007,20 @@ datasets:
     resample_weight: 5
     fetch_config:
       file_patterns:
-      - '*_GroundTruthA/frames/*.png'
+        - '*_GroundTruthA/frames/*.png'
       sample_size: 409
 watcher_scan_targets:
-- query: UI design dataset
-  platforms:
-  - huggingface
-  - github
-  - paperswithcode
-  min_records: 1000
-- query: mobile app screenshot dataset
-  platforms:
-  - huggingface
-  min_records: 5000
-- query: web interface design dataset
-  platforms:
-  - huggingface
-  min_records: 1000
+  - query: UI design dataset
+    platforms:
+      - huggingface
+      - github
+      - paperswithcode
+    min_records: 1000
+  - query: mobile app screenshot dataset
+    platforms:
+      - huggingface
+    min_records: 5000
+  - query: web interface design dataset
+    platforms:
+      - huggingface
+    min_records: 1000

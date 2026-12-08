@@ -208,8 +208,11 @@ def prepare_qwen_pairs_from_manifest(
         "source_provenance": Value("string"), "source_group": Value("string"),
         "condition_sha256": Value("string"), "target_sha256": Value("string"),
     })
-    with TemporaryDirectory(prefix="qwen-pairs-") as staging_name:
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="qwen-pairs-", dir=str(output_dir.parent)) as staging_name:
         staging = Path(staging_name)
+        import pyarrow.parquet as pq
+
         for split in ("train", "validation", "test"):
             split_rows = [row for row in rows if row["split"] == split]
             if not split_rows:
@@ -219,21 +222,32 @@ def prepare_qwen_pairs_from_manifest(
                 continue
             split_dir = staging / split
             split_dir.mkdir(parents=True)
-            serializable = []
-            for row in split_rows:
-                condition, target = source_files[row["pair_id"]]
-                serializable.append({
-                    "image": {"bytes": target.read_bytes(), "path": None},
-                    "condition_image": {"bytes": condition.read_bytes(), "path": None},
-                    "caption": row["caption"], "pair_id": row["pair_id"],
-                    "split": row["split"], "source_dataset": row["source_dataset"],
-                    "source_revision": str(row.get("source_revision") or ""),
-                    "source_provenance": json.dumps(row["source_provenance"], sort_keys=True),
-                    "source_group": str(row.get("source_group") or ""),
-                    "condition_sha256": row["condition_sha256"],
-                    "target_sha256": row["target_sha256"],
-                })
-            Dataset.from_list(serializable, features=features).to_parquet(str(split_dir / "data.parquet"))
+            parquet_out = split_dir / "data.parquet"
+            chunk_size = 1000
+            writer: pq.ParquetWriter | None = None
+            try:
+                for start in range(0, len(split_rows), chunk_size):
+                    serializable = []
+                    for row in split_rows[start : start + chunk_size]:
+                        condition, target = source_files[row["pair_id"]]
+                        serializable.append({
+                            "image": {"bytes": target.read_bytes(), "path": None},
+                            "condition_image": {"bytes": condition.read_bytes(), "path": None},
+                            "caption": row["caption"], "pair_id": row["pair_id"],
+                            "split": row["split"], "source_dataset": row["source_dataset"],
+                            "source_revision": str(row.get("source_revision") or ""),
+                            "source_provenance": json.dumps(row["source_provenance"], sort_keys=True),
+                            "source_group": str(row.get("source_group") or ""),
+                            "condition_sha256": row["condition_sha256"],
+                            "target_sha256": row["target_sha256"],
+                        })
+                    chunk_table = Dataset.from_list(serializable, features=features).data.table
+                    if writer is None:
+                        writer = pq.ParquetWriter(str(parquet_out), chunk_table.schema)
+                    writer.write_table(chunk_table)
+            finally:
+                if writer is not None:
+                    writer.close()
 
         # Keep the historical root file as a train-only compatibility index;
         # no validation/test row is ever mixed into it.
