@@ -337,7 +337,7 @@ class SafetyOutput(BaseModel):
     @classmethod
     def _validate_tier(cls, v: Any) -> str:
         if not isinstance(v, str):
-            return "safe"
+            return "borderline"
         v_low = v.strip().lower()
         if v_low in ("safe", "borderline", "unsafe"):
             return v_low
@@ -747,12 +747,31 @@ class CritiqueOutput(BaseModel):
 class QualityOutput(BaseModel):
     """Structured output from the aesthetic/quality scoring stage."""
 
-    aesthetic_score: float = Field(default=0.75, ge=0.0, le=1.0)
+    aesthetic_score: float = Field(default=0.0, ge=0.0, le=1.0)
     resolution_adequate: bool = Field(default=True)
     is_complete_ui: bool = Field(default=True)
     design_era: Literal["legacy", "flat", "modern"] = Field(default="modern")
     issues: list[str] = Field(default_factory=list)
     confidence: float = Field(default=0.95, ge=0.0, le=1.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fail_closed_missing_score(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            raw_score = data.get("aesthetic_score")
+            score_valid = False
+            if raw_score is not None and not isinstance(raw_score, bool):
+                try:
+                    float(raw_score)
+                    score_valid = True
+                except (ValueError, TypeError):
+                    score_valid = False
+            if not score_valid:
+                updated = dict(data)
+                updated["aesthetic_score"] = 0.0
+                updated["confidence"] = 0.0
+                return updated
+        return data
 
     @field_validator("aesthetic_score", mode="before")
     @classmethod
@@ -770,7 +789,7 @@ class QualityOutput(BaseModel):
                     val = 1.0
             return round(max(0.0, min(1.0, val)), 4)
         except (ValueError, TypeError):
-            return 0.75
+            return 0.0
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -781,7 +800,7 @@ class QualityOutput(BaseModel):
                 val = val / 100.0 if val <= 100.0 else 1.0
             return round(max(0.0, min(1.0, val)), 4)
         except (ValueError, TypeError):
-            return 0.95
+            return 0.0
 
     @field_validator("design_era", mode="before")
     @classmethod

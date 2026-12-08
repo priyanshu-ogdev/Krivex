@@ -1113,6 +1113,90 @@ async def test_s08_figma_ar_parity_ocr_grounded_caption_and_windows_expand(tmp_p
         sys.modules.pop(rspec.name, None)
 
 
+@pytest.mark.asyncio
+async def test_stage3_4_hardening_fail_closed_alpha_white_sharpness_and_figma_tags(
+    tmp_path: Path, manifest, config, data_root: Path
+) -> None:
+    """Verify Stage 3-4 hardening: SafetyOutput fail-closed, QualityOutput fallback reject,
+    RGBA-to-white in Stage 3.5, figma2code placeholder guard, and S12 native_sharpness tie-break.
+    """
+    from unittest.mock import MagicMock, patch
+    from PIL import Image, ImageDraw
+    from data_forge.config import ModelSpec, StageConfig
+    from data_forge.inference.structured_output import QualityOutput, SafetyOutput
+    from data_forge.stages.s03_quality import QualityStage
+    from data_forge.stages.s03_5_pii_scrub import PIIScrubStage
+
+    # 1. Fail-closed validators: non-string SafetyOutput tier -> borderline; missing QualityOutput score -> conf 0.0
+    s_null = SafetyOutput.model_validate({"tier": None, "confidence": 0.9, "rationale": "Missing tier field"})
+    assert s_null.tier == "borderline"
+    q_fallback = QualityOutput.model_validate({})
+    assert q_fallback.aesthetic_score == 0.0
+    assert q_fallback.confidence == 0.0
+
+    # 2. s03_quality rejects fallback confidence=0.0, records native_sharpness, and protects complete figma2code mockups
+    config.models = {"tier1": ModelSpec(model_id="mock-tier1")}
+    config.stages["s03_quality"] = StageConfig(params={
+        "aesthetic_score_threshold": 0.70,
+        "max_aspect_ratio": 2.5,
+        "min_resolution": [400, 400],
+        "max_resolution": [8192, 8192],
+        "purge_legacy_era": True,
+        "require_complete_ui": True,
+    })
+    config.stages["s03_5_pii_scrub"] = StageConfig(params={"face_detection_confidence": 0.72, "blur_kernel_size": 99})
+
+    (data_root / "raw" / "figma2code").mkdir(parents=True, exist_ok=True)
+    p_sharp = data_root / "raw" / "figma2code" / "sharp_ph.png"
+    p_blur = data_root / "raw" / "figma2code" / "blur_fb.png"
+    im_sharp = Image.new("RGB", (640, 640), (245, 245, 245))
+    drw = ImageDraw.Draw(im_sharp)
+    for y in range(40, 600, 40):
+        drw.rectangle((40, y, 600, y + 20), fill=(20, 40, 120))
+    im_sharp.save(p_sharp)
+    Image.new("RGB", (640, 640), (200, 205, 210)).save(p_blur)
+
+    r_sharp = manifest.create_record(source_dataset="figma2code", image_path="raw/figma2code/sharp_ph.png", image_width=640, image_height=640)
+    r_fb = manifest.create_record(source_dataset="figma2code", image_path="raw/figma2code/blur_fb.png", image_width=640, image_height=640)
+    manifest.update_record(r_sharp.id, "d", new_status="deduped")
+    manifest.update_record(r_fb.id, "d", new_status="deduped")
+
+    fake_eng = MagicMock()
+    fake_eng.vllm_client = MagicMock()
+    q_map = {
+        "sharp_ph.png": QualityOutput(aesthetic_score=0.78, resolution_adequate=True, is_complete_ui=True, design_era="modern", issues=["placeholder_content"], confidence=0.95),
+        "blur_fb.png": q_fallback,
+    }
+
+    async def _score(self, image_path, source_dataset=None):
+        return q_map[Path(image_path).name]
+
+    with patch("data_forge.stages.s03_quality.Tier1Engine.score_quality", new=_score):
+        q_res = await QualityStage().run(manifest, config, [r_sharp.id, r_fb.id], engine=fake_eng)
+    assert q_res.records_processed == 1
+    assert q_res.records_failed == 1
+    assert manifest.get_record(r_sharp.id).status == "quality_scored"
+    assert manifest.get_record(r_sharp.id).quality_output["native_sharpness"] > 0.2
+    assert manifest.get_record(r_fb.id).status == "excluded_failed"
+
+    # 3. Stage 3.5 composites transparent RGBA onto white (never black) when face blur runs
+    p_rgba = data_root / "raw" / "crello" / "avatar_alpha.png"
+    p_rgba.parent.mkdir(parents=True, exist_ok=True)
+    im_rgba = Image.new("RGBA", (500, 500), (0, 0, 0, 0))
+    ImageDraw.Draw(im_rgba).rectangle((100, 100, 300, 300), fill=(210, 160, 140, 255))
+    im_rgba.save(p_rgba)
+    r_rgba = manifest.create_record(source_dataset="crello", image_path="raw/crello/avatar_alpha.png", image_width=500, image_height=500)
+    manifest.update_record(r_rgba.id, "q", new_status="quality_scored")
+
+    with patch("data_forge.stages.s03_5_pii_scrub.load_face_detector", return_value=MagicMock(close=lambda: None)), \
+         patch("data_forge.stages.s03_5_pii_scrub.blur_faces", side_effect=lambda img, det, bk: (img, True, ["face_detected_at_100_100"])):
+        await PIIScrubStage().run(manifest, config, [r_rgba.id], engine=None)
+    scrub_out = data_root / manifest.get_record(r_rgba.id).scrubbed_image_path
+    with Image.open(scrub_out) as saved:
+        assert saved.getpixel((10, 10))[:3] == (255, 255, 255)
+
+
+
 
 
 

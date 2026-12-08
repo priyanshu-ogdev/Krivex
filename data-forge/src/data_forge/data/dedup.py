@@ -498,10 +498,10 @@ class DedupEngine:
             orig_idx, local_idx, p, ip, dst_buf, aspect_preserving = args
         elif len(args) == 5:
             orig_idx, local_idx, p, ip, dst_buf = args
-            aspect_preserving = True
+            aspect_preserving = False
         else:
             orig_idx, p, ip = args
-            local_idx, dst_buf, aspect_preserving = -1, None, True
+            local_idx, dst_buf, aspect_preserving = -1, None, False
         try:
             rgb = DedupEngine._load_rgb_image(p)
             crop_sz = getattr(ip, "crop_size", None)
@@ -552,7 +552,7 @@ class DedupEngine:
         clip_processor: Any,
         batch_size: int = 256,
         device: str | None = None,
-        aspect_preserving: bool = True,
+        aspect_preserving: bool = False,
     ) -> tuple[np.ndarray, list[int], list[int]]:
         """Generate CLIP embeddings with multi-core CPU crop/resize and double-buffered GPU execution.
 
@@ -650,7 +650,7 @@ class DedupEngine:
                                 ]
                                 if slot_buf is not None
                                 else [
-                                    (batch_start + offset, p, fast_ip)
+                                    (batch_start + offset, -1, p, fast_ip, None, aspect_preserving)
                                     for offset, p in enumerate(batch_slice)
                                 ]
                             )

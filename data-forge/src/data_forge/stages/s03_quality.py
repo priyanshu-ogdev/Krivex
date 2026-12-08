@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any, ClassVar
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from data_forge.config import PipelineConfig
 from data_forge.inference.tier1 import Tier1Engine
@@ -22,7 +22,24 @@ log = get_logger("stages.s03")
 
 def _read_image_size(path: Path) -> tuple[int, int]:
     with Image.open(path) as im:
+        exif_orient = im.getexif().get(274, 1)
+        if exif_orient in (5, 6, 7, 8):
+            return (im.height, im.width)
         return im.size
+
+
+def _composite_rgb(im: Image.Image) -> Image.Image:
+    """Convert image to RGB, compositing any alpha channel cleanly onto white instead of black."""
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        comp = Image.alpha_composite(white_bg, rgba)
+        rgb = comp.convert("RGB")
+        rgba.close()
+        white_bg.close()
+        comp.close()
+        return rgb
+    return im.convert("RGB")
 
 
 _SOFTWARE_UI_DATASETS = frozenset({
@@ -56,19 +73,38 @@ _DOCLAYNET_EXCLUDED_CATEGORIES = frozenset({
 })
 _VERTICAL_WEB_UI_DATASETS = frozenset({"figma2code"})
 _MOBILE_UI_SYSTEM_TAGS = frozenset({"placeholder_content", "unloaded_hero", "system_overlay"})
+_CURATED_MOCKUP_UI_PILLARS = frozenset({"android_control", "figma2code", "ui2app"})
 
 
-def _has_excessive_uniform_border(path: Path) -> tuple[bool, float, float]:
-    """Detect images dominated by a uniform blank border/void around a tiny inner region.
-
-    Calibrated on Crello/SeeClick/Figma2Code samples: clean minimalist designs
-    span >= 45% content bounding-box area, whereas boxed gray-void pages and
-    padded cards span <= 36% with >= 65% uniform border pixels.
-    """
+def _inspect_image_metrics(path: Path) -> tuple[bool, float, float, float]:
+    """Compute uniform border void stats plus native-resolution edge sharpness (0.0..1.0)."""
     import numpy as np
 
-    with Image.open(path) as im:
-        arr = np.asarray(im.convert("RGB").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.int16)
+    with Image.open(path) as raw_im:
+        im = ImageOps.exif_transpose(raw_im)
+        rgb_full = _composite_rgb(im)
+        small = rgb_full.resize((128, 128), Image.Resampling.BILINEAR)
+        arr = np.asarray(small, dtype=np.int16)
+        small.close()
+
+        # Native-resolution high-frequency typography/edge crispness (cap at 1024px, never downscale below)
+        w, h = rgb_full.size
+        if max(w, h) > 1024:
+            scale = 1024.0 / float(max(w, h))
+            sharp_im = rgb_full.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
+        else:
+            sharp_im = rgb_full
+        y = np.asarray(sharp_im.convert("L"), dtype=np.float32)
+        if sharp_im is not rgb_full:
+            sharp_im.close()
+        rgb_full.close()
+
+    if y.shape[0] >= 4 and y.shape[1] >= 4:
+        lap = y[:-2, 1:-1] + y[2:, 1:-1] + y[1:-1, :-2] + y[1:-1, 2:] - 4.0 * y[1:-1, 1:-1]
+        lap_p95 = float(np.percentile(np.abs(lap), 95))
+        native_sharpness = round(min(1.0, max(0.0, lap_p95 / 80.0)), 4)
+    else:
+        native_sharpness = 0.0
 
     perim = np.vstack([
         arr[:2, :, :].reshape(-1, 3),
@@ -79,17 +115,23 @@ def _has_excessive_uniform_border(path: Path) -> tuple[bool, float, float]:
     med = np.median(perim, axis=0)
     perim_uniform = float(np.mean(np.max(np.abs(perim - med), axis=1) <= 12))
     if perim_uniform < 0.88:
-        return False, 0.0, 1.0
+        return False, 0.0, 1.0, native_sharpness
 
     dist = np.max(np.abs(arr - med), axis=2)
     bg_frac = float(np.mean(dist <= 10))
     arr_std = float(arr.std())
     ys, xs = np.where(dist > 10)
     if len(xs) == 0 or (bg_frac >= 0.985 and arr_std < 15.0):
-        return False, bg_frac, 0.0
+        return False, bg_frac, 0.0, native_sharpness
     bbox_area_frac = float(((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1)) / (128 * 128))
     is_excessive = bg_frac >= 0.65 and 0.01 <= bbox_area_frac <= 0.36
-    return is_excessive, bg_frac, bbox_area_frac
+    return is_excessive, bg_frac, bbox_area_frac, native_sharpness
+
+
+def _has_excessive_uniform_border(path: Path) -> tuple[bool, float, float]:
+    """Detect images dominated by a uniform blank border/void around a tiny inner region."""
+    is_void, bg_frac, bbox_area, _ = _inspect_image_metrics(path)
+    return is_void, bg_frac, bbox_area
 
 
 @register_stage("s03_quality")
@@ -162,10 +204,10 @@ class QualityStage(Stage):
                 }
 
             try:
-                is_void, bg_frac, bbox_area = await asyncio.to_thread(_has_excessive_uniform_border, img_path)
+                is_void, bg_frac, bbox_area, native_sharpness = await asyncio.to_thread(_inspect_image_metrics, img_path)
             except Exception:
-                is_void, bg_frac, bbox_area = False, 0.0, 1.0
-            if is_void and rec.source_dataset not in ("figma_slides", "crello"):
+                is_void, bg_frac, bbox_area, native_sharpness = False, 0.0, 1.0, 0.0
+            if is_void and rec.source_dataset not in ("figma_slides", "crello", "doclaynet"):
                 return {
                     "id": rec.id,
                     "status": "excluded_low_quality",
@@ -189,9 +231,11 @@ class QualityStage(Stage):
             if quality_out is None:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Quality scoring failed", "exclusion_reason": "inference_failed", "w": w, "h": h}
 
-            if quality_out.aesthetic_score is None or math.isnan(quality_out.aesthetic_score) or math.isinf(quality_out.aesthetic_score):
-                return {"id": rec.id, "status": "excluded_failed", "reason": "Invalid aesthetic score (NaN/Inf)", "exclusion_reason": "inference_failed", "w": w, "h": h}
+            if quality_out.aesthetic_score is None or math.isnan(quality_out.aesthetic_score) or math.isinf(quality_out.aesthetic_score) or (quality_out.confidence is not None and quality_out.confidence <= 0.05):
+                return {"id": rec.id, "status": "excluded_failed", "reason": "Invalid or fallback aesthetic score", "exclusion_reason": "inference_failed", "w": w, "h": h}
 
+            out_dict = quality_out.model_dump()
+            out_dict["native_sharpness"] = native_sharpness
             ds_name = getattr(rec, "source_dataset", None)
             is_software_ui = ds_name in _SOFTWARE_UI_DATASETS
 
@@ -222,7 +266,10 @@ class QualityStage(Stage):
                             return "defect_loading_state"
                     if "crash" in tokens or "not_a_production_ui" in ilow:
                         return "defect_broken_layout"
-                    if "screenshot_artifact" in ilow or "partial_screenshot" in ilow or "partial_view" in ilow:
+                    if "screenshot_artifact" in ilow:
+                        if ds_name != "doclaynet":
+                            return "defect_broken_layout"
+                    if "partial_screenshot" in ilow or "partial_view" in ilow:
                         return "defect_broken_layout"
                     if "license_page" in ilow or "readme_cover" in ilow:
                         if ds_name != "doclaynet":
@@ -234,13 +281,14 @@ class QualityStage(Stage):
                         or "share_sheet" in ilow
                         or "cookie_banner" in ilow
                     ):
-                        # Valid AndroidControl Material screens often show status bars or sample skeleton cards;
+                        # Valid curated UI pillars often show status bars, sample avatars, or card placeholders;
                         # preserve them when the overall screen is complete and aesthetically adequate.
+                        min_tag_score = 0.55 if ds_name == "android_control" else 0.65
                         if (
-                            ds_name == "android_control"
+                            ds_name in _CURATED_MOCKUP_UI_PILLARS
                             and any(tag in ilow for tag in _MOBILE_UI_SYSTEM_TAGS)
                             and quality_out.is_complete_ui is not False
-                            and quality_out.aesthetic_score >= 0.55
+                            and quality_out.aesthetic_score >= min_tag_score
                         ):
                             continue
                         return "defect_broken_layout"
@@ -261,7 +309,7 @@ class QualityStage(Stage):
                     "reason": f"Fatal defect detected in issues: {quality_out.issues}",
                     "exclusion_reason": fatal_defect_reason,
                     "score": quality_out.aesthetic_score,
-                    "out": quality_out.model_dump(),
+                    "out": out_dict,
                     "w": w,
                     "h": h,
                 }
@@ -279,7 +327,7 @@ class QualityStage(Stage):
                     "reason": f"Minimal content / excessive whitespace leak detected (score: {quality_out.aesthetic_score:.2f})",
                     "exclusion_reason": "defect_empty_content",
                     "score": quality_out.aesthetic_score,
-                    "out": quality_out.model_dump(),
+                    "out": out_dict,
                     "w": w,
                     "h": h,
                 }
@@ -292,7 +340,7 @@ class QualityStage(Stage):
                     "reason": f"Excessive uniform border/void (bg_frac={bg_frac:.2f}, content_area={bbox_area:.2f})",
                     "exclusion_reason": "defect_empty_content",
                     "score": quality_out.aesthetic_score,
-                    "out": quality_out.model_dump(),
+                    "out": out_dict,
                     "w": w,
                     "h": h,
                 }
@@ -305,7 +353,7 @@ class QualityStage(Stage):
                     "reason": f"Legacy design era ({quality_out.design_era}) purged to prevent aesthetic decay",
                     "exclusion_reason": "legacy_design_era",
                     "score": quality_out.aesthetic_score,
-                    "out": quality_out.model_dump(),
+                    "out": out_dict,
                     "w": w,
                     "h": h,
                 }
@@ -317,7 +365,7 @@ class QualityStage(Stage):
                     "reason": "Incomplete UI screenshot crop (missing viewport context)",
                     "exclusion_reason": "incomplete_ui_crop",
                     "score": quality_out.aesthetic_score,
-                    "out": quality_out.model_dump(),
+                    "out": out_dict,
                     "w": w,
                     "h": h,
                 }
@@ -330,7 +378,7 @@ class QualityStage(Stage):
                     "reason": "Resolution judged inadequate by VLM quality model",
                     "exclusion_reason": "resolution_inadequate",
                     "score": quality_out.aesthetic_score,
-                    "out": quality_out.model_dump(),
+                    "out": out_dict,
                     "w": w,
                     "h": h,
                 }
@@ -352,7 +400,7 @@ class QualityStage(Stage):
                     "reason": f"Aesthetic score {quality_out.aesthetic_score:.3f} < {effective_threshold}",
                     "exclusion_reason": "below_aesthetic_threshold",
                     "score": quality_out.aesthetic_score,
-                    "out": quality_out.model_dump(),
+                    "out": out_dict,
                     "w": w,
                     "h": h,
                 }
@@ -361,7 +409,7 @@ class QualityStage(Stage):
                     "id": rec.id,
                     "status": "quality_scored",
                     "score": quality_out.aesthetic_score,
-                    "out": quality_out.model_dump(),
+                    "out": out_dict,
                     "w": w,
                     "h": h,
                 }

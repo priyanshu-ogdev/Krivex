@@ -45,7 +45,7 @@ class ImagePayloadCache:
         self._lock = threading.Lock()
         self._cache: OrderedDict[str, tuple[int, int, str, str]] = OrderedDict()
 
-    def get_or_encode(self, image_path: Path, *, max_dimension: int = 512) -> tuple[str, str]:
+    def get_or_encode(self, image_path: Path, *, max_dimension: int = 768) -> tuple[str, str]:
         path_str = str(image_path)
         cache_key = f"{path_str}::{max_dimension}"
         try:
@@ -74,7 +74,7 @@ class ImagePayloadCache:
         return mime, b64_str
 
     @staticmethod
-    def _encode_file(image_path: Path, max_dimension: int = 512) -> tuple[str, str]:
+    def _encode_file(image_path: Path, max_dimension: int = 768) -> tuple[str, str]:
         suffix = image_path.suffix.lower()
         file_size = 0
         try:

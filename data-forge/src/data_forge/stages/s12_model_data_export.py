@@ -377,11 +377,18 @@ class ModelDataExportStage(Stage):
                 weight = 1
             weight = max(1, weight)
 
-            # Apply export_sample_cap: rank by aesthetic_score DESC
+            # Apply export_sample_cap: rank by aesthetic_score DESC, breaking ties with native_sharpness DESC
             if cap and len(ds_recs) > cap:
                 ds_recs = sorted(
                     ds_recs,
-                    key=lambda r: float(r.aesthetic_score or 0.0),
+                    key=lambda r: (
+                        float(r.aesthetic_score or 0.0),
+                        float(
+                            (getattr(r, "quality_output", None) or {}).get("native_sharpness", 0.0)
+                            if isinstance(getattr(r, "quality_output", None), dict)
+                            else 0.0
+                        ),
+                    ),
                     reverse=True,
                 )[:cap]
 

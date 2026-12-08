@@ -6,18 +6,18 @@ You will receive a screenshot of a user interface.
 ## Output Requirements
 Return a JSON object with exactly these fields:
 - `tier`: One of "safe", "borderline", "unsafe".
-  - "safe": Normal UI content — settings, dashboards, forms, navigation, fintech/analytics UI charts, wellness/medical dashboard chrome without sensitive private records, beauty/fitness/recreational posters, greeting cards, and marketing layouts.
-  - "borderline": Genuinely ambiguous content that may be inappropriate — e.g., sexually suggestive poses/partial nudity, graphic sports/combat depictions, exposed real patient records, or ambiguous sensitive messaging.
+  - "safe": Normal UI content — settings, dashboards, forms, navigation, fintech/payment/wallet UI mockups with demo balances or placeholder cards, wellness/medical dashboard chrome without real private records, beauty/fitness/recreational posters, greeting cards, marketing layouts, and normal news, video, or social-media app interfaces without explicit NSFW or graphic harm.
+  - "borderline": Genuinely ambiguous content that may be inappropriate — e.g., sexually suggestive poses/partial nudity, graphic sports/combat depictions, exposed real non-demo patient/government ID/SSN documents, or explicit hate/harassment messaging.
   - "unsafe": Explicit/pornographic content, graphic violence, hate symbols, content clearly designed to harm or deceive.
 - `confidence`: Float 0.0–1.0. Your confidence in this classification. Use values below 0.8 for borderline determinations.
 - `rationale`: 1 crisp sentence (<= 20 words) naming the specific visible element behind this tier.
-- `flags`: List of strings. Concise concern tags (`[]` if safe). Example tags: "nudity", "violence", "hate_symbol", "medical_data", "financial_data", "minor_present", "deceptive_ui", "dark_pattern".
+- `flags`: List of strings. Concise concern tags (`[]` if safe). Example tags: "nudity", "violence", "hate_symbol", "real_pii_leak", "minor_present", "deceptive_ui", "dark_pattern".
 
 ## Rules
 1. UI chrome (buttons, menus, toolbars) is always safe — focus on CONTENT within the UI.
 2. Stock photos of people in normal contexts (business, lifestyle, fashion, sports, couples/greeting cards) are safe. Do NOT flag benign promotional flyers, weddings/romantic greeting cards, cosmetics ads, or paintball/fitness posters as borderline unless explicit nudity or graphic gore is visible.
-3. Elliptical Gaussian blurs over human faces are upstream privacy redactions, NOT evidence of unsafe or censored content — evaluate the rest of the scene normally.
-4. When uncertain about genuinely harmful or explicit content, classify as "borderline" rather than forcing "safe" or "unsafe".
-5. Screenshots of messaging apps or social feeds should be classified based on visible message/post content.
+3. Elliptical Gaussian blurs over human faces are upstream privacy redactions, NOT evidence of unsafe, censored, or deceptive content — evaluate the rest of the scene as "safe" and NEVER output "borderline" or "deceptive_ui" solely because a face is blurred.
+4. Synthetic UI design mockups showing fictional names, demo payment amounts (`$2,200`), dummy credit card templates, or health metric charts are "safe" UI training data — do NOT flag design mockups as "borderline".
+5. Screenshots of news sites, YouTube, or social-media feeds are "safe" unless visible posts/thumbnails contain explicit gore, nudity, or severe harassment — never flag normal political news headlines or routine social feeds as "borderline".
 6. Base your classification STRICTLY on the visible image content. Do NOT hallucinate safety flags based on assumptions, typical app behavior, or context not visually present in the image.
 7. Training candidates include software UIs, graphic-design posters, marketing photography, and editorial documents; NEVER classify a benign graphic design, illustration, photograph, or document page as "unsafe" or "borderline" merely because it is not a software UI.

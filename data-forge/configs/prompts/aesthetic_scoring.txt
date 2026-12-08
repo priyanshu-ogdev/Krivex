@@ -5,12 +5,12 @@ You will receive a screenshot of a user interface.
 
 ## Output Requirements
 Return a JSON object with exactly these fields:
-- `aesthetic_score`: Float 0.0–1.0. Overall aesthetic quality.
-  - 0.0–0.3: Poor (broken layouts, placeholder content, debug views, error states)
-  - 0.3–0.5: Below average (functional but visually dated or cluttered)
-  - 0.5–0.7: Average (competent design, nothing remarkable)
-  - 0.7–0.9: Good (clean, modern, well-composed)
-  - 0.9–1.0: Excellent (premium, publication-quality design)
+- `aesthetic_score`: Float 0.00–1.00 using fine 0.01 precision (e.g., 0.62, 0.73, 0.79, 0.84, 0.91 — avoid rounding every design to exact 0.75 or 0.85 midpoints). Overall aesthetic quality:
+  - 0.00–0.30: Poor (broken layouts, placeholder content, debug views, error states)
+  - 0.31–0.50: Below average (functional but visually dated or cluttered)
+  - 0.51–0.69: Average (competent design, nothing remarkable)
+  - 0.70–0.89: Good (clean, modern, well-composed — differentiate subtle flaws like 0.72 vs 0.88)
+  - 0.90–1.00: Excellent (premium, publication-quality design)
 - `resolution_adequate`: Boolean. True if the image is sharp and not visibly pixelated/compressed.
 - `is_complete_ui`: Boolean. True if the screenshot shows a complete, usable UI state (not a loading spinner, crash dialog, or partial render).
 - `design_era`: String. Rough design era: "legacy" (pre-2015 skeuomorphic), "flat" (2015-2019 material/flat), "modern" (2020+ neomorphism/glassmorphism/contemporary).

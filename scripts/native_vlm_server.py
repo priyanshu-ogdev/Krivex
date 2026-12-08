@@ -515,8 +515,8 @@ _TASK_PREFIXES: dict[str, str] = {
 }
 
 _TASK_TARGET_RES: dict[str, float] = {
-    "safety": 512.0,
-    "quality": 512.0,
+    "safety": 768.0,
+    "quality": 768.0,
     "license": 512.0,
     "caption": 768.0,
     "structure": 896.0,
@@ -527,8 +527,8 @@ _TASK_TARGET_RES: dict[str, float] = {
 }
 
 _TASK_MAX_TOKENS: dict[str, int] = {
-    "safety": 120,
-    "quality": 112,
+    "safety": 144,
+    "quality": 144,
     "license": 512,
     "caption": 512,
     "audit_caption": 512,
@@ -780,12 +780,14 @@ def _infer_prepared_part(prepared: tuple[list[InferenceRequest], list[str], list
 
         def _format_dict(d: dict) -> str:
             if is_quality:
-                d.setdefault("aesthetic_score", 0.75)
+                if "aesthetic_score" not in d or d.get("aesthetic_score") is None:
+                    d["aesthetic_score"] = 0.0
+                    d["confidence"] = 0.0
                 d.setdefault("resolution_adequate", True)
                 d.setdefault("is_complete_ui", True)
                 d.setdefault("design_era", "modern")
                 d.setdefault("issues", [])
-                d.setdefault("confidence", 0.95)
+                d.setdefault("confidence", 0.90)
             elif is_safety:
                 d.setdefault("tier", "borderline")
                 d.setdefault("confidence", 0.5)
@@ -984,12 +986,14 @@ def _infer_prepared_part(prepared: tuple[list[InferenceRequest], list[str], list
                         candidate = json.dumps({"items": parsed_c})
                 elif isinstance(parsed_c, dict):
                     if is_quality:
-                        parsed_c.setdefault("aesthetic_score", 0.75)
+                        if "aesthetic_score" not in parsed_c or parsed_c.get("aesthetic_score") is None:
+                            parsed_c["aesthetic_score"] = 0.0
+                            parsed_c["confidence"] = 0.0
                         parsed_c.setdefault("resolution_adequate", True)
                         parsed_c.setdefault("is_complete_ui", True)
                         parsed_c.setdefault("design_era", "modern")
                         parsed_c.setdefault("issues", [])
-                        parsed_c.setdefault("confidence", 0.95)
+                        parsed_c.setdefault("confidence", 0.90)
                         candidate = json.dumps(parsed_c)
                     elif is_safety:
                         parsed_c.setdefault("tier", "borderline")

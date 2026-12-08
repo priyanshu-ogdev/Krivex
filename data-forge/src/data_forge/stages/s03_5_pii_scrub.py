@@ -130,7 +130,16 @@ class PIIScrubStage(Stage):
                     exif_orientation = source_image.getexif().get(274, 1)
                     transposed = ImageOps.exif_transpose(source_image)
                     exif_rotated = exif_orientation not in (None, 1)
-                    img = transposed.convert("RGB")
+                    if transposed.mode in ("RGBA", "LA") or (transposed.mode == "P" and "transparency" in transposed.info):
+                        rgba = transposed.convert("RGBA")
+                        white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                        comp = Image.alpha_composite(white_bg, rgba)
+                        img = comp.convert("RGB")
+                        rgba.close()
+                        white_bg.close()
+                        comp.close()
+                    else:
+                        img = transposed.convert("RGB")
                 detector = _get_detector()
                 if detector is None:
                     raise RuntimeError("Face detector failed to initialize in worker")

@@ -162,6 +162,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Halt cleanly right after Stage 2 expansion/repair without launching Phase 2 VLM stages.",
     )
+    parser.add_argument(
+        "--rescue-false-borderline",
+        action="store_true",
+        help="Re-queue false borderline safety flags (demo financial/medical/social UI mockups & blurred-face warnings) plus doclaynet/figma2code false exclusions.",
+    )
     return parser.parse_args()
 
 
@@ -249,6 +254,78 @@ def _rescue_curated_ui_exclusions(manifest: Manifest) -> dict[str, int]:
     ).rowcount
     manifest._conn.commit()
     return {"figma2code_rescued": res_figma, "android_control_rescued": res_android}
+
+
+def _rescue_false_borderline_and_docs(manifest: Manifest) -> dict[str, int]:
+    """Re-queue false borderline safety triggers, figma2code placeholder/overlay mockups, and doclaynet void/artifact false positives."""
+    cur = manifest._conn.cursor()
+    res_fig_tags = cur.execute(
+        """
+        UPDATE records
+        SET status = 'deduped',
+            exclusion_reason = NULL,
+            aesthetic_score = NULL,
+            quality_output_json = NULL,
+            safety_tier = NULL,
+            safety_output_json = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+        WHERE source_dataset IN ('figma2code', 'ui2app')
+          AND status = 'excluded_low_quality'
+          AND exclusion_reason = 'defect_broken_layout'
+          AND COALESCE(aesthetic_score, 0.0) >= 0.65
+          AND COALESCE(quality_output_json, '') NOT LIKE '%"is_complete_ui": false%'
+          AND COALESCE(quality_output_json, '') NOT LIKE '%"is_complete_ui":false%'
+          AND (
+            LOWER(COALESCE(quality_output_json, '')) LIKE '%placeholder_content%'
+            OR LOWER(COALESCE(quality_output_json, '')) LIKE '%unloaded_hero%'
+            OR LOWER(COALESCE(quality_output_json, '')) LIKE '%system_overlay%'
+          )
+        """
+    ).rowcount
+    res_doc = cur.execute(
+        """
+        UPDATE records
+        SET status = 'deduped',
+            exclusion_reason = NULL,
+            aesthetic_score = NULL,
+            quality_output_json = NULL,
+            safety_tier = NULL,
+            safety_output_json = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+        WHERE source_dataset = 'doclaynet'
+          AND status = 'excluded_low_quality'
+          AND (
+            (exclusion_reason = 'defect_empty_content' AND aesthetic_score IS NULL)
+            OR (exclusion_reason = 'defect_broken_layout' AND LOWER(COALESCE(quality_output_json, '')) LIKE '%screenshot_artifact%')
+          )
+        """
+    ).rowcount
+    res_s4_border = cur.execute(
+        """
+        UPDATE records
+        SET status = 'pii_scrubbed',
+            safety_tier = NULL,
+            safety_output_json = NULL,
+            exclusion_reason = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+        WHERE status = 'safety_classified'
+          AND safety_tier = 'borderline'
+          AND (
+            LOWER(COALESCE(safety_output_json, '')) LIKE '%"financial_data"%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%"medical_data"%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%"social_media%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%"political_content"%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%blurred face%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%face is blurred%'
+          )
+        """
+    ).rowcount
+    manifest._conn.commit()
+    return {
+        "figma_ui2app_mockups_rescued": res_fig_tags,
+        "doclaynet_rescued": res_doc,
+        "false_borderline_requeued": res_s4_border,
+    }
 
 
 async def _expand_local_windows_desktop(cfg: Any, manifest: Manifest, *, run_dedup: bool = True) -> dict[str, int]:
@@ -445,6 +522,9 @@ async def _async_main(args: argparse.Namespace) -> None:
         if args.rescue_curated_ui:
             curated_summary = _rescue_curated_ui_exclusions(manifest)
             print("RESCUE_CURATED_UI_SUMMARY:", json.dumps(curated_summary), flush=True)
+        if args.rescue_false_borderline:
+            fb_summary = _rescue_false_borderline_and_docs(manifest)
+            print("RESCUE_FALSE_BORDERLINE_SUMMARY:", json.dumps(fb_summary), flush=True)
         if args.expand_windows_desktop:
             win_summary = await _expand_local_windows_desktop(cfg, manifest, run_dedup=not args.repair_stage2)
             print("EXPAND_WINDOWS_SUMMARY:", json.dumps(win_summary), flush=True)
