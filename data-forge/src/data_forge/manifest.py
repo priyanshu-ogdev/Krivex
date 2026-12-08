@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import uuid
 from collections.abc import Generator, Iterator
@@ -240,14 +241,23 @@ def _json_loads(s: str | None) -> Any:
 
 
 
+def _norm_manifest_path(val: str | None) -> str | None:
+    if os.name != "nt" and isinstance(val, str) and "\\" in val:
+        return val.replace("\\", "/")
+    return val
+
+
 def _row_to_record(row: sqlite3.Row) -> ManifestRecord:
+    raw_enc = _json_loads(row["encoding_paths_json"])
+    if os.name != "nt" and isinstance(raw_enc, dict):
+        raw_enc = {k: (_norm_manifest_path(v) if isinstance(v, str) else v) for k, v in raw_enc.items()}
     return ManifestRecord(
         id=row["id"],
         source_dataset=row["source_dataset"],
         source_file=row["source_file"],
         status=row["status"],
-        image_path=row["image_path"],
-        scrubbed_image_path=row["scrubbed_image_path"],
+        image_path=_norm_manifest_path(row["image_path"]),
+        scrubbed_image_path=_norm_manifest_path(row["scrubbed_image_path"]),
         content_hash_sha256=row["content_hash_sha256"],
         perceptual_hash=row["perceptual_hash"],
         image_width=row["image_width"],
@@ -277,7 +287,7 @@ def _row_to_record(row: sqlite3.Row) -> ManifestRecord:
         structure_output=_json_loads(row["structure_output_json"]),
         domain=row["domain"],
         shard_id=row["shard_id"],
-        encoding_paths=_json_loads(row["encoding_paths_json"]),
+        encoding_paths=raw_enc,
         audit_output=_json_loads(row["audit_output_json"]),
         critique_output=_json_loads(row["critique_output_json"]),
         exclusion_reason=row["exclusion_reason"],

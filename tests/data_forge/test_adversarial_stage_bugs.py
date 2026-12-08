@@ -1197,6 +1197,26 @@ async def test_stage3_4_hardening_fail_closed_alpha_white_sharpness_and_figma_ta
         assert saved.getpixel((10, 10))[:3] == (255, 255, 255)
 
 
+def test_manifest_and_path_safety_normalize_windows_backslashes_on_posix(tmp_path: Path) -> None:
+    """Windows-created manifest rows with backslashes resolve cleanly under POSIX/WSL2."""
+    from unittest.mock import patch
+    from pathlib import PurePosixPath
+    from data_forge.manifest import _norm_manifest_path
+    from data_forge.utils.path_safety import resolve_data_path
+
+    with patch("data_forge.manifest.os.name", "posix"):
+        assert _norm_manifest_path(r"raw\seeclick_web\sample.png") == "raw/seeclick_web/sample.png"
+        assert PurePosixPath(_norm_manifest_path(r"scrubbed\crello\id.png")).parts == ("scrubbed", "crello", "id.png")
+
+    sub = tmp_path / "raw" / "crello"
+    sub.mkdir(parents=True, exist_ok=True)
+    target = sub / "item.png"
+    target.write_bytes(b"png")
+    resolved = resolve_data_path(tmp_path, r"raw\crello\item.png")
+    assert resolved == target.resolve()
+
+
+
 
 
 
