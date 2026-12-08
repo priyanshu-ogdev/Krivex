@@ -68,6 +68,7 @@ from typing import Any, ClassVar
 from PIL import Image, UnidentifiedImageError
 
 from data_forge.config import DatasetSpec, PipelineConfig
+from data_forge.inference.client import get_global_image_cache
 from data_forge.inference.tier1 import Tier1Engine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
@@ -203,9 +204,9 @@ class PreferencePairsStage(Stage):
                                     return p_hash, "already_duplicate", meta_path, meta, False, 0, None, None, None, None
                                 seen_pair_hashes.add(p_hash)
                         return p_hash, "already_kept", meta_path, meta, False, 0, None, None, None, None
-                    if existing_rej == "unsafe":
+                    if existing_rej in ("unsafe", "eval_overlap"):
                         return None, "already_unsafe", meta_path, meta, False, 0, None, None, None, None
-                    if existing_rej in ("self_duplicate", "cross_duplicate"):
+                    if existing_rej in ("self_duplicate", "cross_duplicate", "semantic_duplicate", "degenerate_near_identical"):
                         return None, "already_duplicate", meta_path, meta, False, 0, None, None, None, None
 
                 image_names = (meta.get("image_a"), meta.get("image_b"))
@@ -283,6 +284,22 @@ class PreferencePairsStage(Stage):
                         hash_b = hashlib.sha256(img_b.tobytes()).hexdigest()
                     faces_blurred = len(det_a) + len(det_b)
 
+                # Pre-populate the shared in-memory JPEG cache from the already-decoded RGB PIL
+                # buffers so Tier-1 safety and Stage 1.7 OCR avoid re-opening 9p files / sending huge PNGs.
+                if hasattr(img_a, "size") and hasattr(img_b, "size"):
+                    img_cache = get_global_image_cache()
+                    for img_obj, img_path in ((img_a, img_a_path), (img_b, img_b_path)):
+                        try:
+                            mime, b64 = img_cache.encode_pil_rgb(img_obj, max_dimension=768)
+                            img_cache.put_if_absent(
+                                img_path,
+                                max_dimension=768,
+                                mime=mime,
+                                b64_str=b64,
+                            )
+                        except Exception:
+                            pass
+
                 return pair_hash, "ok", meta_path, meta, (already_blurred or mod_a or mod_b), faces_blurred, img_a_path, img_b_path, hash_a, hash_b
             except Exception as e:
                 return None, "error", meta_path, str(e), None, None, None, None, None, None
@@ -294,43 +311,32 @@ class PreferencePairsStage(Stage):
         ) -> None:
             if not unique_items:
                 return
-            vlm_chunk_size = 64
-            chunks = [
-                unique_items[i : i + vlm_chunk_size]
-                for i in range(0, len(unique_items), vlm_chunk_size)
-            ]
-            # Keep up to 4 concurrent 64-image requests queued (256 slots = vllm_server.max_num_seqs)
-            sem = asyncio.Semaphore(4)
+            # Submit all unique images in the wave in a single batch so InferenceClient's
+            # dynamic worker pool saturates all vLLM continuous-batching slots without wave barriers.
+            paths = [p for _, p in unique_items]
+            try:
+                res_list = await tier1.batch_classify_safety(
+                    paths,
+                    prompt_key=prompt_key,
+                    max_tokens=safety_max_tokens,
+                )
+            except TypeError:
+                res_list = await tier1.batch_classify_safety(paths)
+            except Exception:
+                res_list = []
 
-            async def _run_sub(sub: list[tuple[str, Path]]) -> None:
-                async with sem:
-                    paths = [p for _, p in sub]
-                    try:
-                        res_list = await tier1.batch_classify_safety(
-                            paths,
-                            prompt_key=prompt_key,
-                            max_tokens=safety_max_tokens,
-                        )
-                    except TypeError:
-                        # Back-compat for mocks with legacy 1-arg signature
-                        res_list = await tier1.batch_classify_safety(paths)
-                    except Exception:
-                        res_list = []
-
-                    if len(res_list) == len(sub):
-                        for (sha, _), res_val in zip(sub, res_list):
-                            safety_cache[f"{safety_prompt_sigs.get(prompt_key, prompt_key)}:{sha}"] = res_val
-                    else:
-                        for sha, p in sub:
-                            try:
-                                single = await tier1.batch_classify_safety([p])
-                                safety_cache[f"{safety_prompt_sigs.get(prompt_key, prompt_key)}:{sha}"] = single[0] if single else None
-                            except Exception:
-                                safety_cache[f"{safety_prompt_sigs.get(prompt_key, prompt_key)}:{sha}"] = None
-
-            await asyncio.gather(*(_run_sub(c) for c in chunks))
-            # Persist newly resolved non-None safety verdicts across restarts
             psig = safety_prompt_sigs.get(prompt_key, prompt_key)
+            if len(res_list) == len(unique_items):
+                for (sha, _), res_val in zip(unique_items, res_list):
+                    safety_cache[f"{psig}:{sha}"] = res_val
+            else:
+                for sha, p in unique_items:
+                    try:
+                        single = await tier1.batch_classify_safety([p])
+                        safety_cache[f"{psig}:{sha}"] = single[0] if single else None
+                    except Exception:
+                        safety_cache[f"{psig}:{sha}"] = None
+
             to_persist = []
             for sha, _ in unique_items:
                 ckey = f"{psig}:{sha}"
@@ -344,12 +350,14 @@ class PreferencePairsStage(Stage):
                         cf.write("\n".join(lines) + "\n")
                 await asyncio.get_running_loop().run_in_executor(executor, _write_safety_cache)
 
+        pending_write_future: Any = None
+
         async def _flush_prep_batch(
             prep_results: list[tuple[Any, ...]],
             prompt_key: str,
             safety_max_tokens: int,
         ) -> None:
-            nonlocal kept, dropped_duplicate, dropped_corrupt, dropped_unsafe, flagged_borderline, total_faces_blurred
+            nonlocal kept, dropped_duplicate, dropped_corrupt, dropped_unsafe, flagged_borderline, total_faces_blurred, pending_write_future
 
             ready_pairs: list[tuple[Any, ...]] = []
             unique_needed: dict[str, Path] = {}
@@ -450,7 +458,9 @@ class PreferencePairsStage(Stage):
 
             if json_writes:
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(
+                if pending_write_future is not None:
+                    await pending_write_future
+                pending_write_future = loop.run_in_executor(
                     executor,
                     lambda items: [_write_json_file(p, d) for p, d in items],
                     json_writes,
@@ -513,6 +523,8 @@ class PreferencePairsStage(Stage):
                         )
 
         finally:
+            if pending_write_future is not None:
+                await pending_write_future
             executor.shutdown(wait=True)
             for detector in worker_detectors:
                 detector.close()

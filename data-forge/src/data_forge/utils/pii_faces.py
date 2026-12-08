@@ -93,18 +93,18 @@ def _is_plausible_face_box(bw: int, bh: int) -> bool:
 
 
 def blur_faces(image: Any, face_detector: Any, blur_kernel_size: int = 99) -> tuple[Any, bool, list[str]]:
-    """Blur any detected faces in a PIL Image in place (returns a copy).
+    """Blur any detected faces in a PIL Image (lazily copying only if a face is blurred).
 
-    Returns (possibly-modified image, whether anything was blurred, list of
+    Returns (image_or_blurred_copy, whether anything was blurred, list of
     detection descriptors for the manifest's `pii_detections` field).
     """
-    img = image.copy()
-    img_array = np.array(img)
+    if face_detector is None:
+        return image, False, []
+
     detections: list[str] = []
     modified = False
-
-    if face_detector is None:
-        return img, modified, detections
+    img: Any = None
+    img_array = np.asarray(image)
 
     # Modern MediaPipe 1.x Tasks FaceDetector
     if hasattr(face_detector, "detect"):
@@ -113,7 +113,7 @@ def blur_faces(image: Any, face_detector: Any, blur_kernel_size: int = 99) -> tu
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(img_array))
         results = face_detector.detect(mp_image)
         if not results.detections:
-            return img, modified, detections
+            return image, False, detections
 
         h_img, w_img = img_array.shape[:2]
         for detection in results.detections:
@@ -136,21 +136,23 @@ def blur_faces(image: Any, face_detector: Any, blur_kernel_size: int = 99) -> tu
             if x2 <= x1 or y2 <= y1 or not _is_plausible_face_box(x2 - x1, y2 - y1):
                 continue
 
+            if img is None:
+                img = image.copy()
             _apply_feathered_face_blur(img, x1, y1, x2, y2, blur_kernel_size)
             modified = True
             detections.append(f"face_detected_at_{x1}_{y1}")
 
-        return img, modified, detections
+        return (img if img is not None else image), modified, detections
 
     # Legacy MediaPipe solutions FaceDetection
     if hasattr(face_detector, "process"):
         mp_results = face_detector.process(img_array)
         if not mp_results.detections:
-            return img, modified, detections
+            return image, False, detections
 
+        h_img, w_img = img_array.shape[:2]
         for detection in mp_results.detections:
             bbox = detection.location_data.relative_bounding_box
-            h_img, w_img = img_array.shape[:2]
             x1 = max(0, int(bbox.xmin * w_img))
             y1 = max(0, int(bbox.ymin * h_img))
             x2 = min(w_img, int((bbox.xmin + bbox.width) * w_img))
@@ -158,10 +160,12 @@ def blur_faces(image: Any, face_detector: Any, blur_kernel_size: int = 99) -> tu
             if x2 <= x1 or y2 <= y1 or not _is_plausible_face_box(x2 - x1, y2 - y1):
                 continue
 
+            if img is None:
+                img = image.copy()
             _apply_feathered_face_blur(img, x1, y1, x2, y2, blur_kernel_size)
             modified = True
             detections.append(f"face_detected_at_{x1}_{y1}")
 
-        return img, modified, detections
+        return (img if img is not None else image), modified, detections
 
-    return img, modified, detections
+    return image, False, detections
