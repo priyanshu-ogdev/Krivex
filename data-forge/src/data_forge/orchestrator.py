@@ -165,7 +165,7 @@ class Orchestrator:
 
     def _get_stage(self, stage_name: str) -> Any:
         """Lazy-load a stage class instance."""
-        if not _STAGE_REGISTRY:
+        if stage_name not in _STAGE_REGISTRY:
             from data_forge.stages import register_all_stages
 
             register_all_stages()

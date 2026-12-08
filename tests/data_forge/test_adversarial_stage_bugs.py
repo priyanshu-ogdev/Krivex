@@ -600,6 +600,25 @@ def test_native_vlm_server_classifies_all_prompt_templates_without_collisions():
         assert mod._TASK_PREFIXES[got_task] == exp_prefix
 
 
+def test_orchestrator_registers_all_stages_when_one_stage_preimported(config, manifest):
+    """_get_stage must register remaining stages even when _STAGE_REGISTRY is partially populated."""
+    from data_forge.orchestrator import Orchestrator, _STAGE_REGISTRY
+    from data_forge.stages.s01_6_preference_pairs import PreferencePairsStage
+
+    saved = dict(_STAGE_REGISTRY)
+    try:
+        _STAGE_REGISTRY.clear()
+        _STAGE_REGISTRY["s01_6_preference_pairs"] = PreferencePairsStage
+        orch = Orchestrator(config, manifest)
+        s03 = orch._get_stage("s03_quality")
+        assert s03.name == "s03_quality"
+        assert "s12_model_data_export" in _STAGE_REGISTRY
+    finally:
+        _STAGE_REGISTRY.clear()
+        _STAGE_REGISTRY.update(saved)
+
+
+
 
 
 

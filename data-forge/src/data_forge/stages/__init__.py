@@ -43,14 +43,23 @@ def register_all_stages() -> dict[str, Any]:
 
     Returns a dictionary of registered stage names to their classes.
     """
+    from data_forge.orchestrator import _STAGE_REGISTRY, get_registered_stages
+
     for mod_name in STAGE_MODULES:
         full_name = f"data_forge.stages.{mod_name}"
         try:
-            importlib.import_module(full_name)
+            mod = importlib.import_module(full_name)
+            for attr in vars(mod).values():
+                if (
+                    isinstance(attr, type)
+                    and issubclass(attr, Stage)
+                    and attr is not Stage
+                    and getattr(attr, "name", "")
+                    and attr.name not in _STAGE_REGISTRY
+                ):
+                    _STAGE_REGISTRY[attr.name] = attr
         except Exception as e:
             log.warning("could_not_load_stage: module=%s, error=%s", full_name, e)
-
-    from data_forge.orchestrator import get_registered_stages
 
     return get_registered_stages()
 
