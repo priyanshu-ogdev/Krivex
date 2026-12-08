@@ -870,6 +870,15 @@ async def test_dora_pillar_balance_figma_ar_android_tags_and_exif_dims(tmp_path:
     )
     assert prod_cfg.datasets["doclaynet"].resample_weight == 1
     assert prod_cfg.datasets["doclaynet"].export_sample_cap == 2500
+    assert prod_cfg.datasets["crello"].export_sample_cap == 5000
+    assert prod_cfg.datasets["android_control"].export_sample_cap == 6500
+    assert prod_cfg.datasets["seeclick_web"].export_sample_cap == 5000
+    assert prod_cfg.datasets["figma2code"].resample_weight == 4
+    assert prod_cfg.datasets["ui2app"].resample_weight == 4
+    assert prod_cfg.datasets["figma_slides"].resample_weight == 5
+    assert prod_cfg.datasets["omniact"].resample_weight == 5
+    assert prod_cfg.datasets["os_atlas_desktop"].resample_weight == 4
+    assert prod_cfg.datasets["os_atlas_desktop_windows"].resample_weight == 3
     assert prod_cfg.datasets["os_atlas_desktop_windows"].fetch_config["sample_size"] == 11769
     for st_name in ("s05_recaption", "s05_ocr_enrichment", "s06_structure"):
         assert prod_cfg.get_stage(st_name).get("batch_size") == 320
