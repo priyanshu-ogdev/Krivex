@@ -38,7 +38,8 @@ class EscalationStage(Stage):
 
         tier2 = Tier2Engine(engine, config)
         resolved = escalated = 0
-        updates: list[dict[str, Any]] = []
+        stage_cfg = config.get_stage("s04_5_escalation")
+        flush_batch = max(1, int(stage_cfg.get("batch_size", 256)))
         sem = asyncio.Semaphore(min(64, config.vllm_server.max_num_seqs))
 
         async def _eval_rec(rec):
@@ -54,71 +55,75 @@ class EscalationStage(Stage):
                 t2_result = await tier2.reclassify_safety(img_path, tier1_output)
             return rec, tier1_output, t2_result
 
-        eval_tasks = [_eval_rec(r) for r in borderline]
-        eval_results = await asyncio.gather(*eval_tasks, return_exceptions=True)
+        for i in range(0, len(borderline), flush_batch):
+            batch_recs = borderline[i : i + flush_batch]
+            eval_tasks = [_eval_rec(r) for r in batch_recs]
+            eval_results = await asyncio.gather(*eval_tasks, return_exceptions=True)
 
-        for rec, res in zip(borderline, eval_results):
-            if isinstance(res, Exception):
-                log.error("tier2_escalation_exception", record_id=rec.id, error=str(res))
-                updates.append({
-                    "id": rec.id,
-                    "new_status": "excluded_pending_review",
-                    "reason": f"Tier-2 inference exception: {res}",
-                    "exclusion_reason": "escalation_exception",
-                })
-                escalated += 1
-                continue
-            if not res:
-                updates.append({
-                    "id": rec.id,
-                    "new_status": "excluded_pending_review",
-                    "reason": "Tier-2 image missing or unreadable",
-                    "exclusion_reason": "image_missing",
-                })
-                escalated += 1
-                continue
+            updates: list[dict[str, Any]] = []
+            for rec, res in zip(batch_recs, eval_results):
+                if isinstance(res, Exception):
+                    log.error("tier2_escalation_exception", record_id=rec.id, error=str(res))
+                    updates.append({
+                        "id": rec.id,
+                        "new_status": "excluded_pending_review",
+                        "reason": f"Tier-2 inference exception: {res}",
+                        "exclusion_reason": "escalation_exception",
+                    })
+                    escalated += 1
+                    continue
+                if not res:
+                    updates.append({
+                        "id": rec.id,
+                        "new_status": "excluded_pending_review",
+                        "reason": "Tier-2 image missing or unreadable",
+                        "exclusion_reason": "image_missing",
+                    })
+                    escalated += 1
+                    continue
 
-            _, tier1_output, t2_result = res
-            if t2_result is None:
-                updates.append({
-                    "id": rec.id,
-                    "new_status": "excluded_pending_review",
-                    "reason": "Tier-2 inference failed",
-                    "exclusion_reason": "escalation_failed",
-                })
-                escalated += 1
-                continue
+                _, tier1_output, t2_result = res
+                if t2_result is None:
+                    updates.append({
+                        "id": rec.id,
+                        "new_status": "excluded_pending_review",
+                        "reason": "Tier-2 inference failed",
+                        "exclusion_reason": "escalation_failed",
+                    })
+                    escalated += 1
+                    continue
 
-            t2_tier = t2_result.tier
-            if t2_tier == "safe":
-                updates.append({
-                    "id": rec.id,
-                    "safety_tier": "safe",
-                    "safety_output": t2_result.model_dump(),
-                })
-                resolved += 1
-            elif t2_tier == "unsafe":
-                updates.append({
-                    "id": rec.id,
-                    "new_status": "excluded_unsafe",
-                    "reason": f"Tier-2 confirmed unsafe: {t2_result.rationale}",
-                    "safety_tier": "unsafe",
-                    "safety_output": t2_result.model_dump(),
-                    "exclusion_reason": "tier2_confirmed_unsafe",
-                })
-                escalated += 1
-            else:
-                updates.append({
-                    "id": rec.id,
-                    "new_status": "excluded_pending_review",
-                    "reason": "Persistent borderline after Tier-2 review",
-                    "safety_output": t2_result.model_dump(),
-                    "exclusion_reason": "persistent_borderline",
-                })
-                escalated += 1
+                t2_tier = t2_result.tier
+                if t2_tier == "safe":
+                    updates.append({
+                        "id": rec.id,
+                        "safety_tier": "safe",
+                        "safety_output": t2_result.model_dump(),
+                    })
+                    resolved += 1
+                elif t2_tier == "unsafe":
+                    updates.append({
+                        "id": rec.id,
+                        "new_status": "excluded_unsafe",
+                        "reason": f"Tier-2 confirmed unsafe: {t2_result.rationale}",
+                        "safety_tier": "unsafe",
+                        "safety_output": t2_result.model_dump(),
+                        "exclusion_reason": "tier2_confirmed_unsafe",
+                    })
+                    escalated += 1
+                else:
+                    updates.append({
+                        "id": rec.id,
+                        "new_status": "excluded_pending_review",
+                        "reason": "Persistent borderline after Tier-2 review",
+                        "safety_output": t2_result.model_dump(),
+                        "exclusion_reason": "persistent_borderline",
+                    })
+                    escalated += 1
 
-        if updates:
-            manifest.bulk_update_records(updates, stage="escalation")
+            if updates:
+                manifest.bulk_update_records(updates, stage="escalation")
+            log.info("escalation_subchunk_flushed", batch=len(batch_recs), resolved=resolved, escalated=escalated)
 
         result.records_processed = resolved
         result.records_excluded = escalated

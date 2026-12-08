@@ -49,6 +49,28 @@ class PIIScrubStage(Stage):
         if not records:
             return result
 
+        pending_records = []
+        skipped_already_scrubbed = 0
+        for rec in records:
+            if (
+                rec.status == "pii_scrubbed"
+                and getattr(rec, "pii_scrubbed", False) is True
+                and rec.scrubbed_image_path
+            ):
+                try:
+                    if resolve_data_path(config.data_root, rec.scrubbed_image_path).is_file():
+                        skipped_already_scrubbed += 1
+                        continue
+                except Exception:
+                    pass
+            pending_records.append(rec)
+
+        if skipped_already_scrubbed:
+            log.info("pii_scrub_resume_skipped", skipped=skipped_already_scrubbed)
+        records = pending_records
+        if not records:
+            return result
+
         paths = config.paths.resolve(config.data_root) if config.paths else config.resolved_paths
         scrubbed_dir = paths["scrubbed"]
         face_conf = stage_cfg.get("face_detection_confidence", 0.5)
@@ -128,57 +150,58 @@ class PIIScrubStage(Stage):
                 return {"id": rec.id, "status": "error", "error": str(e)}
 
         max_workers = min(32, max(2, multiprocessing.cpu_count()))
-        updates: list[dict[str, Any]] = []
-        
-        def _run_all_scrubs(recs):
-            res_list = []
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                for res in executor.map(_process, recs):
-                    res_list.append(res)
-            return res_list
-            
+        flush_batch = max(1, int(stage_cfg.get("batch_size", 1024)))
         loop = asyncio.get_running_loop()
-        try:
-            results = await loop.run_in_executor(None, _run_all_scrubs, records)
-            for res in results:
-                if res["status"] == "pii_scrubbed":
-                    updates.append({
-                        "id": res["id"],
-                        "new_status": "pii_scrubbed",
-                        "scrubbed_image_path": res["scrubbed_path"],
-                        "pii_scrubbed": True,
-                        "pii_detections": res["detections"] if res["detections"] else None,
-                    })
-                    processed += 1
-                elif res["status"] == "error":
-                    log.error("pii_scrub_failed", record_id=res["id"], error=res["error"])
-                    updates.append({
-                        "id": res["id"],
-                        "new_status": "excluded_failed",
-                        "reason": f"PII scrub error: {res['error']}",
-                        "exclusion_reason": "pii_scrub_error",
-                        "pii_scrubbed": False,
-                    })
-                    failed += 1
-                else:
-                    updates.append({
-                        "id": res["id"],
-                        "new_status": res["status"],
-                        "reason": res.get("reason"),
-                        "exclusion_reason": res.get("exclusion_reason"),
-                        "pii_scrubbed": False,
-                    })
-                    failed += 1
 
-                if len(updates) >= 500:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            try:
+                for i in range(0, len(records), flush_batch):
+                    batch_recs = records[i : i + flush_batch]
+                    results = await loop.run_in_executor(
+                        None, lambda br=batch_recs: list(executor.map(_process, br))
+                    )
+                    updates: list[dict[str, Any]] = []
+                    for res in results:
+                        if res["status"] == "pii_scrubbed":
+                            updates.append({
+                                "id": res["id"],
+                                "new_status": "pii_scrubbed",
+                                "scrubbed_image_path": res["scrubbed_path"],
+                                "pii_scrubbed": True,
+                                "pii_detections": res["detections"] if res["detections"] else None,
+                            })
+                            processed += 1
+                        elif res["status"] == "error":
+                            log.error("pii_scrub_failed", record_id=res["id"], error=res["error"])
+                            updates.append({
+                                "id": res["id"],
+                                "new_status": "excluded_failed",
+                                "reason": f"PII scrub error: {res['error']}",
+                                "exclusion_reason": "pii_scrub_error",
+                                "pii_scrubbed": False,
+                            })
+                            failed += 1
+                        else:
+                            updates.append({
+                                "id": res["id"],
+                                "new_status": res["status"],
+                                "reason": res.get("reason"),
+                                "exclusion_reason": res.get("exclusion_reason"),
+                                "pii_scrubbed": False,
+                            })
+                            failed += 1
+
+                    if updates:
                         manifest.bulk_update_records(updates, stage="pii_scrub")
-                        updates.clear()
-        finally:
-            for detector in worker_detectors:
-                detector.close()
-
-        if updates:
-            manifest.bulk_update_records(updates, stage="pii_scrub")
+                    log.info(
+                        "pii_scrub_subchunk_flushed",
+                        batch=len(batch_recs),
+                        processed=processed,
+                        failed=failed,
+                    )
+            finally:
+                for detector in worker_detectors:
+                    detector.close()
 
         result.records_processed = processed
         result.records_failed = failed

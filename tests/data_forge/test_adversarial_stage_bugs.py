@@ -383,3 +383,149 @@ async def test_ocr_enrichment_bypasses_general_design_sources(manifest, config, 
     assert updated.ocr_output["total_text_regions"] == 0
 
 
+@pytest.mark.asyncio
+async def test_safety_and_escalation_flush_incrementally(manifest, config, sample_image, data_root):
+    """SafetyStage and EscalationStage must flush SQLite updates per subchunk instead of buffering all rows."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from data_forge.config import ModelSpec
+    from data_forge.inference.structured_output import SafetyOutput
+
+    config.models["tier1"] = ModelSpec(model_id="mock-tier1")
+    config.models["tier2"] = ModelSpec(model_id="mock-tier2")
+    config.stages["s04_safety"] = StageConfig(params={"batch_size": 128, "confidence_threshold": 0.8})
+    config.stages["s04_5_escalation"] = StageConfig(params={"batch_size": 4})
+
+    rel_sample = str(sample_image.relative_to(data_root))
+    safety_recs = [
+        manifest.create_record(source_dataset="test", image_path=rel_sample)
+        for _ in range(300)
+    ]
+    manifest.bulk_update_status([r.id for r in safety_recs], new_status="pii_scrubbed", stage="test")
+
+    mock_engine = MagicMock()
+    mock_engine.vllm_client = MagicMock()
+    safe_out = SafetyOutput(tier="safe", flags=[], rationale="clean", confidence=0.95)
+    orig_bulk = manifest.bulk_update_records
+    safety_calls: list[int] = []
+
+    def _spy_bulk(updates, stage=""):
+        if stage == "safety":
+            safety_calls.append(len(updates))
+        return orig_bulk(updates, stage=stage)
+
+    with (
+        patch.object(manifest, "bulk_update_records", side_effect=_spy_bulk),
+        patch("data_forge.stages.s04_safety.Tier1Engine.classify_safety", new_callable=AsyncMock, return_value=safe_out),
+    ):
+        res = await SafetyStage().run(manifest, config, [r.id for r in safety_recs], engine=mock_engine)
+
+    assert res.records_processed == 300
+    assert len(safety_calls) == 2
+    assert safety_calls == [256, 44]
+
+    esc_recs = safety_recs[:6]
+    manifest.bulk_update_records(
+        [{"id": r.id, "new_status": "safety_classified", "safety_tier": "borderline", "safety_output": {"rationale": "x"}} for r in esc_recs],
+        stage="test",
+    )
+    esc_calls: list[int] = []
+
+    def _spy_esc_bulk(updates, stage=""):
+        if stage == "escalation":
+            esc_calls.append(len(updates))
+        return orig_bulk(updates, stage=stage)
+
+    with (
+        patch.object(manifest, "bulk_update_records", side_effect=_spy_esc_bulk),
+        patch("data_forge.stages.s04_5_escalation.Tier2Engine") as t2_cls,
+    ):
+        t2_cls.return_value.reclassify_safety = AsyncMock(return_value=safe_out)
+        esc_res = await EscalationStage().run(manifest, config, [r.id for r in esc_recs], engine=mock_engine)
+
+    assert esc_res.records_processed == 6
+    assert esc_calls == [4, 2]
+
+
+@pytest.mark.asyncio
+async def test_s03_5_skips_completed_scrubbed_records_on_resume(manifest, config, sample_image, data_root):
+    """PIIScrubStage must skip records already pii_scrubbed when scrubbed file exists on disk."""
+    from unittest.mock import MagicMock, patch
+    from data_forge.stages.s03_5_pii_scrub import PIIScrubStage
+
+    rel_sample = str(sample_image.relative_to(data_root))
+    rec_done = manifest.create_record(source_dataset="test", image_path=rel_sample)
+    manifest.update_record(
+        rec_done.id,
+        "pii_scrub",
+        new_status="pii_scrubbed",
+        pii_scrubbed=True,
+        scrubbed_image_path=rel_sample,
+    )
+    rec_todo = manifest.create_record(source_dataset="test", image_path=rel_sample)
+    manifest.update_record(rec_todo.id, "quality", new_status="quality_scored")
+
+    seen: list[str] = []
+
+    def _spy_blur(image, *args):
+        seen.append("called")
+        return (image, False, [])
+
+    with (
+        patch("data_forge.stages.s03_5_pii_scrub.load_face_detector", return_value=MagicMock()),
+        patch("data_forge.stages.s03_5_pii_scrub.blur_faces", side_effect=_spy_blur),
+    ):
+        res = await PIIScrubStage().run(manifest, config, [rec_done.id, rec_todo.id], engine=None)
+
+    assert res.records_processed == 1
+    assert len(seen) == 1
+    assert manifest.get_record(rec_todo.id).pii_scrubbed is True
+
+
+@pytest.mark.asyncio
+async def test_s07_routing_counts_non_routed_assignments_as_excluded(manifest, config):
+    """Non-'routed' assignments from ShardRouter must increment records_excluded without assigning shard_id."""
+    from unittest.mock import patch
+
+    config.stages["s07_routing"] = StageConfig(params={"ui_first_ratio": 0.7, "records_per_shard": 10})
+    r1 = manifest.create_record(source_dataset="rico_core", image_path="a.png")
+    r2 = manifest.create_record(source_dataset="crello", image_path="b.png")
+    manifest.bulk_update_status([r1.id, r2.id], new_status="structured", stage="test")
+
+    fake_assignments = [
+        {"record_id": r1.id, "domain": "ui_first", "shard_id": "shard_0000", "status": "routed"},
+        {"record_id": r2.id, "domain": "general_design", "shard_id": None, "status": "overflow_excluded"},
+    ]
+    with patch("data_forge.stages.s07_routing.ShardRouter.route", return_value=fake_assignments):
+        res = await RoutingStage().run(manifest, config, [r1.id, r2.id])
+
+    assert res.records_processed == 1
+    assert res.records_excluded == 1
+    assert manifest.get_record(r1.id).shard_id == "shard_0000"
+    assert manifest.get_record(r2.id).status == "overflow_excluded"
+    assert manifest.get_record(r2.id).shard_id is None
+
+
+def test_production_preflight_allows_windows_native_vlm_without_vllm(monkeypatch):
+    """On win32, _production_preflight should accept native_vlm_server + transformers + uvicorn instead of vllm."""
+    import importlib.util
+    import sys
+    from types import SimpleNamespace
+    from data_forge.stages.s00_manifest_planning import _production_preflight
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    orig_find_spec = importlib.util.find_spec
+
+    def _fake_find_spec(name: str):
+        if name == "vllm":
+            return None
+        if name in ("transformers", "uvicorn", "mediapipe"):
+            return SimpleNamespace(name=name)
+        return orig_find_spec(name)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
+    cfg = PipelineConfig()
+    blockers = _production_preflight(cfg)
+    assert "vLLM is not installed" not in blockers
+
+
+

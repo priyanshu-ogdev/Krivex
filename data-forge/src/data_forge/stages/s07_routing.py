@@ -57,18 +57,21 @@ class RoutingStage(Stage):
             for assignment in assignments:
                 rec_id = assignment["record_id"]
                 status = assignment["status"]
-                global_shard = (routed + local_routed) // shard_size
                 item: dict[str, Any] = {
                     "id": rec_id,
                     "new_status": status,
                     "domain": domain_map[rec_id],
-                    "shard_id": f"shard_{global_shard:04d}",
                 }
-                local_routed += 1
-                if domain_map[rec_id] == "ui_first":
-                    ui_routed += 1
+                if status == "routed":
+                    global_shard = (routed + local_routed) // shard_size
+                    item["shard_id"] = f"shard_{global_shard:04d}"
+                    local_routed += 1
+                    if domain_map[rec_id] == "ui_first":
+                        ui_routed += 1
+                    else:
+                        general_routed += 1
                 else:
-                    general_routed += 1
+                    excluded += 1
                 updates.append(item)
 
                 if len(updates) >= 500:

@@ -6,7 +6,9 @@ import importlib.util
 import json
 import os
 import re
+import sys
 import time
+from pathlib import Path
 from typing import Any, ClassVar
 
 from data_forge.config import PipelineConfig
@@ -149,7 +151,15 @@ def _production_preflight(config: PipelineConfig) -> list[str]:
         blockers.append(f"mock inference flags are enabled: {', '.join(enabled_mocks)}")
 
     if importlib.util.find_spec("vllm") is None:
-        blockers.append("vLLM is not installed")
+        native_srv = Path(__file__).resolve().parents[4] / "scripts" / "native_vlm_server.py"
+        has_native_win_vlm = (
+            sys.platform == "win32"
+            and native_srv.is_file()
+            and importlib.util.find_spec("transformers") is not None
+            and importlib.util.find_spec("uvicorn") is not None
+        )
+        if not has_native_win_vlm:
+            blockers.append("vLLM is not installed")
     if importlib.util.find_spec("mediapipe") is None:
         blockers.append("MediaPipe is not installed for face-PII detection")
 

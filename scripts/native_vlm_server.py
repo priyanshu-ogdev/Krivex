@@ -925,8 +925,9 @@ def load_model(model_name: str, revision: str = "c202236235762e1c871ad0ccb60c8ee
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
     MODEL_ID = model_name
-    log.info(f"Loading processor for {model_name}...")
-    PROCESSOR = AutoProcessor.from_pretrained(model_name)
+    rev_kw = {"revision": revision} if revision and revision != "main" else {}
+    log.info(f"Loading processor for {model_name} (revision={revision})...")
+    PROCESSOR = AutoProcessor.from_pretrained(model_name, trust_remote_code=True, **rev_kw)
     if hasattr(PROCESSOR, "tokenizer") and hasattr(PROCESSOR.tokenizer, "padding_side"):
         PROCESSOR.tokenizer.padding_side = "left"
 
@@ -934,11 +935,22 @@ def load_model(model_name: str, revision: str = "c202236235762e1c871ad0ccb60c8ee
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
     if torch.cuda.is_available():
         torch.backends.cudnn.benchmark = True
-    MODEL = Qwen3_5ForConditionalGeneration.from_pretrained(
+
+    model_cls = Qwen3_5ForConditionalGeneration
+    if "qwen3.5" not in model_name.lower() and "qwen3_5" not in model_name.lower():
+        try:
+            from transformers import AutoModelForImageTextToText
+            model_cls = AutoModelForImageTextToText
+        except ImportError:
+            model_cls = Qwen3_5ForConditionalGeneration
+
+    MODEL = model_cls.from_pretrained(
         model_name,
         torch_dtype=dtype,
         attn_implementation="sdpa",
+        trust_remote_code=True,
         device_map="cuda" if torch.cuda.is_available() else None,
+        **rev_kw,
     ).eval()
     log.info(f"Model {model_name} successfully loaded into memory (VRAM: {torch.cuda.memory_allocated() / (1024**3):.2f} GB)!")
 

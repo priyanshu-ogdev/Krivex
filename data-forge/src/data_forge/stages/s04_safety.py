@@ -70,37 +70,48 @@ class SafetyStage(Stage):
             else:
                 return {"id": rec.id, "status": "safety_classified", "tier": "safe", "out": out_dict}
 
-        batch_concurrency = stage_cfg.get("batch_size", 128)
+        batch_concurrency = max(1, int(stage_cfg.get("batch_size", 128)))
+        flush_batch = min(max(batch_concurrency, 256), 1024)
         sem = asyncio.Semaphore(batch_concurrency)
+
         async def _bounded_process(rec):
             async with sem:
                 return await _process(rec)
 
-        tasks = [asyncio.create_task(_bounded_process(rec)) for rec in records]
-        results = await asyncio.gather(*tasks)
+        for i in range(0, len(records), flush_batch):
+            batch_recs = records[i : i + flush_batch]
+            tasks = [asyncio.create_task(_bounded_process(rec)) for rec in batch_recs]
+            results = await asyncio.gather(*tasks)
 
-        updates: list[dict[str, Any]] = []
-        for res in results:
-            status = res["status"]
-            update_item: dict[str, Any] = {
-                "id": res["id"],
-                "new_status": status,
-                "safety_tier": res.get("tier"),
-                "safety_output": res.get("out"),
-            }
-            if status == "safety_classified":
-                processed += 1
-            else:
-                update_item["reason"] = res.get("reason")
-                update_item["exclusion_reason"] = res.get("exclusion_reason")
-                if status == "excluded_failed":
-                    failed += 1
+            updates: list[dict[str, Any]] = []
+            for res in results:
+                status = res["status"]
+                update_item: dict[str, Any] = {
+                    "id": res["id"],
+                    "new_status": status,
+                    "safety_tier": res.get("tier"),
+                    "safety_output": res.get("out"),
+                }
+                if status == "safety_classified":
+                    processed += 1
                 else:
-                    excluded += 1
-            updates.append(update_item)
+                    update_item["reason"] = res.get("reason")
+                    update_item["exclusion_reason"] = res.get("exclusion_reason")
+                    if status == "excluded_failed":
+                        failed += 1
+                    else:
+                        excluded += 1
+                updates.append(update_item)
 
-        if updates:
-            manifest.bulk_update_records(updates, stage="safety")
+            if updates:
+                manifest.bulk_update_records(updates, stage="safety")
+            log.info(
+                "safety_subchunk_flushed",
+                chunk_processed=len(batch_recs),
+                total_processed=processed,
+                total_excluded=excluded,
+                total_failed=failed,
+            )
 
         result.records_processed = processed
         result.records_excluded = excluded

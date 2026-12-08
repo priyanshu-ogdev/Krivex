@@ -101,6 +101,8 @@ class ModelEngine:
                     "--load-weights",
                     "--batch-size", "256",
                 ]
+                if model_spec.revision and model_spec.revision != "main":
+                    cmd.extend(["--revision", model_spec.revision])
             else:
                 raise VLLMServerError("vLLM is not installed. Please install the GPU extra.")
         else:
