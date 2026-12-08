@@ -31,14 +31,28 @@ class Tier2Engine:
     def __init__(self, engine: ModelEngine, config: PipelineConfig) -> None:
         self._engine = engine
         self._config = config
+        loaded_key = getattr(engine, "_current_model", None)
+        if isinstance(loaded_key, str) and loaded_key in config.models:
+            active_spec = config.models[loaded_key]
+        else:
+            active_spec = config.models.get("tier2") or config.models.get("tier1")
+        if active_spec is None:
+            raise ValueError("Neither 'tier2' nor 'tier1' model is configured in models.yaml")
         self._client = InferenceClient(
             http_client=engine.vllm_client,
-            model_id=config.models["tier2"].model_id,
+            model_id=active_spec.model_id,
             max_concurrent=min(64, config.vllm_server.max_num_seqs),
+            extra_body=active_spec.chat_template_kwargs,
         )
 
     async def reclassify_safety(
-        self, image_path: Path, tier1_output: dict
+        self,
+        image_path: Path,
+        tier1_output: dict,
+        *,
+        had_privacy_blur: bool = False,
+        image_payload: tuple[str, str] | None = None,
+        use_reasoning: bool = False,
     ) -> SafetyOutput | None:
         """Re-evaluate a borderline safety classification with Tier-2.
 
@@ -46,20 +60,29 @@ class Tier2Engine:
         can make an informed second opinion.
         """
         prompt = self._config.get_prompt("safety_classification")
+        blur_note = (
+            "\n\nPrivacy note: Any elliptical blur over a face in this image was applied intentionally "
+            "for PII protection and is NOT evidence of unsafe or censored content."
+            if had_privacy_blur
+            else ""
+        )
         enhanced_prompt = (
-            f"{prompt}\n\n"
+            f"{prompt}{blur_note}\n\n"
             f"## Context: Tier-1 Assessment (for reference)\n"
             f"The initial classifier marked this as 'borderline' with the "
             f"following rationale: {tier1_output.get('rationale', 'N/A')}\n"
             f"Flags: {tier1_output.get('flags', [])}\n\n"
             f"Please provide your independent assessment. Verify strictly against the visible image whether any flagged concerns actually exist or if the initial assessment was a false positive. Do not assume the initial flags are correct."
         )
+        req_extra = {"chat_template_kwargs": {"enable_thinking": True}} if use_reasoning else None
         result = await self._client.complete(
             prompt=enhanced_prompt,
             image_path=image_path,
+            image_payload=image_payload,
             schema=SafetyOutput,
-            max_tokens=160,
+            max_tokens=512 if use_reasoning else 160,
             temperature=0.05,  # Very low temp for escalation decisions
+            extra_body=req_extra,
         )
         return result if isinstance(result, SafetyOutput) else None
 

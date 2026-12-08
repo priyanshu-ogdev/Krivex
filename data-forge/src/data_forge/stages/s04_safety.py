@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from data_forge.config import PipelineConfig
+from data_forge.inference.client import accepts_kwarg, get_global_image_cache
 from data_forge.inference.tier1 import Tier1Engine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
@@ -38,17 +39,27 @@ class SafetyStage(Stage):
 
         tier1 = Tier1Engine(engine, config)
         supports_blur_hint = True
+        supports_payload_arg = accepts_kwarg(tier1.classify_safety, "image_payload")
+        cache = get_global_image_cache()
         processed = excluded = failed = 0
 
         async def _process(rec):
-            nonlocal supports_blur_hint
+            nonlocal supports_blur_hint, supports_payload_arg
             raw_path = rec.scrubbed_image_path or rec.image_path
             if not raw_path:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
             p = Path(str(raw_path).replace("\\", "/"))
             img_path = p if p.is_absolute() else (config.data_root / p)
-            if not await asyncio.to_thread(img_path.is_file):
-                return {"id": rec.id, "status": "excluded_failed", "reason": "Image missing", "exclusion_reason": "image_missing"}
+            if supports_payload_arg:
+                exists_ok, cached_payload = await asyncio.to_thread(
+                    cache.stat_and_get_payload, img_path, max_dimension=768
+                )
+                if not exists_ok:
+                    return {"id": rec.id, "status": "excluded_failed", "reason": "Image missing", "exclusion_reason": "image_missing"}
+            else:
+                if not await asyncio.to_thread(img_path.is_file):
+                    return {"id": rec.id, "status": "excluded_failed", "reason": "Image missing", "exclusion_reason": "image_missing"}
+                cached_payload = None
 
             had_face_blur = any(
                 isinstance(d, str) and "face_detected" in d
@@ -60,12 +71,28 @@ class SafetyStage(Stage):
                 try:
                     if supports_blur_hint and had_face_blur:
                         try:
-                            safety_out = await tier1.classify_safety(img_path, had_privacy_blur=True)
+                            if supports_payload_arg and cached_payload is not None:
+                                try:
+                                    safety_out = await tier1.classify_safety(
+                                        img_path, had_privacy_blur=True, image_payload=cached_payload
+                                    )
+                                except TypeError:
+                                    supports_payload_arg = False
+                                    safety_out = await tier1.classify_safety(img_path, had_privacy_blur=True)
+                            else:
+                                safety_out = await tier1.classify_safety(img_path, had_privacy_blur=True)
                         except TypeError:
                             supports_blur_hint = False
                             safety_out = await tier1.classify_safety(img_path)
                     else:
-                        safety_out = await tier1.classify_safety(img_path)
+                        if supports_payload_arg and cached_payload is not None:
+                            try:
+                                safety_out = await tier1.classify_safety(img_path, image_payload=cached_payload)
+                            except TypeError:
+                                supports_payload_arg = False
+                                safety_out = await tier1.classify_safety(img_path)
+                        else:
+                            safety_out = await tier1.classify_safety(img_path)
                     if safety_out is not None:
                         break
                 except Exception as e:

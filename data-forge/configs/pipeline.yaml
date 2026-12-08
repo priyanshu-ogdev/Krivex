@@ -100,10 +100,13 @@ stages:
     confidence_threshold: 0.8
     batch_size: 512
   s04_5_escalation:
-    # Single-VLM Windows host runs Tier-1 Qwen3.5-9B; borderline safety records stay excluded
-    # from Stage 5+ rather than re-running self-review on the same 9B model.
+    # Single-VLM host runs Tier-1 Qwen3.5-9B; borderline safety records stay excluded
+    # from Stage 5+ unless --with-escalation enables same-host CoT reasoning review.
     enabled: false
     batch_size: 128
+    confidence_threshold: 0.85
+    reasoning_mode: true
+    share_tier1_engine: true
   s05_recaption:
     enabled: true
     batch_size: 320

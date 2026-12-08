@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 from PIL import Image, ImageOps
 
 from data_forge.config import PipelineConfig
+from data_forge.inference.client import accepts_kwarg
 from data_forge.inference.tier1 import Tier1Engine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
@@ -96,6 +97,7 @@ def _inspect_image_single_open(
     populate_cache: bool = True,
     pre_gate_blank: bool = False,
     min_edge_sharpness: float = 0.0,
+    payload_out: list[tuple[str, str]] | None = None,
 ) -> tuple[bool, float, float, float, int, int, str | None]:
     """Single-open Linux/9p helper returning metrics, (w, h), and optional pre-check exclusion reason."""
     import numpy as np
@@ -107,7 +109,8 @@ def _inspect_image_single_open(
         return False, 0.0, 1.0, 0.0, known_w, known_h, "image_missing"
 
     with Image.open(path) as raw_im:
-        exif_orient = raw_im.getexif().get(274, 1)
+        has_exif = ("exif" in raw_im.info) or (raw_im.format in ("JPEG", "TIFF", "WEBP", "MPO"))
+        exif_orient = raw_im.getexif().get(274, 1) if has_exif else 1
         w, h = raw_im.size
         if exif_orient in (5, 6, 7, 8):
             w, h = h, w
@@ -122,7 +125,7 @@ def _inspect_image_single_open(
         if skip_metrics:
             return False, 0.0, 1.0, 0.0, w, h, None
 
-        im = ImageOps.exif_transpose(raw_im)
+        im = ImageOps.exif_transpose(raw_im) if exif_orient not in (None, 1) else raw_im
         rgb_full = _composite_rgb(im)
         try:
             small = rgb_full.resize((128, 128), Image.Resampling.BILINEAR)
@@ -203,6 +206,8 @@ def _inspect_image_single_open(
                     mtime_ns=st.st_mtime_ns,
                     size_bytes=st.st_size,
                 )
+                if payload_out is not None:
+                    payload_out.append((mime, b64))
 
             return is_excessive, bg_frac, bbox_area_frac, native_sharpness, w, h, None
         finally:
@@ -240,6 +245,7 @@ class QualityStage(Stage):
 
         tier1 = Tier1Engine(engine, config)
         supports_domain_hint = True
+        supports_payload_arg = accepts_kwarg(tier1.score_quality, "image_payload")
         processed = 0
         excluded = 0
         failed = 0
@@ -251,7 +257,7 @@ class QualityStage(Stage):
         min_edge_sharpness = float(stage_cfg.get("min_edge_sharpness", 0.0))
 
         async def _process(rec):
-            nonlocal supports_domain_hint
+            nonlocal supports_domain_hint, supports_payload_arg
             if not rec.image_path:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
             p = Path(str(rec.image_path).replace("\\", "/"))
@@ -262,6 +268,7 @@ class QualityStage(Stage):
                 and (rec.source_caption or "").strip().lower() in _DOCLAYNET_EXCLUDED_CATEGORIES
             )
             w, h = rec.image_width or 0, rec.image_height or 0
+            payload_holder: list[tuple[str, str]] = []
             try:
                 is_void, bg_frac, bbox_area, native_sharpness, w, h, pre_excl = await asyncio.to_thread(
                     _inspect_image_single_open,
@@ -275,6 +282,7 @@ class QualityStage(Stage):
                     populate_cache=not is_doclaynet_banned,
                     pre_gate_blank=pre_gate_blank,
                     min_edge_sharpness=min_edge_sharpness,
+                    payload_out=payload_holder if supports_payload_arg else None,
                 )
             except Exception:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Image file not found", "exclusion_reason": "image_missing"}
@@ -326,15 +334,36 @@ class QualityStage(Stage):
                     "h": h,
                 }
 
+            pre_payload = payload_holder[0] if payload_holder else None
             try:
                 if supports_domain_hint:
                     try:
-                        quality_out = await tier1.score_quality(img_path, source_dataset=getattr(rec, "source_dataset", None))
+                        if supports_payload_arg and pre_payload is not None:
+                            try:
+                                quality_out = await tier1.score_quality(
+                                    img_path,
+                                    source_dataset=getattr(rec, "source_dataset", None),
+                                    image_payload=pre_payload,
+                                )
+                            except TypeError:
+                                supports_payload_arg = False
+                                quality_out = await tier1.score_quality(
+                                    img_path, source_dataset=getattr(rec, "source_dataset", None)
+                                )
+                        else:
+                            quality_out = await tier1.score_quality(img_path, source_dataset=getattr(rec, "source_dataset", None))
                     except TypeError:
                         supports_domain_hint = False
                         quality_out = await tier1.score_quality(img_path)
                 else:
-                    quality_out = await tier1.score_quality(img_path)
+                    if supports_payload_arg and pre_payload is not None:
+                        try:
+                            quality_out = await tier1.score_quality(img_path, image_payload=pre_payload)
+                        except TypeError:
+                            supports_payload_arg = False
+                            quality_out = await tier1.score_quality(img_path)
+                    else:
+                        quality_out = await tier1.score_quality(img_path)
             except Exception as e:
                 return {"id": rec.id, "status": "excluded_failed", "reason": f"Quality scoring exception: {e}", "exclusion_reason": "inference_failed", "w": w, "h": h}
             if quality_out is None:

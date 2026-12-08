@@ -1163,3 +1163,98 @@ async def test_s04_safety_nan_confidence_fails_closed_and_runner_closes_borderli
     finally:
         sys.modules.pop(rspec.name, None)
     manifest.close()
+
+
+@pytest.mark.asyncio
+async def test_s04_5_escalation_confidence_gate_blur_hint_and_thinking_json(tmp_path: Path) -> None:
+    """Stage 4.5 enforces confidence gate on safe verdicts, propagates privacy blur + reasoning mode, and strips <think> blocks."""
+    from types import SimpleNamespace
+    from data_forge.config import ModelSpec
+    from data_forge.inference.client import _clean_json_str, get_global_image_cache
+    from data_forge.inference.structured_output import SafetyOutput
+    from data_forge.stages.s04_5_escalation import EscalationStage
+
+    raw_cot = '<think>Analyzing blurred area {not_json}.</think>\n{"tier": "safe", "confidence": 0.91, "rationale": "Benign ad", "flags": []}'
+    assert _clean_json_str(raw_cot).startswith('{"tier": "safe"')
+
+    cfg = _make_config(tmp_path)
+    cfg.models["tier1"] = ModelSpec(model_id="mock-tier1")
+    cfg.models["tier2"] = ModelSpec(model_id="mock-tier2")
+    cfg.stages["s04_5_escalation"] = {
+        "enabled": True,
+        "batch_size": 16,
+        "confidence_threshold": 0.85,
+        "reasoning_mode": True,
+        "share_tier1_engine": True,
+    }
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+    p = tmp_path / "scrubbed" / "crello" / "b1.png"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (512, 512), (240, 240, 240)).save(p)
+    get_global_image_cache().clear()
+
+    manifest.bulk_create_records(
+        [
+            {"source_file": "b1.png", "image_path": "scrubbed/crello/b1.png", "content_hash_sha256": "a" * 64, "image_width": 512, "image_height": 512},
+            {"source_file": "b2.png", "image_path": "scrubbed/crello/b1.png", "content_hash_sha256": "b" * 64, "image_width": 512, "image_height": 512},
+            {"source_file": "b3.png", "image_path": "scrubbed/crello/b1.png", "content_hash_sha256": "c" * 64, "image_width": 512, "image_height": 512},
+        ],
+        source_dataset="crello",
+        license_verified=True,
+    )
+    r_ok, r_low_conf, r_nan = manifest.query_by_dataset("crello")
+    manifest.update_record(
+        r_ok.id, "safety", new_status="safety_classified", scrubbed_image_path=r"scrubbed\crello\b1.png",
+        safety_tier="borderline", pii_detections=["face_detected_at_10_10"], safety_output={"rationale": "blur"},
+    )
+    manifest.update_record(
+        r_low_conf.id, "safety", new_status="safety_classified", scrubbed_image_path="scrubbed/crello/b1.png",
+        safety_tier="borderline", safety_output={"rationale": "uncertain"},
+    )
+    manifest.update_record(
+        r_nan.id, "safety", new_status="safety_classified", scrubbed_image_path="scrubbed/crello/b1.png",
+        safety_tier="borderline", safety_output={"rationale": "nan"},
+    )
+
+    seen_calls: list[dict] = []
+
+    class _FakeHTTP:
+        base_url = "http://127.0.0.1:8000/v1"
+
+        async def post(self, path: str, json: dict):
+            msg_content = json.get("messages", [{}])[0].get("content", [])
+            if any(isinstance(c, dict) and c.get("text") == "ping" for c in msg_content):
+                return SimpleNamespace(
+                    status_code=200,
+                    text="ok",
+                    raise_for_status=lambda: None,
+                    json=lambda: {"choices": [{"message": {"content": "pong"}}]},
+                )
+            seen_calls.append(json)
+            prompt_txt = msg_content[0]["text"] if msg_content else ""
+            if "Privacy note:" in prompt_txt:
+                body = raw_cot
+            elif "rationale: uncertain" in prompt_txt:
+                body = '{"tier": "safe", "confidence": 0.72, "rationale": "Uncertain safe", "flags": []}'
+            else:
+                body = '{"tier": "safe", "confidence": 0.60, "rationale": "Low conf", "flags": []}'
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda b=body: {"choices": [{"message": {"content": b}}]},
+            )
+
+    fake_eng = SimpleNamespace(_current_model="tier1", vllm_client=_FakeHTTP())
+    res = await EscalationStage().run(manifest, cfg, [r_ok.id, r_low_conf.id, r_nan.id], engine=fake_eng)
+    assert res.records_processed == 1
+    assert res.records_excluded == 2
+    assert manifest.get_record(r_ok.id).safety_tier == "safe"
+    assert manifest.get_record(r_low_conf.id).status == "excluded_pending_review"
+    assert manifest.get_record(r_low_conf.id).exclusion_reason == "persistent_borderline"
+    assert manifest.get_record(r_nan.id).status == "excluded_pending_review"
+    # Verify single-host attachment used running tier1 model_id + enabled thinking CoT + carried privacy blur note
+    blur_req = next(c for c in seen_calls if "Privacy note:" in c["messages"][0]["content"][0]["text"])
+    assert blur_req["model"] == "mock-tier1"
+    assert blur_req["chat_template_kwargs"] == {"enable_thinking": True}
+    assert blur_req["max_tokens"] == 512
+    manifest.close()

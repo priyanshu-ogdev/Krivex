@@ -10,10 +10,12 @@ import asyncio
 import base64
 from collections import OrderedDict
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
 import re
+import stat as stat_mod
 import sys
 import threading
 import time
@@ -61,6 +63,23 @@ class ImagePayloadCache:
         except OSError:
             return self._encode_file(image_path)
 
+        return self.get_or_encode_with_stat(
+            image_path,
+            max_dimension=max_dimension,
+            mtime_ns=mtime_ns,
+            size_bytes=size_bytes,
+        )
+
+    def get_or_encode_with_stat(
+        self,
+        image_path: Path,
+        *,
+        max_dimension: int = 768,
+        mtime_ns: int,
+        size_bytes: int,
+    ) -> tuple[str, str]:
+        """Fast cache lookup/encode using a caller-supplied stat result (saves a 9p/disk stat syscall)."""
+        cache_key = self._make_key(image_path, max_dimension)
         with self._lock:
             cached = self._cache.get(cache_key)
             if cached is not None:
@@ -219,6 +238,40 @@ class ImagePayloadCache:
         with self._lock:
             self._cache.clear()
 
+    def stat_and_get_payload(
+        self, image_path: Path, *, max_dimension: int = 768
+    ) -> tuple[bool, tuple[str, str] | None]:
+        """Single-stat file existence check + LRU JPEG payload lookup/encode for Linux/9p speed."""
+        try:
+            st = image_path.stat()
+        except OSError:
+            return False, None
+        if not stat_mod.S_ISREG(st.st_mode):
+            return False, None
+        try:
+            return True, self.get_or_encode_with_stat(
+                image_path,
+                max_dimension=max_dimension,
+                mtime_ns=st.st_mtime_ns,
+                size_bytes=st.st_size,
+            )
+        except Exception:
+            return True, None
+
+
+def accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if callable (and any wrapped unittest.mock side_effect) accepts `kwarg`."""
+    target = getattr(fn, "side_effect", None)
+    if callable(target):
+        fn = target
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
 
 _GLOBAL_IMAGE_CACHE = ImagePayloadCache(max_size=65536)
 
@@ -244,7 +297,7 @@ def _get_cached_schema(schema: type[T]) -> dict[str, Any]:
 
 
 def _clean_json_str(content: str) -> str:
-    content = content.strip()
+    content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", content, re.IGNORECASE)
     if fence_match:
         content = fence_match.group(1).strip()
@@ -474,6 +527,7 @@ class InferenceClient:
         max_tokens: int = 2048,
         temperature: float = 0.1,
         image_payload: tuple[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> dict[str, Any] | T:
         """Send a completion request to vLLM.
 
@@ -509,6 +563,9 @@ class InferenceClient:
         if self._extra_body:
             for k, v in self._extra_body.items():
                 body.setdefault(k, v)
+        if extra_body:
+            for k, v in extra_body.items():
+                body[k] = v
             
         async with self._semaphore:
             response_data = await self._request_with_retry(body)

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 from typing import Any, ClassVar
 
 from data_forge.config import PipelineConfig
+from data_forge.inference.client import accepts_kwarg, get_global_image_cache
 from data_forge.inference.tier2 import Tier2Engine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
@@ -37,9 +39,15 @@ class EscalationStage(Stage):
             return result
 
         tier2 = Tier2Engine(engine, config)
+        cache = get_global_image_cache()
         resolved = escalated = 0
         stage_cfg = config.get_stage("s04_5_escalation")
         flush_batch = max(1, int(stage_cfg.get("batch_size", 256)))
+        conf_threshold = float(stage_cfg.get("confidence_threshold", 0.85))
+        use_reasoning = bool(stage_cfg.get("reasoning_mode", True))
+        supports_blur = accepts_kwarg(tier2.reclassify_safety, "had_privacy_blur")
+        supports_payload = accepts_kwarg(tier2.reclassify_safety, "image_payload")
+        supports_reasoning = accepts_kwarg(tier2.reclassify_safety, "use_reasoning")
         sem = asyncio.Semaphore(min(64, config.vllm_server.max_num_seqs))
 
         async def _eval_rec(rec):
@@ -48,11 +56,32 @@ class EscalationStage(Stage):
                 return None
             p = Path(str(raw_path).replace("\\", "/"))
             img_path = p if p.is_absolute() else (config.data_root / p)
-            if not img_path.is_file():
-                return None
+            if supports_payload:
+                exists_ok, cached_payload = await asyncio.to_thread(
+                    cache.stat_and_get_payload, img_path, max_dimension=768
+                )
+                if not exists_ok:
+                    return None
+            else:
+                if not await asyncio.to_thread(img_path.is_file):
+                    return None
+                cached_payload = None
+
             tier1_output = rec.safety_output or {}
+            had_face_blur = any(
+                isinstance(d, str) and "face_detected" in d
+                for d in (getattr(rec, "pii_detections", None) or [])
+            )
+            kwargs: dict[str, Any] = {}
+            if supports_blur and had_face_blur:
+                kwargs["had_privacy_blur"] = True
+            if supports_payload and cached_payload is not None:
+                kwargs["image_payload"] = cached_payload
+            if supports_reasoning and use_reasoning:
+                kwargs["use_reasoning"] = True
+
             async with sem:
-                t2_result = await tier2.reclassify_safety(img_path, tier1_output)
+                t2_result = await tier2.reclassify_safety(img_path, tier1_output, **kwargs)
             return rec, tier1_output, t2_result
 
         for i in range(0, len(borderline), flush_batch):
@@ -93,8 +122,15 @@ class EscalationStage(Stage):
                     escalated += 1
                     continue
 
-                t2_tier = t2_result.tier
-                if t2_tier == "safe":
+                t2_tier = getattr(t2_result, "tier", None)
+                conf = getattr(t2_result, "confidence", None)
+                invalid_conf = (
+                    conf is None
+                    or not isinstance(conf, (int, float))
+                    or math.isnan(float(conf))
+                    or math.isinf(float(conf))
+                )
+                if t2_tier == "safe" and not invalid_conf and float(conf) >= conf_threshold:
                     updates.append({
                         "id": rec.id,
                         "safety_tier": "safe",
@@ -112,10 +148,15 @@ class EscalationStage(Stage):
                     })
                     escalated += 1
                 else:
+                    reason = (
+                        f"Tier-2 safe verdict confidence {conf} < {conf_threshold}"
+                        if t2_tier == "safe"
+                        else "Persistent borderline after Tier-2 review"
+                    )
                     updates.append({
                         "id": rec.id,
                         "new_status": "excluded_pending_review",
-                        "reason": "Persistent borderline after Tier-2 review",
+                        "reason": reason,
                         "safety_output": t2_result.model_dump(),
                         "exclusion_reason": "persistent_borderline",
                     })

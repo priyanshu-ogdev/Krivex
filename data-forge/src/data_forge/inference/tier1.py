@@ -59,7 +59,10 @@ class Tier1Engine:
         )
 
     async def score_quality(
-        self, image_path: Path, source_dataset: str | None = None
+        self,
+        image_path: Path,
+        source_dataset: str | None = None,
+        image_payload: tuple[str, str] | None = None,
     ) -> QualityOutput | None:
         prompt = self._config.get_prompt("aesthetic_scoring")
         ctx_note = _QUALITY_DOMAIN_CONTEXT.get(source_dataset or "")
@@ -68,13 +71,17 @@ class Tier1Engine:
         result = await self._client.complete(
             prompt=prompt,
             image_path=image_path,
+            image_payload=image_payload,
             schema=QualityOutput,
             max_tokens=112,
         )
         return result if isinstance(result, QualityOutput) else None
 
     async def classify_safety(
-        self, image_path: Path, had_privacy_blur: bool = False
+        self,
+        image_path: Path,
+        had_privacy_blur: bool = False,
+        image_payload: tuple[str, str] | None = None,
     ) -> SafetyOutput | None:
         prompt = self._config.get_prompt("safety_classification")
         if had_privacy_blur:
@@ -86,6 +93,7 @@ class Tier1Engine:
         result = await self._client.complete(
             prompt=prompt,
             image_path=image_path,
+            image_payload=image_payload,
             schema=SafetyOutput,
             max_tokens=120,
         )

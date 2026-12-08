@@ -137,3 +137,52 @@ class TestEscalationRunsBeforeRecaptionAndStructure:
         # s04_safety must still precede escalation (escalation reads the
         # safety_tier s04_safety sets).
         assert call_order.index("s04_safety") < escalation_idx
+
+    @pytest.mark.asyncio
+    async def test_single_host_escalation_shares_tier1_session_without_reload(
+        self, tmp_path, monkeypatch
+    ):
+        import contextlib
+        from data_forge.config import ModelSpec, PipelineConfig, PathsConfig, StageConfig
+
+        config = PipelineConfig()
+        config.data_root = tmp_path
+        config.paths = PathsConfig(checkpoints="checkpoints")
+        config.chunk_size = 10
+        config.checkpoint_enabled = False
+        config.models["tier1"] = ModelSpec(model_id="Qwen/Qwen3.5-9B")
+        config.models["tier2"] = ModelSpec(model_id="Qwen/Qwen3.8-27B")
+        for stage_name in ("s03_quality", "s03_5_pii_scrub", "s04_safety", "s05_recaption"):
+            config.stages[stage_name] = StageConfig(enabled=True)
+        config.stages["s04_5_escalation"] = StageConfig(
+            enabled=True, params={"share_tier1_engine": True}
+        )
+
+        manifest = Manifest(tmp_path / "manifest.db")
+        rec = manifest.create_record(source_dataset="test", image_path="x.png")
+        manifest.update_record(rec.id, "test_setup", safety_tier="borderline")
+        orch = Orchestrator(config, manifest)
+
+        sessions_opened: list[str] = []
+        call_order: list[str] = []
+
+        async def fake_run_stage(stage_name, record_ids, chunk_id, engine=None):
+            call_order.append(stage_name)
+            from data_forge.orchestrator import StageResult
+            return StageResult(stage_name=stage_name)
+
+        monkeypatch.setattr(orch, "_run_stage", fake_run_stage)
+        monkeypatch.setattr(orch, "_get_borderline_ids", lambda record_ids: [rec.id])
+        monkeypatch.setattr(orch, "_filter_active", lambda record_ids: record_ids)
+
+        @contextlib.asynccontextmanager
+        async def fake_session(cfg, model_key="tier1"):
+            sessions_opened.append(model_key)
+            yield None
+
+        import data_forge.inference.engine as engine_module
+        monkeypatch.setattr(engine_module.ModelEngine, "vllm_session", staticmethod(fake_session))
+
+        await orch.execute_pipeline(stages_filter=["s03_quality", "s03_5_pii_scrub", "s04_safety", "s04_5_escalation", "s05_recaption"])
+        assert sessions_opened == ["tier1"]
+        assert call_order.index("s04_safety") < call_order.index("s04_5_escalation") < call_order.index("s05_recaption")

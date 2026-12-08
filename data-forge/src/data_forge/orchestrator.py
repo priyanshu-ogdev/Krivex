@@ -679,12 +679,24 @@ class Orchestrator:
                         chunk_results[i].stage_results.append(res)
 
         ocr_handled_in_tier1 = False
+        esc_cfg = self.config.get_stage("s04_5_escalation")
+        tier1_spec = self.config.models.get("tier1")
+        tier2_spec = self.config.models.get("tier2")
+        tier2_shares_tier1 = bool(
+            esc_cfg.get("share_tier1_engine", False)
+            or (tier1_spec and tier2_spec and tier1_spec.model_id == tier2_spec.model_id)
+        )
         if runnable_tier1:
             escalation_needed = False
             async with ModelEngine.vllm_session(self.config, "tier1") as engine:
                 await _exec_phase2(engine)
                 if self._should_run("s04_5_escalation", stages_filter):
-                    escalation_needed = any(self._get_borderline_ids(chunk) for chunk in chunks)
+                    has_borderline = any(self._get_borderline_ids(chunk) for chunk in chunks)
+                    if has_borderline:
+                        if tier2_shares_tier1:
+                            await _exec_phase3_escalation(engine)
+                        else:
+                            escalation_needed = True
                 if not escalation_needed:
                     await _exec_phase4(engine)
                     if ocr_shares_tier1 and run_ocr and recaption_structure_stages:
@@ -699,11 +711,21 @@ class Orchestrator:
                         if ocr_shares_tier1 and run_ocr:
                             ocr_handled_in_tier1 = True
         else:
+            esc_ran_with_tier1 = False
             if self._should_run("s04_5_escalation", stages_filter):
                 if any(self._get_borderline_ids(chunk) for chunk in chunks):
-                    async with ModelEngine.vllm_session(self.config, "tier2") as engine:
-                        await _exec_phase3_escalation(engine)
-            if recaption_structure_stages:
+                    if tier2_shares_tier1 and tier1_spec is not None:
+                        async with ModelEngine.vllm_session(self.config, "tier1") as engine:
+                            await _exec_phase3_escalation(engine)
+                            if recaption_structure_stages:
+                                await _exec_phase4(engine)
+                                if ocr_shares_tier1 and run_ocr:
+                                    ocr_handled_in_tier1 = True
+                        esc_ran_with_tier1 = True
+                    else:
+                        async with ModelEngine.vllm_session(self.config, "tier2") as engine:
+                            await _exec_phase3_escalation(engine)
+            if recaption_structure_stages and not esc_ran_with_tier1:
                 async with ModelEngine.vllm_session(self.config, "tier1") as engine:
                     await _exec_phase4(engine)
                     if ocr_shares_tier1 and run_ocr:
