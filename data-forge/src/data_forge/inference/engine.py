@@ -164,7 +164,9 @@ class ModelEngine:
             env["VLLM_ENGINE_ITERATION_TIMEOUT_S"] = "300"
             env["CUDA_MODULE_LOADING"] = "LAZY"
             env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
-            env.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+            # WSL2 (/dev/dxg) does not support cuMemSetAccess virtual memory management used by expandable_segments
+            if not os.path.exists("/dev/dxg"):
+                env.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
             env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
             env.setdefault("OMP_NUM_THREADS", "8")
             self._vllm_process = subprocess.Popen(
