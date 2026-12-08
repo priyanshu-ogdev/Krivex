@@ -488,7 +488,7 @@ async def _repair_stage2_and_rebuild(cfg: Any, manifest: Manifest) -> dict[str, 
     active_paths: list[Path] = []
     active_hashes: list[str | None] = []
     for rid, rel_p, sha in active_rows:
-        p = Path(rel_p)
+        p = Path(str(rel_p).replace("\\", "/"))
         img_p = p if p.is_absolute() else (cfg.data_root / p)
         if img_p.is_file():
             active_ids.append(rid)

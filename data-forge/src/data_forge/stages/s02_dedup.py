@@ -377,8 +377,8 @@ class DedupStage(Stage):
                 err = None
                 need_phash = compute_phash and not phash
                 if (not sha or need_phash) and rec.image_path:
-                    p = Path(rec.image_path)
-                    img_path = p if p.is_absolute() else (config.data_root / rec.image_path)
+                    p = Path(str(rec.image_path).replace("\\", "/"))
+                    img_path = p if p.is_absolute() else (config.data_root / p)
                     if img_path.is_file():
                         try:
                             if not sha:
@@ -507,8 +507,8 @@ class DedupStage(Stage):
             if not rec.image_path:
                 missing_ids.append(rec.id)
                 continue
-            p = Path(rec.image_path)
-            img_path = p if p.is_absolute() else (config.data_root / rec.image_path)
+            p = Path(str(rec.image_path).replace("\\", "/"))
+            img_path = p if p.is_absolute() else (config.data_root / p)
             if not img_path.is_file():
                 missing_ids.append(rec.id)
                 continue

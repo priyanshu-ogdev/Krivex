@@ -254,7 +254,7 @@ class QualityStage(Stage):
             nonlocal supports_domain_hint
             if not rec.image_path:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
-            p = Path(rec.image_path)
+            p = Path(str(rec.image_path).replace("\\", "/"))
             img_path = p if p.is_absolute() else (config.data_root / p)
             ds_max_aspect = max(max_aspect_ratio, 4.0) if rec.source_dataset in _VERTICAL_WEB_UI_DATASETS else max_aspect_ratio
             is_doclaynet_banned = (

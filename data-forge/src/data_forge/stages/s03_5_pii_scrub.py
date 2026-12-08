@@ -78,9 +78,9 @@ class PIIScrubStage(Stage):
 
         def _rel(p: Path) -> str:
             try:
-                return str(p.relative_to(config.data_root))
+                return p.relative_to(config.data_root).as_posix()
             except ValueError:
-                return str(p)
+                return p.as_posix()
 
         # Check if mediapipe is available at all
         test_detector = load_face_detector(min_confidence=face_conf)
@@ -150,8 +150,9 @@ class PIIScrubStage(Stage):
                 from data_forge.inference.client import get_global_image_cache
 
                 cache = get_global_image_cache()
-                scrubbed_cache_path = Path(rec.image_path) if Path(rec.image_path).is_absolute() else (config.data_root / rec.image_path)
-                dst_cache_path = scrubbed_path if _rel(scrubbed_path) == str(scrubbed_path) else (config.data_root / _rel(scrubbed_path))
+                norm_raw = Path(str(rec.image_path).replace("\\", "/"))
+                scrubbed_cache_path = norm_raw if norm_raw.is_absolute() else (config.data_root / norm_raw)
+                dst_cache_path = scrubbed_path if _rel(scrubbed_path) == scrubbed_path.as_posix() else (config.data_root / _rel(scrubbed_path))
                 if modified or exif_rotated:
                     if image_format not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
                         raise ValueError(f"Unsupported image format for face redaction: {image_format}")

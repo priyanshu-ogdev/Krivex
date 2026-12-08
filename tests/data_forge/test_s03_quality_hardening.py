@@ -1048,7 +1048,7 @@ async def test_s03_to_s03_5_to_s04_cache_reuse_clean_and_blurred(tmp_path: Path)
 
     manifest.bulk_create_records(
         [
-            {"source_file": "clean_ui.png", "image_path": "raw/seeclick_web/clean_ui.png", "content_hash_sha256": "a" * 64, "image_width": 640, "image_height": 640},
+            {"source_file": "clean_ui.png", "image_path": r"raw\seeclick_web\clean_ui.png", "content_hash_sha256": "a" * 64, "image_width": 640, "image_height": 640},
             {"source_file": "face_ui.png", "image_path": "raw/seeclick_web/face_ui.png", "content_hash_sha256": "b" * 64, "image_width": 640, "image_height": 640},
         ],
         source_dataset="seeclick_web",

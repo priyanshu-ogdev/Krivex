@@ -46,7 +46,7 @@ class EscalationStage(Stage):
             raw_path = rec.scrubbed_image_path or rec.image_path
             if not raw_path:
                 return None
-            p = Path(raw_path)
+            p = Path(str(raw_path).replace("\\", "/"))
             img_path = p if p.is_absolute() else (config.data_root / p)
             if not img_path.is_file():
                 return None
