@@ -363,24 +363,25 @@ def structure_to_layout_ir(
             })
 
     # Step 3: Verbatim OCR Spatial Fusion
-    # Match each OCR text region to the smallest enclosing leaf element; preserve unmatched
-    # OCR regions (e.g. text directly inside non-leaf banners/containers) as fallback text nodes.
+    # Match each OCR text region to the smallest enclosing text-bearing widget; keep OCR
+    # regions inside containers/cards/lists/tables/images as exact-bbox spatial text nodes
+    # layered strictly above enclosing backgrounds.
     unmatched_ocr_nodes: list[dict[str, Any]] = []
     for region in ocr_regions:
         cx, cy = region["cx"], region["cy"]
         best_candidate: dict[str, Any] | None = None
         smallest_area = float("inf")
+        max_enclosing_z = 14
 
         for node in flat_nodes:
-            # Containers do not receive verbatim text directly (their children do)
-            if not node["is_leaf"] and node["type"] in ("container", "region", "modal"):
-                continue
-
             x1, y1, x2, y2 = node["bbox"]
             # Check center point containment with subtle tolerance
             tol = 0.015
             if (x1 - tol) <= cx <= (x2 + tol) and (y1 - tol) <= cy <= (y2 + tol):
-                # Prefer leaf or smaller component to avoid greedy card capture
+                if int(node["z_index"]) > max_enclosing_z:
+                    max_enclosing_z = int(node["z_index"])
+                if node["type"] not in _TEXT_BEARING_FALLBACK_TYPES:
+                    continue
                 if node["area"] < smallest_area:
                     smallest_area = node["area"]
                     best_candidate = node
@@ -396,7 +397,7 @@ def structure_to_layout_ir(
                 "raw_type": "text_label",
                 "bbox": region["bbox"],
                 "parent": "root",
-                "z_index": 15,
+                "z_index": max_enclosing_z + 1,
                 "raw_label": region["text"],
                 "depth": 1,
                 "is_leaf": True,

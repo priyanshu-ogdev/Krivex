@@ -1328,4 +1328,36 @@ async def test_s05_5_re_runs_after_new_extraction_and_fails_closed_on_unredactab
     })
     assert st.layout_type == "split"
     assert len(st.elements) == 1
+
+    # Stage 5.5 must record stage_history on success so plain resumes skip unchanged records
+    r_idem = manifest.create_record(source_dataset="seeclick_web", image_path="scrubbed/seeclick_web/recheck.png")
+    manifest.update_record(
+        r_idem.id,
+        "test",
+        new_status="structured",
+        scrubbed_image_path="scrubbed/seeclick_web/recheck.png",
+        caption="Clean product dashboard screenshot",
+        ocr_output={"text_regions": []},
+    )
+    res_fresh = await PIITextRedactStage().run(manifest, cfg, [r_idem.id])
+    assert res_fresh.records_processed == 1
+    res_skip = await PIITextRedactStage().run(manifest, cfg, [r_idem.id])
+    assert res_skip.records_processed == 0
+
+    # RoutingStage must ignore safety_tier='borderline'/'unsafe' and offset shard numbering on resume
+    from data_forge.config import StageConfig
+    from data_forge.stages.s07_routing import RoutingStage
+    r_bord = manifest.create_record(source_dataset="seeclick_web", image_path="scrubbed/seeclick_web/recheck.png")
+    manifest.update_record(r_bord.id, "test", new_status="structured", safety_tier="borderline", pii_scrubbed=True)
+    cfg.stages["s07_routing"] = StageConfig(params={"ui_first_ratio": 1.0, "records_per_shard": 1})
+    route_res = await RoutingStage().run(manifest, cfg, [r_rerun.id, r_bord.id])
+    assert route_res.records_processed == 1
+    assert manifest.get_record(r_rerun.id).shard_id == "shard_0000"
+    assert manifest.get_record(r_bord.id).status == "structured"
+
+    r_inc = manifest.create_record(source_dataset="seeclick_web", image_path="scrubbed/seeclick_web/recheck.png")
+    manifest.update_record(r_inc.id, "test", new_status="structured", safety_tier="safe", pii_scrubbed=True)
+    route_res2 = await RoutingStage().run(manifest, cfg, [r_inc.id])
+    assert route_res2.records_processed == 1
+    assert manifest.get_record(r_inc.id).shard_id == "shard_0001"
     manifest.close()

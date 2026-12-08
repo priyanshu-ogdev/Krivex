@@ -39,7 +39,22 @@ class RoutingStage(Stage):
         eligible_records = []
         for start in range(0, len(record_ids), 5000):
             batch = manifest.get_records_by_ids(record_ids[start : start + 5000])
-            eligible_records.extend(r for r in batch if r.status in ("structured", "recaptioned"))
+            eligible_records.extend(
+                r for r in batch
+                if r.status in ("structured", "recaptioned")
+                and getattr(r, "safety_tier", None) not in ("unsafe", "borderline")
+            )
+
+        existing_routed = 0
+        if hasattr(manifest, "_conn") and manifest._conn is not None:
+            try:
+                existing_routed = int(
+                    manifest._conn.execute(
+                        "SELECT COUNT(*) FROM records WHERE status = 'routed'"
+                    ).fetchone()[0]
+                )
+            except Exception:
+                existing_routed = 0
 
         if eligible_records:
             by_ds_queues: dict[str, deque[Any]] = defaultdict(deque)
@@ -77,8 +92,14 @@ class RoutingStage(Stage):
                     "domain": domain_map[rec_id],
                 }
                 if status == "routed":
-                    global_shard = routed // shard_size
-                    item["shard_id"] = f"shard_{global_shard:04d}"
+                    global_idx = existing_routed + routed
+                    global_shard = global_idx // shard_size
+                    assigned_shard = assignment.get("shard_id")
+                    item["shard_id"] = (
+                        assigned_shard
+                        if (existing_routed == 0 and isinstance(assigned_shard, str) and assigned_shard)
+                        else f"shard_{global_shard:04d}"
+                    )
                     routed += 1
                     if domain_map[rec_id] == "ui_first":
                         ui_routed += 1

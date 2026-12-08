@@ -72,6 +72,7 @@ from data_forge.orchestrator import register_stage
 from data_forge.stages.base import Stage, StageResult
 from data_forge.stages.split_identity import source_split_identity
 from data_forge.utils.audit_gate import (
+    eligible_heldout_records,
     eligible_training_records,
     pipeline_config_fingerprint,
     training_pool_fingerprint,
@@ -123,6 +124,7 @@ class ModelDataExportStage(Stage):
 
         if audit is not None:
             training_pool = eligible_training_records(manifest, config.data_root)
+            heldout_pool = eligible_heldout_records(manifest, config.data_root)
             audit_config = config.get_stage("s10_audit")
             if audit.get("threshold") != audit_config.get("pass_rate_threshold", 0.95):
                 raise RuntimeError("Refusing model-data export: audit threshold differs from the current config")
@@ -137,7 +139,9 @@ class ModelDataExportStage(Stage):
                 raise RuntimeError("Refusing model-data export: audited training data changed after the audit")
         else:
             training_pool = manifest.get_training_pool()
+            heldout_pool = manifest.get_heldout()
 
+        qwen_pool = [*training_pool, *heldout_pool]
         critique_records = manifest.get_all_records_with_critique()
         stage_cfg = config.get_stage("s12_model_data_export")
         # Fallback includes all known targets for unit test backward compatibility.
@@ -161,7 +165,7 @@ class ModelDataExportStage(Stage):
             summary["polish_zimage_turbo"] = await loop.run_in_executor(None, self._export_zimage, training_pool, config, root)
         if "polish_qwen_image21" in active_targets:
             summary["polish_qwen_image21"] = await loop.run_in_executor(
-                None, self._export_qwen_image21, training_pool, config, root
+                None, self._export_qwen_image21, qwen_pool, config, root
             )
         if "dpo_alignment" in active_targets:
             summary["dpo_alignment"] = await loop.run_in_executor(None, self._export_dpo_pairs, config, root)
@@ -339,35 +343,32 @@ class ModelDataExportStage(Stage):
         targets_dir.mkdir(parents=True, exist_ok=True)
 
         pool = (
-            manifest_or_pool.get_training_pool()
+            [*manifest_or_pool.get_training_pool(), *manifest_or_pool.get_heldout()]
             if isinstance(manifest_or_pool, Manifest)
             else manifest_or_pool
         )
         raw_records = sorted(pool, key=lambda record: record.id)
 
         # BALANCE-PLAN 2026-11-04: Apply per-source export caps and resample weights
-        # from datasets.yaml before the eligibility gate so the balanced pool is
-        # assembled prior to any per-record pair rejection.
-        #
-        # - export_sample_cap (int): hard upper limit on how many records from this
-        #   source are eligible for export. Records are sorted by aesthetic_score DESC
-        #   so the highest-quality records are always preferred when capping.
-        # - resample_weight (int >= 1): each record is replicated this many times in
-        #   the pool. Replication uses a suffix counter on record.id so each exposure
-        #   gets a unique pair_id in the manifest (required by prepare_dataset's dedup
-        #   gate). The source record is never modified in manifest.db.
+        # strictly to training records (heldout/validation rows remain un-duplicated 1x).
         import copy
         from collections import defaultdict
 
         source_specs = getattr(config, "datasets", {})
-        # Group by source_dataset, apply cap (ranked by aesthetic_score DESC)
-        by_source: dict[str, list[ManifestRecord]] = defaultdict(list)
+        by_source_train: dict[str, list[ManifestRecord]] = defaultdict(list)
+        by_source_heldout: dict[str, list[ManifestRecord]] = defaultdict(list)
         for rec in raw_records:
-            by_source[rec.source_dataset].append(rec)
+            if rec.status == "heldout":
+                by_source_heldout[rec.source_dataset].append(rec)
+            else:
+                by_source_train[rec.source_dataset].append(rec)
 
         balanced_pool: list[ManifestRecord] = []
         balance_log: dict[str, dict[str, Any]] = {}
-        for ds_key, ds_recs in by_source.items():
+        all_ds_keys = sorted(set(by_source_train) | set(by_source_heldout))
+        for ds_key in all_ds_keys:
+            ds_recs = by_source_train.get(ds_key, [])
+            ds_heldout = by_source_heldout.get(ds_key, [])
             spec = source_specs.get(ds_key)
             cap = getattr(spec, "export_sample_cap", None) if spec else None
             weight = getattr(spec, "resample_weight", 1) if spec else 1
@@ -377,6 +378,7 @@ class ModelDataExportStage(Stage):
                 weight = 1
             weight = max(1, weight)
 
+            raw_train_cnt = len(ds_recs)
             # Apply export_sample_cap: rank by aesthetic_score DESC, breaking ties with native_sharpness DESC
             if cap and len(ds_recs) > cap:
                 ds_recs = sorted(
@@ -392,25 +394,24 @@ class ModelDataExportStage(Stage):
                     reverse=True,
                 )[:cap]
 
-            # Apply resample_weight: duplicate records with suffixed IDs
+            # Apply resample_weight to train records only; preserve validation un-replicated
             resampled: list[ManifestRecord] = []
             for rec in ds_recs:
                 for rep in range(weight):
                     if rep == 0:
                         resampled.append(rec)
                     else:
-                        # Shallow copy with a modified id so pair manifest gets a
-                        # unique entry per replication — avoids duplicate pair_id
-                        # rejection in prepare_qwen_pairs_from_manifest.
                         dup = copy.copy(rec)
                         dup.id = f"{rec.id}_rep{rep}"
                         resampled.append(dup)
             balanced_pool.extend(resampled)
+            balanced_pool.extend(ds_heldout)
             balance_log[ds_key] = {
-                "raw": len(list(by_source[ds_key])),
+                "raw": raw_train_cnt,
                 "after_cap": len(ds_recs),
                 "resample_weight": weight,
                 "effective_exposures": len(resampled),
+                "heldout": len(ds_heldout),
             }
 
         log.info("balance_plan_applied", balance_log=balance_log)
@@ -436,6 +437,16 @@ class ModelDataExportStage(Stage):
         split_conflicts = {
             source for source, splits in source_splits.items() if len(splits) > 1
         }
+
+        sha_cache: dict[Path, str] = {}
+
+        def _cached_sha256(path: Path) -> str:
+            res_p = path.resolve()
+            digest = sha_cache.get(res_p)
+            if digest is None:
+                digest = sha256_file(res_p)
+                sha_cache[res_p] = digest
+            return digest
 
         for rec in records:
             if not source_disjoint:
@@ -472,8 +483,8 @@ class ModelDataExportStage(Stage):
             try:
                 link_or_copy(target, target_dest)
                 link_or_copy(condition, condition_dest)
-                target_sha = sha256_file(target)
-                condition_sha = sha256_file(condition)
+                target_sha = _cached_sha256(target)
+                condition_sha = _cached_sha256(condition)
             except (OSError, ValueError) as exc:
                 exclusions.append({
                     "record_id": rec.id,
@@ -565,7 +576,7 @@ class ModelDataExportStage(Stage):
         rec: ManifestRecord, config: PipelineConfig
     ) -> str | None:
         """Return a stable exclusion reason for a Qwen pair candidate."""
-        if rec.status not in ("training_pool", "audited"):
+        if rec.status not in ("training_pool", "audited", "heldout"):
             return "record_not_in_training_pool"
         if rec.domain != "ui_first" or rec.source_dataset in _GENERAL_DESIGN_SOURCES:
             return "not_explicit_ui_source"
@@ -636,10 +647,12 @@ class ModelDataExportStage(Stage):
             structure = rec.structure_output
             if not isinstance(structure, dict):
                 return "structure_output_missing"
-            # Allow OCR-backed condition images on freeform layouts if condition_image was synthesized cleanly
+            # Allow synthesized condition images when OCR regions or >=2 structured elements exist
+            elements = structure.get("elements") or []
             has_ocr_regions = isinstance(rec.ocr_output, dict) and bool(rec.ocr_output.get("text_regions"))
             has_cond = bool((rec.encoding_paths or {}).get("condition_image"))
-            if (structure.get("layout_type") == "freeform" or not structure.get("elements")) and not (has_ocr_regions and has_cond):
+            has_rich_elements = len(elements) >= 2
+            if (structure.get("layout_type") == "freeform" or not elements) and not ((has_ocr_regions or has_rich_elements) and has_cond):
                 return "structure_not_suitable_for_condition"
             try:
                 from data_forge.data.schema_validator import SchemaValidator

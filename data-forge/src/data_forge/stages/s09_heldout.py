@@ -95,20 +95,81 @@ class HeldoutStage(Stage):
         heldout_source_identities: list[str] = []
         if source_disjoint:
             by_source: dict[str, list] = defaultdict(list)
+            ds_to_groups: dict[str, list[str]] = defaultdict(list)
             for rec in encoded:
                 source_identity = source_split_identity(rec)
+                if source_identity not in by_source:
+                    ds_to_groups[str(rec.source_dataset or "unknown")].append(source_identity)
                 by_source[source_identity].append(rec)
 
-            source_order = sorted(by_source)
-            rng.shuffle(source_order)
             target_count = max(1, int(len(encoded) * fraction))
             selected_count = 0
-            for source_identity in source_order:
-                heldout_source_identities.append(source_identity)
-                selected_count += len(by_source[source_identity])
-                heldout_ids.update(rec.id for rec in by_source[source_identity])
-                if selected_count >= target_count:
-                    break
+            has_multi_group_ds = any(len(groups) >= 2 for groups in ds_to_groups.values())
+
+            if not has_multi_group_ds:
+                source_order = sorted(by_source)
+                rng.shuffle(source_order)
+                for source_identity in source_order:
+                    heldout_source_identities.append(source_identity)
+                    selected_count += len(by_source[source_identity])
+                    heldout_ids.update(rec.id for rec in by_source[source_identity])
+                    if selected_count >= target_count:
+                        break
+            else:
+                # Stratified group carving across multi-group datasets: keep at least
+                # 1 group per multi-group dataset in training_pool and carve ~fraction
+                # proportionally without leaking any upstream source_group_id.
+                leftover_multi: list[str] = []
+                leftover_single: list[str] = []
+                reserved_for_train: set[str] = set()
+
+                for ds_key in sorted(ds_to_groups):
+                    groups = sorted(ds_to_groups[ds_key])
+                    rng.shuffle(groups)
+                    if len(groups) < 2:
+                        leftover_single.extend(groups)
+                        continue
+                    reserved_for_train.add(groups[-1])
+                    pickable = groups[:-1]
+                    ds_total = sum(len(by_source[g]) for g in groups)
+                    ds_target = max(1, int(round(ds_total * fraction)))
+                    ds_picked = 0
+                    for g in pickable:
+                        grp_len = len(by_source[g])
+                        # Avoid taking a huge single group unless needed or reasonably sized
+                        if ds_picked == 0 or (ds_picked + grp_len) <= ds_target:
+                            heldout_source_identities.append(g)
+                            heldout_ids.update(rec.id for rec in by_source[g])
+                            ds_picked += grp_len
+                            selected_count += grp_len
+                        else:
+                            leftover_multi.append(g)
+                        if ds_picked >= ds_target:
+                            idx_g = pickable.index(g)
+                            leftover_multi.extend(pickable[idx_g + 1 :])
+                            break
+
+                # If global quota still unmet (e.g., many small datasets), draw from leftover groups
+                if selected_count < target_count:
+                    rng.shuffle(leftover_multi)
+                    for g in leftover_multi:
+                        if g in heldout_source_identities or g in reserved_for_train:
+                            continue
+                        heldout_source_identities.append(g)
+                        heldout_ids.update(rec.id for rec in by_source[g])
+                        selected_count += len(by_source[g])
+                        if selected_count >= target_count:
+                            break
+                if selected_count < target_count:
+                    rng.shuffle(leftover_single)
+                    for g in leftover_single:
+                        if g in heldout_source_identities:
+                            continue
+                        heldout_source_identities.append(g)
+                        heldout_ids.update(rec.id for rec in by_source[g])
+                        selected_count += len(by_source[g])
+                        if selected_count >= target_count:
+                            break
         else:
             for _key, stratum in strata.items():
                 n_heldout = max(1, int(len(stratum) * fraction))

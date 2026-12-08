@@ -90,13 +90,41 @@ def prepare_qwen_pairs_from_manifest(
             raise ValueError(f"Pair {pair_id} has no source-disjoint split assignment")
         if not row.get("source_dataset") or not row.get("source_provenance"):
             raise ValueError(f"Pair {pair_id} is missing source provenance")
-        condition = (root / str(row["condition_image"])).resolve()
-        target = (root / str(row["target_image"])).resolve()
-        try:
-            condition.relative_to(root.resolve())
-            target.relative_to(root.resolve())
-        except ValueError as exc:
-            raise ValueError(f"Pair {pair_id} image path escapes source root") from exc
+        cond_rel_str = str(row["condition_image"]).replace("\\", "/")
+        tgt_rel_str = str(row["target_image"]).replace("\\", "/")
+        cond_rel = Path(cond_rel_str)
+        tgt_rel = Path(tgt_rel_str)
+        if (
+            not cond_rel_str
+            or not tgt_rel_str
+            or cond_rel.is_absolute()
+            or tgt_rel.is_absolute()
+            or ".." in cond_rel.parts
+            or ".." in tgt_rel.parts
+        ):
+            raise ValueError(f"Pair {pair_id} image path escapes source root")
+
+        root_resolved = root.resolve()
+        allowed_roots = [root_resolved]
+        if root_resolved.parent.name == "model_data" and len(root_resolved.parents) >= 2:
+            # Allow link_or_copy symlinks created by s12_model_data_export inside data_root
+            allowed_roots.append(root_resolved.parents[1])
+
+        cand_condition = root / cond_rel
+        cand_target = root / tgt_rel
+        condition = cand_condition.resolve()
+        target = cand_target.resolve()
+
+        def _within_allowed(resolved_p: Path, cand_p: Path) -> bool:
+            if any(resolved_p == base or base in resolved_p.parents for base in allowed_roots[:1]):
+                return True
+            if cand_p.is_symlink() and len(allowed_roots) > 1:
+                data_root_base = allowed_roots[1]
+                return resolved_p == data_root_base or data_root_base in resolved_p.parents
+            return False
+
+        if not _within_allowed(condition, cand_condition) or not _within_allowed(target, cand_target):
+            raise ValueError(f"Pair {pair_id} image path escapes source root")
         if not condition.is_file() or not target.is_file():
             raise ValueError(f"Pair {pair_id} references a missing image")
         condition_sha = _sha256_file(condition)

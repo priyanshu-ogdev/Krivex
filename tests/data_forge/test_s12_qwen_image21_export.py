@@ -224,3 +224,103 @@ class TestQwenImage21Export:
         assert entry["record_id"] == record.id
         assert entry["source_dataset"] == "magicbrush"
 
+    @staticmethod
+    async def _run_heldout_and_export(manifest, config, rec_ids):
+        from data_forge.stages.s09_heldout import HeldoutStage
+
+        config.stages["s09_heldout"] = StageConfig(
+            enabled=True,
+            params={"heldout_fraction": 0.25, "source_disjoint": True, "random_seed": 42},
+        )
+        config.stages["s10_audit"] = StageConfig(enabled=False)
+        config.stages["s12_model_data_export"] = StageConfig(
+            enabled=True,
+            params={"active_targets": ["polish_qwen_image21"]},
+        )
+        await HeldoutStage().run(manifest, config, rec_ids)
+        return await ModelDataExportStage().run(manifest, config, rec_ids)
+
+    def test_s09_stratified_disjoint_and_s12_validation_export_end_to_end(
+        self, manifest, config, data_root, sample_image, tmp_path
+    ):
+        import asyncio
+        from krivex_training.polish.prepare_dataset import prepare_qwen_pairs_from_manifest
+
+        _configure_test_source(config)
+        config.datasets["test_ui"].resample_weight = 3
+        config.datasets["test_ui_b"] = DatasetSpec(
+            display_name="Test UI B",
+            source_type="huggingface",
+            repo_id="example/test-ui-b",
+            category="mobile_ui",
+            training_eligible=True,
+            synthetic_status="real",
+            provenance_url="https://example.test/test-ui-b",
+            quality_tier="gold",
+            training_targets=["polish_qwen_image21"],
+            license_status="verified",
+            revision="b" * 40,
+        )
+
+        condition = data_root / "processed" / "wireframes" / "condition_val.png"
+        condition.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (512, 512), color=(240, 240, 240)).save(condition)
+        target_rel = str(sample_image.relative_to(data_root).as_posix())
+        cond_rel = str(condition.relative_to(data_root).as_posix())
+
+        rec_ids = []
+        for ds, rev in (("test_ui", "a" * 40), ("test_ui_b", "b" * 40)):
+            for grp_idx in range(4):
+                rec = manifest.create_record(
+                    source_dataset=ds,
+                    source_file=f"{ds}_{grp_idx}.png",
+                    image_path=target_rel,
+                    source_group_id=f"{ds}_grp_{grp_idx}",
+                )
+                manifest.update_record(
+                    rec.id,
+                    "s08_encoding",
+                    new_status="encoded",
+                    domain="ui_first",
+                    scrubbed_image_path=target_rel,
+                    license_verified=True,
+                    pii_scrubbed=True,
+                    safety_tier="safe",
+                    caption=f"Production {ds} UI layout screen #{grp_idx}.",
+                    structure_output=_structure(),
+                    encoding_paths={
+                        "z_image_latent": f"processed/latents/{rec.id}.safetensors",
+                        "control_map": f"processed/control/{rec.id}.json",
+                        "condition_image": cond_rel,
+                    },
+                    license_output={"repo_id": f"example/{ds}", "source_revision": rev},
+                )
+                rec_ids.append(rec.id)
+
+        res = asyncio.run(self._run_heldout_and_export(manifest, config, rec_ids))
+        assert res.records_processed > 0
+
+        heldout_recs = manifest.get_heldout()
+        train_recs = manifest.get_training_pool()
+        assert len(heldout_recs) >= 2
+        assert {r.source_dataset for r in heldout_recs} == {"test_ui", "test_ui_b"}
+        assert {r.source_dataset for r in train_recs} == {"test_ui", "test_ui_b"}
+
+        model_dir = config.resolved_paths["model_data_root"] / "polish_qwen_image21"
+        manifest_rows = [
+            json.loads(line)
+            for line in (model_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        val_rows = [row for row in manifest_rows if row["split"] == "validation"]
+        train_rows = [row for row in manifest_rows if row["split"] == "train"]
+        assert len(val_rows) == len(heldout_recs)
+        assert not any(row["record_id"].endswith("_rep1") for row in val_rows)
+        # Train records from test_ui use resample_weight=3
+        ui_a_train = [r for r in train_recs if r.source_dataset == "test_ui"]
+        assert len([r for r in train_rows if r["source_dataset"] == "test_ui"]) == len(ui_a_train) * 3
+
+        prepared = prepare_qwen_pairs_from_manifest(model_dir / "manifest.jsonl", tmp_path / "qwen_pairs")
+        assert (prepared / "train" / "data.parquet").is_file()
+        assert (prepared / "validation" / "data.parquet").is_file()
+

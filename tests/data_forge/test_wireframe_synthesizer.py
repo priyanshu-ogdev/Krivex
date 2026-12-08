@@ -357,3 +357,51 @@ class TestS12ExportWithSynthesizedWireframe:
         assert by_raw[1].text is None  # "Blue button" stripped cleanly instead of rendering "Blue"
         assert by_raw[2].text == "Submit"
         assert by_raw[3].text is None  # icon without OCR match renders cleanly without text
+
+    def test_nested_depth2_buttons_do_not_trigger_modal_scrim_and_card_ocr_stays_positioned(self, tmp_path):
+        """Depth>=2 buttons must not paint full-screen modal scrims and leaf cards must preserve spatial OCR boxes."""
+        structure = {
+            "layout_type": "dashboard",
+            "hierarchy_depth": 3,
+            "background_style": "solid_light",
+            "elements": [
+                {
+                    "type": "container",
+                    "bbox": [0.05, 0.05, 0.95, 0.95],
+                    "children": [
+                        {
+                            "type": "card",
+                            "bbox": [0.10, 0.10, 0.45, 0.80],
+                            "children": [
+                                {"type": "button", "bbox": [0.15, 0.65, 0.40, 0.75], "label": "Upgrade"}
+                            ],
+                        },
+                        {
+                            "type": "card",
+                            "bbox": [0.55, 0.10, 0.90, 0.80],
+                            "children": [],
+                        },
+                    ],
+                }
+            ],
+        }
+        ocr = {
+            "text_regions": [
+                {"text": "Starter Plan", "bbox": [0.60, 0.18, 0.85, 0.26]},
+                {"text": "$29/mo", "bbox": [0.60, 0.62, 0.80, 0.70]},
+            ]
+        }
+        layout = structure_to_layout_ir(structure, ocr, canvas_w=800, canvas_h=600, style="light")
+        card_nodes = [n for n in layout.nodes if n.type == "card"]
+        text_nodes = [n for n in layout.nodes if n.type == "text"]
+        assert len(card_nodes) == 2
+        assert {n.text for n in text_nodes} == {"Starter Plan", "$29/mo"}
+        assert all(n.z_index > max(c.z_index for c in card_nodes) for n in text_nodes)
+
+        out_wf = render_wireframe(layout, tmp_path / "nested_light.png", style="light")
+        with Image.open(out_wf) as img:
+            # Corner background stays light (#F8FAFC = (248, 250, 252)), not darkened by modal scrim
+            assert img.getpixel((2, 2)) == (248, 250, 252)
+            # Nested depth-2 button renders with light-theme accent_color (#0F172A = (15, 23, 42)),
+            # not as an opaque white modal dialog box (#FFFFFF)
+            assert img.getpixel((int(0.38 * 800), int(0.70 * 600))) == (15, 23, 42)

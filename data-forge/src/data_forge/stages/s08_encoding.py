@@ -63,7 +63,11 @@ class EncodingStage(Stage):
         result = StageResult(stage_name=self.name)
 
         records = manifest.get_records_by_ids(record_ids)
-        records = [r for r in records if r.status in ("routed", "encoded")]
+        records = [
+            r for r in records
+            if r.status in ("routed", "encoded")
+            and getattr(r, "safety_tier", None) not in ("unsafe", "borderline")
+        ]
         if not records:
             return result
         if engine is None:
@@ -86,10 +90,11 @@ class EncodingStage(Stage):
 
         def _rel(p: Path) -> str:
             try:
-                return str(p.relative_to(config.data_root))
+                return p.relative_to(config.data_root).as_posix()
             except ValueError:
-                return str(p)
+                return p.as_posix()
 
+        from data_forge.utils import structure_converter as _struct_conv
         from data_forge.utils.wireframe_renderer import RENDERER_SPEC_HASH
 
         stage_cfg = config.get_stage("s08_encoding")
@@ -101,6 +106,7 @@ class EncodingStage(Stage):
         stage_fingerprint_data = {
             "stage_code": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "renderer_hash": RENDERER_SPEC_HASH,
+            "converter_hash": hashlib.sha256(Path(_struct_conv.__file__).read_bytes()).hexdigest(),
             "encoder": vars(encoder_spec) if encoder_spec is not None else None,
             "max_encoding_resolution": max_enc_size,
             "max_aspect_ratio": max_aspect_ratio,
@@ -361,10 +367,12 @@ class EncodingStage(Stage):
                             img_array = np.array(image.convert("L"))
                             edges = cv2.Canny(img_array, canny_low, canny_high)
                             temp_edges_path = edges_path.with_name(f".{edges_path.name}.tmp")
+                            edges_im = PILImage.fromarray(edges)
                             try:
-                                PILImage.fromarray(edges).save(temp_edges_path, format="PNG")
+                                edges_im.save(temp_edges_path, format="PNG")
                                 os.replace(temp_edges_path, edges_path)
                             finally:
+                                edges_im.close()
                                 temp_edges_path.unlink(missing_ok=True)
                             edges_rel_path = _rel(edges_path)
                             record_bytes += edges_path.stat().st_size
@@ -375,6 +383,7 @@ class EncodingStage(Stage):
 
                     control_data["canny_edges_path"] = edges_rel_path
                     control_data["canny_thresholds"] = [canny_low, canny_high]
+                    control_data["wireframe_renderer_hash"] = RENDERER_SPEC_HASH
 
                     _atomic_json(control_path, control_data)
                     encoding_paths["control_map"] = _rel(control_path)
@@ -401,12 +410,14 @@ class EncodingStage(Stage):
                         log.warning("wireframe_synthesis_failed", record_id=rec.id, error=str(e))
 
                 # Needs batched VAE forward pass
+                res_wh = (image.width, image.height)
                 tensor = normalize_for_vae(image_to_tensor(image))
+                image.close()
                 return {
                     "type": "needs_vae",
                     "id": rec.id,
                     "tensor": tensor,
-                    "resolution": (image.width, image.height),
+                    "resolution": res_wh,
                     "z_path": z_path,
                     "encoding_paths": encoding_paths,
                     "record_bytes": record_bytes,

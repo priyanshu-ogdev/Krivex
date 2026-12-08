@@ -452,6 +452,7 @@ class PIITextRedactStage(Stage):
                 return {
                     "id": rec.id,
                     "status": "pii_scrubbed",
+                    "current_status": rec.status,
                     "new_detections": new_detections,
                     "old_detections": list(rec.pii_detections or []),
                     "redacted_count": len(boxes_to_redact) if visual_redaction_applied else 0,
@@ -497,6 +498,7 @@ class PIITextRedactStage(Stage):
                 else:
                     update_item: dict[str, Any] = {
                         "id": res["id"],
+                        "new_status": res["current_status"],
                         "ocr_output": res["ocr_output"],
                         "caption": res["caption"],
                         "source_caption": res["source_caption"],

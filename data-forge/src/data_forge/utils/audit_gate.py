@@ -53,11 +53,11 @@ def pipeline_config_fingerprint(config: PipelineConfig) -> str:
     return digest.hexdigest()
 
 
-def eligible_training_records(
-    manifest: Manifest, data_root: Path
+def _filter_eligible(
+    records: list[ManifestRecord], data_root: Path
 ) -> list[ManifestRecord]:
-    records = []
-    for record in manifest.get_training_pool():
+    eligible: list[ManifestRecord] = []
+    for record in records:
         if (
             record.license_verified is not True
             or record.pii_scrubbed is not True
@@ -71,8 +71,20 @@ def eligible_training_records(
         except (OSError, ValueError):
             continue
         if image_path.is_file():
-            records.append(record)
-    return records
+            eligible.append(record)
+    return eligible
+
+
+def eligible_training_records(
+    manifest: Manifest, data_root: Path
+) -> list[ManifestRecord]:
+    return _filter_eligible(manifest.get_training_pool(), data_root)
+
+
+def eligible_heldout_records(
+    manifest: Manifest, data_root: Path
+) -> list[ManifestRecord]:
+    return _filter_eligible(manifest.get_heldout(), data_root)
 
 
 def training_pool_fingerprint(

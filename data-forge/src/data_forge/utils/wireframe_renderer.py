@@ -42,7 +42,7 @@ def _compute_renderer_hash() -> str:
         fp = asset_dir / name
         if fp.exists():
             hasher.update(fp.read_bytes())
-    hasher.update(b"krivex.layout_renderer.v2.deterministic_fonts_measured_wrap_hidpi")
+    hasher.update(b"krivex.layout_renderer.v2.1.deterministic_fonts_measured_wrap_hidpi_modal_fix")
     return hasher.hexdigest()
 
 
@@ -226,9 +226,16 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
         node_type = str(node.type).lower()
 
         # 0. Modal / Dialog / Floating Overlay with Ambient Scrim & Strong Elevation
-        if node_type in ("modal", "dialog", "popup", "overlay") or int(getattr(node, "z_index", 0)) >= 20:
+        if node_type in ("modal", "dialog", "popup", "overlay"):
+            base_rgba = image.convert("RGBA")
             scrim = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 75))
-            image.paste(Image.alpha_composite(image.convert("RGBA"), scrim).convert("RGB"))
+            composited = Image.alpha_composite(base_rgba, scrim)
+            rgb_composited = composited.convert("RGB")
+            image.paste(rgb_composited)
+            base_rgba.close()
+            scrim.close()
+            composited.close()
+            rgb_composited.close()
             draw = ImageDraw.Draw(image)
             elevation = 5
             shadow_offset_y = 6

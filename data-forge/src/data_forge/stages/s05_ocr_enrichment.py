@@ -73,16 +73,16 @@ class OCREnrichmentStage(Stage):
                     total_text_regions=0,
                     confidence=1.0,
                 )
-                return rec.id, empty_ocr, None
+                return rec.id, rec.status, empty_ocr, None
             ocr_out = None
             last_err = None
             try:
                 raw_path = rec.scrubbed_image_path or rec.image_path
                 if not raw_path:
-                    return rec.id, None, "Image path is missing"
+                    return rec.id, rec.status, None, "Image path is missing"
                 img_path = resolve_data_path(config.data_root, raw_path)
             except Exception as e:
-                return rec.id, None, f"Image path resolution failed: {e}"
+                return rec.id, rec.status, None, f"Image path resolution failed: {e}"
 
             for attempt in range(3):
                 try:
@@ -96,13 +96,13 @@ class OCREnrichmentStage(Stage):
                         await asyncio.sleep(0.5 * (attempt + 1))
 
             if ocr_out:
-                return rec.id, ocr_out, None
-            return rec.id, None, f"OCR inference failed: {last_err or 'no structured result'}"
+                return rec.id, rec.status, ocr_out, None
+            return rec.id, rec.status, None, f"OCR inference failed: {last_err or 'no structured result'}"
 
         stage_cfg = config.get_stage("s05_ocr_enrichment")
         batch_concurrency = max(1, int(stage_cfg.get("batch_size", 320)))
         worker_count = min(batch_concurrency, len(records))
-        done_queue: asyncio.Queue[tuple[str, Any, str | None]] = asyncio.Queue(
+        done_queue: asyncio.Queue[tuple[str, str, Any, str | None]] = asyncio.Queue(
             maxsize=max(64, batch_concurrency * 2)
         )
         rec_iter = iter(records)
@@ -115,7 +115,7 @@ class OCREnrichmentStage(Stage):
                 try:
                     item = await _process(rec)
                 except Exception as exc:
-                    item = (rec.id, None, f"OCR unexpected error: {exc}")
+                    item = (rec.id, rec.status, None, f"OCR unexpected error: {exc}")
                 await done_queue.put(item)
 
         FLUSH_SIZE = 128
@@ -123,7 +123,7 @@ class OCREnrichmentStage(Stage):
         updates: list[dict[str, Any]] = []
         try:
             for _ in range(len(records)):
-                rec_id, ocr_out, error = await done_queue.get()
+                rec_id, current_status, ocr_out, error = await done_queue.get()
                 if error:
                     log.warning("ocr_extraction_failed", record_id=rec_id, error=error)
                     updates.append({
@@ -135,7 +135,11 @@ class OCREnrichmentStage(Stage):
                     failed += 1
                 elif ocr_out is not None:
                     ocr_payload = ocr_out.model_dump() if hasattr(ocr_out, "model_dump") else ocr_out
-                    updates.append({"id": rec_id, "ocr_output": ocr_payload})
+                    updates.append({
+                        "id": rec_id,
+                        "new_status": current_status,
+                        "ocr_output": ocr_payload,
+                    })
                     processed += 1
                 if len(updates) >= FLUSH_SIZE:
                     manifest.bulk_update_records(updates, stage="ocr_enrichment")
