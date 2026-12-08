@@ -152,6 +152,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Scan unpacked os_atlas_desktop_windows files up to configured sample_size, insert net-new rows, and run Stage 2 CLIP dedup.",
     )
+    parser.add_argument(
+        "--repair-stage2",
+        action="store_true",
+        help="Rescue cross-orientation/cross-AR false semantic_duplicates, rebuild FAISS index with aspect-preserving CLIP, and re-run Stage 2 dedup.",
+    )
+    parser.add_argument(
+        "--stage2-only",
+        action="store_true",
+        help="Halt cleanly right after Stage 2 expansion/repair without launching Phase 2 VLM stages.",
+    )
     return parser.parse_args()
 
 
@@ -306,6 +316,101 @@ async def _expand_local_windows_desktop(cfg: Any, manifest: Manifest, *, run_ded
     return {"scanned": len(scanned), "inserted": len(new_ids), "deduped": deduped_cnt}
 
 
+async def _repair_stage2_and_rebuild(cfg: Any, manifest: Manifest) -> dict[str, int]:
+    """Restore incompatible-AR semantic duplicates, rebuild active FAISS index cleanly, and re-run Stage 2."""
+    from data_forge.data.dedup import DedupEngine, _aspect_ratios_compatible
+    from data_forge.stages.s02_dedup import DedupStage
+
+    s2_cfg = cfg.get_stage("s02_dedup")
+    max_ar_diff = float(s2_cfg.get("max_aspect_ratio_diff", 1.35))
+    aspect_preserving = bool(s2_cfg.get("aspect_preserving", True))
+    batch_size = int(s2_cfg.get("embedding_batch_size", 512))
+
+    cur = manifest._conn.cursor()
+    dup_rows = cur.execute(
+        """
+        SELECT r1.id, r1.image_width, r1.image_height, r2.image_width, r2.image_height
+        FROM records r1
+        JOIN records r2 ON r1.duplicate_of = r2.id
+        WHERE r1.status = 'excluded_duplicate'
+          AND r1.exclusion_reason = 'semantic_duplicate'
+          AND COALESCE(r1.image_width, 0) > 0 AND COALESCE(r1.image_height, 0) > 0
+          AND COALESCE(r2.image_width, 0) > 0 AND COALESCE(r2.image_height, 0) > 0
+        """
+    ).fetchall()
+    false_ids = [
+        rid
+        for rid, w1, h1, w2, h2 in dup_rows
+        if not _aspect_ratios_compatible(w1 / h1, w2 / h2, max_ar_diff=max_ar_diff)
+    ]
+    for i in range(0, len(false_ids), 800):
+        chunk = false_ids[i : i + 800]
+        ph = ",".join("?" for _ in chunk)
+        cur.execute(
+            f"""
+            UPDATE records
+            SET status = 'fetched',
+                duplicate_of = NULL,
+                exclusion_reason = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+            WHERE id IN ({ph})
+            """,
+            chunk,
+        )
+    if false_ids:
+        manifest._conn.commit()
+
+    # Rebuild FAISS index cleanly over active post-Stage-2 records so space matches aspect_preserving CLIP
+    active_rows = cur.execute(
+        """
+        SELECT id, image_path
+        FROM records
+        WHERE status IN ('deduped', 'quality_scored', 'pii_scrubbed', 'safety_classified')
+          AND image_path IS NOT NULL
+        ORDER BY rowid ASC
+        """
+    ).fetchall()
+    active_ids: list[str] = []
+    active_paths: list[Path] = []
+    for rid, rel_p in active_rows:
+        p = Path(rel_p)
+        img_p = p if p.is_absolute() else (cfg.data_root / p)
+        if img_p.is_file():
+            active_ids.append(rid)
+            active_paths.append(img_p)
+
+    manifests_dir = cfg.resolved_paths["manifests"]
+    index_path = manifests_dir / "faiss_index.bin"
+    async with ModelEngine.clip_session(cfg) as clip_eng:
+        if active_paths:
+            embs, valid_idx, _ = DedupEngine.generate_embeddings(
+                image_paths=active_paths,
+                clip_model=clip_eng.clip_model,
+                clip_processor=clip_eng.clip_processor,
+                batch_size=batch_size,
+                aspect_preserving=aspect_preserving,
+            )
+            valid_ids = [active_ids[i] for i in valid_idx]
+            de = DedupEngine(
+                similarity_threshold=float(s2_cfg.get("similarity_threshold", 0.95)),
+                index_type=s2_cfg.get("faiss_index_type", "Flat"),
+                nprobe=int(s2_cfg.get("faiss_nprobe", 64)),
+                max_aspect_ratio_diff=max_ar_diff,
+            )
+            de.build_index(embs, valid_ids)
+            de.save_index(index_path)
+            de.cleanup()
+
+        fetched_ids = [r[0] for r in cur.execute("SELECT id FROM records WHERE status='fetched' ORDER BY rowid ASC").fetchall()]
+        re_deduped = 0
+        if fetched_ids:
+            for i in range(0, len(fetched_ids), 10000):
+                s2_res = await DedupStage().run(manifest, cfg, fetched_ids[i : i + 10000], engine=clip_eng)
+                re_deduped += int((s2_res.metadata or {}).get("surviving_records", 0))
+
+    return {"false_dupes_reset": len(false_ids), "index_rebuilt_vectors": len(active_ids), "re_deduped_survivors": re_deduped}
+
+
 def _print_phase2_summary(manifest: Manifest) -> None:
     rows = manifest._conn.execute(
         """
@@ -341,8 +446,13 @@ async def _async_main(args: argparse.Namespace) -> None:
             curated_summary = _rescue_curated_ui_exclusions(manifest)
             print("RESCUE_CURATED_UI_SUMMARY:", json.dumps(curated_summary), flush=True)
         if args.expand_windows_desktop:
-            win_summary = await _expand_local_windows_desktop(cfg, manifest, run_dedup=True)
+            win_summary = await _expand_local_windows_desktop(cfg, manifest, run_dedup=not args.repair_stage2)
             print("EXPAND_WINDOWS_SUMMARY:", json.dumps(win_summary), flush=True)
+        if args.repair_stage2:
+            s2_repair_summary = await _repair_stage2_and_rebuild(cfg, manifest)
+            print("REPAIR_STAGE2_SUMMARY:", json.dumps(s2_repair_summary), flush=True)
+        if args.stage2_only:
+            return
 
         if not args.skip_prebudget:
             caps: dict[str, int] = {}

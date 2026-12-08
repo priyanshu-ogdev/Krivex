@@ -556,5 +556,55 @@ class TestDedupStage:
         assert r3_after.status == "excluded_low_quality"
         assert "below_min_resolution" in r3_after.exclusion_reason
 
+    def test_dedup_batch_aspect_ratio_guard_prevents_cross_orientation_collapse(self):
+        engine = DedupEngine(similarity_threshold=0.90, max_aspect_ratio_diff=1.35)
+        v = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        embeddings = np.stack([v, v, v, v])
+        record_ids = ["mobile_portrait", "web_landscape", "desktop_16_10", "near_sq_a"]
+        aspect_ratios = [1440 / 3120, 1920 / 1080, 2560 / 1600, 1000 / 1050]
+
+        dups, survivors = engine.dedup_batch(
+            embeddings, record_ids, aspect_ratios=aspect_ratios, max_aspect_ratio_diff=1.35
+        )
+        # mobile_portrait cannot suppress web_landscape, desktop_16_10, or near_sq_a;
+        # desktop_16_10 (1.60) collapses into web_landscape (1.78, ratio 1.11 <= 1.35).
+        assert dups == [("desktop_16_10", "web_landscape", pytest.approx(1.0, abs=1e-4))]
+        assert [record_ids[i] for i in survivors] == ["mobile_portrait", "web_landscape", "near_sq_a"]
+
+    def test_search_existing_aspect_ratio_guard_looks_past_incompatible_neighbor(self):
+        engine = DedupEngine(similarity_threshold=0.90, max_aspect_ratio_diff=1.35)
+        v0 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        v1 = np.array([0.995, 0.05, 0.0], dtype=np.float32)
+        engine.build_index(np.stack([v0, v1]), ["base_portrait", "base_landscape"])
+
+        hist_ar = {"base_portrait": 1440 / 3120, "base_landscape": 1920 / 1080}
+        q0 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        q1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        dups, survivors = engine.search_existing(
+            np.stack([q0, q1]),
+            ["new_web", "new_square"],
+            k=24,
+            aspect_ratios=[1920 / 1080, 1.0],
+            historical_aspect_ratios=hist_ar,
+        )
+        assert dups == [("new_web", "base_landscape", pytest.approx(0.9987, abs=1e-2))]
+        assert survivors == [1]
+
+    def test_letterbox_pil_square_preserves_full_ui_edges(self):
+        from data_forge.data.dedup import _letterbox_pil_square
+
+        wide = Image.new("RGB", (1920, 1080), color=(240, 240, 240))
+        # Put distinct blue left sidebar that center_crop would have chopped off
+        for y in range(1080):
+            for x in range(120):
+                wide.putpixel((x, y), (20, 80, 220))
+        boxed = _letterbox_pil_square(wide, 336, fill_rgb=(123, 117, 104))
+        assert boxed.size == (336, 336)
+        # Top pad should equal neutral fill_rgb, while left-mid pixel preserves blue sidebar
+        assert boxed.getpixel((10, 5)) == (123, 117, 104)
+        left_mid = boxed.getpixel((8, 168))
+        assert left_mid[2] > left_mid[0] + 100
+
+
 
 

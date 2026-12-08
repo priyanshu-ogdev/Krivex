@@ -68,6 +68,8 @@ stages:
     similarity_threshold: 0.95
     eval_overlap_threshold: 0.90
     group_similarity_threshold: 0.88
+    max_aspect_ratio_diff: 1.35
+    aspect_preserving: true
   s03_quality:
     enabled: true
     aesthetic_score_threshold: 0.70

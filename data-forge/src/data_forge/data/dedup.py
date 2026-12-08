@@ -19,6 +19,42 @@ from data_forge.logging_setup import get_logger
 log = get_logger("data.dedup")
 
 
+def _aspect_ratios_compatible(
+    ar_a: float | None,
+    ar_b: float | None,
+    max_ar_diff: float = 1.35,
+) -> bool:
+    """Return True if two image aspect ratios (W/H) share compatible orientation and proportion."""
+    if ar_a is None or ar_b is None or ar_a <= 0 or ar_b <= 0 or max_ar_diff <= 0:
+        return True
+    a_near_sq = min(ar_a, 1.0 / ar_a) >= 0.85
+    b_near_sq = min(ar_b, 1.0 / ar_b) >= 0.85
+    if not (a_near_sq and b_near_sq):
+        if (ar_a > 1.0 and ar_b < 1.0) or (ar_a < 1.0 and ar_b > 1.0):
+            return False
+    return max(ar_a / ar_b, ar_b / ar_a) <= max_ar_diff
+
+
+def _letterbox_pil_square(img: Any, target_size: int, fill_rgb: tuple[int, int, int] = (123, 117, 104)) -> Any:
+    """Resize preserving full aspect ratio (long edge == target_size) and pad symmetrically onto fill_rgb."""
+    from PIL import Image
+
+    w, h = img.size
+    if w <= 0 or h <= 0 or target_size <= 0:
+        return img
+    scale = target_size / float(max(w, h))
+    nw = max(1, min(target_size, int(round(w * scale))))
+    nh = max(1, min(target_size, int(round(h * scale))))
+    resized = img.resize((nw, nh), Image.Resampling.BICUBIC) if (nw, nh) != (w, h) else img
+    canvas = Image.new("RGB", (target_size, target_size), fill_rgb)
+    left = (target_size - nw) // 2
+    top = (target_size - nh) // 2
+    canvas.paste(resized, (left, top))
+    if resized is not img:
+        resized.close()
+    return canvas
+
+
 class DedupEngine:
     """FAISS-powered deduplication engine with GPU/multi-core acceleration and atomic persistence."""
 
@@ -28,11 +64,13 @@ class DedupEngine:
         index_type: str = "Flat",
         nprobe: int = 64,
         use_gpu: bool = True,
+        max_aspect_ratio_diff: float = 1.35,
     ) -> None:
         self._threshold = similarity_threshold
         self._index_type = index_type
         self._nprobe = nprobe
         self._use_gpu = use_gpu
+        self._max_aspect_ratio_diff = max_aspect_ratio_diff
         self._index: Any = None
         self._gpu_res: Any = None
         self._is_gpu_index: bool = False
@@ -162,6 +200,9 @@ class DedupEngine:
         embeddings: np.ndarray,
         record_ids: list[str],
         threshold: float | None = None,
+        *,
+        aspect_ratios: list[float | None] | None = None,
+        max_aspect_ratio_diff: float | None = None,
     ) -> tuple[list[tuple[str, str, float]], list[int]]:
         """Intra-batch deduplication: identify pairs within the batch that are semantic duplicates.
 
@@ -177,6 +218,7 @@ class DedupEngine:
             return [], list(range(n))
 
         thresh = threshold if threshold is not None else self._threshold
+        ar_diff_limit = self._max_aspect_ratio_diff if max_aspect_ratio_diff is None else max_aspect_ratio_diff
         emb_norm = np.copy(embeddings)
         faiss.normalize_L2(emb_norm)
         d = emb_norm.shape[1]
@@ -196,12 +238,16 @@ class DedupEngine:
                 continue
 
             query_id = record_ids[i]
+            ar_i = aspect_ratios[i] if aspect_ratios is not None and i < len(aspect_ratios) else None
             for sim, j in zip(scores[i], indices[i]):
                 # j <= i means self or previous record
                 if j <= i or j in excluded_indices or j >= n:
                     continue
 
                 if float(sim) >= thresh:
+                    ar_j = aspect_ratios[j] if aspect_ratios is not None and j < len(aspect_ratios) else None
+                    if not _aspect_ratios_compatible(ar_i, ar_j, max_ar_diff=ar_diff_limit):
+                        continue
                     match_id = record_ids[j]
                     excluded_indices.add(j)
                     duplicates.append((match_id, query_id, float(sim)))
@@ -222,6 +268,10 @@ class DedupEngine:
         record_ids: list[str],
         threshold: float | None = None,
         k: int = 5,
+        *,
+        aspect_ratios: list[float | None] | None = None,
+        historical_aspect_ratios: dict[str, float] | None = None,
+        max_aspect_ratio_diff: float | None = None,
     ) -> tuple[list[tuple[str, str, float]], list[int]]:
         """Search surviving candidates against the persistent FAISS index.
 
@@ -235,22 +285,28 @@ class DedupEngine:
         import faiss
 
         thresh = threshold if threshold is not None else self._threshold
+        ar_diff_limit = self._max_aspect_ratio_diff if max_aspect_ratio_diff is None else max_aspect_ratio_diff
         emb_norm = np.copy(embeddings)
         faiss.normalize_L2(emb_norm)
 
-        k_search = min(k, self._index.ntotal)
+        effective_k = max(k, 24) if (aspect_ratios is not None and historical_aspect_ratios) else k
+        k_search = min(effective_k, self._index.ntotal)
         scores, indices = self._index.search(emb_norm, k_search)
 
         historical_duplicates: list[tuple[str, str, float]] = []
         survivor_indices: list[int] = []
 
         for i, q_id in enumerate(record_ids):
+            ar_q = aspect_ratios[i] if aspect_ratios is not None and i < len(aspect_ratios) else None
             matched = False
             for sim, j in zip(scores[i], indices[i]):
                 if j < 0 or j >= len(self._id_map):
                     continue
                 if float(sim) >= thresh:
                     match_id = self._id_map[j]
+                    ar_m = historical_aspect_ratios.get(match_id) if historical_aspect_ratios else None
+                    if not _aspect_ratios_compatible(ar_q, ar_m, max_ar_diff=ar_diff_limit):
+                        continue
                     historical_duplicates.append((q_id, match_id, float(sim)))
                     matched = True
                     break
@@ -435,22 +491,36 @@ class DedupEngine:
 
     @staticmethod
     def _preprocess_clip_fast_worker(args: tuple[Any, ...]) -> tuple[int, Any, str | None]:
-        """Parallel worker: decode + alpha composite -> exact Torchvision CLIP uint8 CHW crop."""
+        """Parallel worker: decode + alpha composite -> aspect-preserving or center-crop CLIP uint8 CHW tensor."""
         import torch
 
-        if len(args) == 5:
+        if len(args) == 6:
+            orig_idx, local_idx, p, ip, dst_buf, aspect_preserving = args
+        elif len(args) == 5:
             orig_idx, local_idx, p, ip, dst_buf = args
+            aspect_preserving = True
         else:
             orig_idx, p, ip = args
-            local_idx, dst_buf = -1, None
+            local_idx, dst_buf, aspect_preserving = -1, None, True
         try:
             rgb = DedupEngine._load_rgb_image(p)
-            try:
-                t = torch.from_numpy(np.array(rgb, copy=True)).permute(2, 0, 1)
-            finally:
+            crop_sz = getattr(ip, "crop_size", None)
+            ch = int(crop_sz["height"] if isinstance(crop_sz, dict) else getattr(crop_sz, "height", 0) or 0)
+            cw = int(crop_sz["width"] if isinstance(crop_sz, dict) else getattr(crop_sz, "width", 0) or 0)
+            if aspect_preserving and ch > 0 and ch == cw:
+                mean_vals = getattr(ip, "image_mean", (0.48145, 0.45782, 0.40821))
+                fill_rgb = tuple(int(round(float(m) * 255.0)) for m in mean_vals[:3])
+                boxed = _letterbox_pil_square(rgb, ch, fill_rgb=fill_rgb)
                 rgb.close()
-            t = ip.resize(t, size=ip.size, resample=getattr(ip, "resample", None))
-            t = ip.center_crop(t, size=ip.crop_size)
+                t = torch.from_numpy(np.array(boxed, copy=True)).permute(2, 0, 1)
+                boxed.close()
+            else:
+                try:
+                    t = torch.from_numpy(np.array(rgb, copy=True)).permute(2, 0, 1)
+                finally:
+                    rgb.close()
+                t = ip.resize(t, size=ip.size, resample=getattr(ip, "resample", None))
+                t = ip.center_crop(t, size=ip.crop_size)
             if dst_buf is not None:
                 dst_buf[local_idx].copy_(t)
                 return orig_idx, local_idx, None
@@ -482,6 +552,7 @@ class DedupEngine:
         clip_processor: Any,
         batch_size: int = 256,
         device: str | None = None,
+        aspect_preserving: bool = True,
     ) -> tuple[np.ndarray, list[int], list[int]]:
         """Generate CLIP embeddings with multi-core CPU crop/resize and double-buffered GPU execution.
 
@@ -574,7 +645,7 @@ class DedupEngine:
                             slot_buf = ring_bufs[batch_idx % 4] if ring_bufs is not None else None
                             indexed_slice = (
                                 [
-                                    (batch_start + offset, offset, p, fast_ip, slot_buf)
+                                    (batch_start + offset, offset, p, fast_ip, slot_buf, aspect_preserving)
                                     for offset, p in enumerate(batch_slice)
                                 ]
                                 if slot_buf is not None

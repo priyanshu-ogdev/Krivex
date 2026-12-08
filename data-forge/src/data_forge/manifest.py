@@ -1114,6 +1114,27 @@ class Manifest:
         ).fetchall()
         return [r["id"] for r in rows]
 
+    def get_aspect_ratios(self, record_ids: list[str]) -> dict[str, float]:
+        """Fetch {record_id: width / height} in bulk for records with valid dimensions."""
+        if not record_ids:
+            return {}
+        out: dict[str, float] = {}
+        chunk_size = 900
+        for i in range(0, len(record_ids), chunk_size):
+            batch = record_ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(
+                f"""SELECT id, image_width, image_height
+                    FROM records
+                    WHERE id IN ({placeholders})
+                      AND COALESCE(image_width, 0) > 0
+                      AND COALESCE(image_height, 0) > 0""",
+                batch,
+            ).fetchall()
+            for r in rows:
+                out[r["id"]] = float(r["image_width"]) / float(r["image_height"])
+        return out
+
     # ── Dataset Versions ──────────────────────────────────────────────────
 
     def create_dataset_version(

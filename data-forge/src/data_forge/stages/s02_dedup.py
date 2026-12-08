@@ -15,7 +15,7 @@ from typing import Any, ClassVar
 import numpy as np
 
 from data_forge.config import PipelineConfig
-from data_forge.data.dedup import DedupEngine
+from data_forge.data.dedup import DedupEngine, _letterbox_pil_square
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
 from data_forge.orchestrator import register_stage
@@ -35,12 +35,13 @@ def _is_image_cell(val: Any) -> bytes | None:
     return None
 
 
-def _eval_firewall_fingerprint(eval_root: Path) -> tuple[str, list[Path], list[Path]]:
+def _eval_firewall_fingerprint(eval_root: Path, *, aspect_preserving: bool = True) -> tuple[str, list[Path], list[Path]]:
     img_files = sorted(
         p for p in eval_root.rglob("*") if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
     )
     pq_files = sorted(p for p in eval_root.rglob("*.parquet") if p.is_file())
     digest = hashlib.sha256()
+    digest.update(f"ap={int(aspect_preserving)}\n".encode("utf-8"))
     for p in (*img_files, *pq_files):
         st = p.stat()
         digest.update(f"{p.relative_to(eval_root).as_posix()}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
@@ -53,12 +54,13 @@ def _load_or_build_eval_firewall(
     clip_model: Any | None,
     clip_processor: Any | None,
     batch_size: int = 256,
+    aspect_preserving: bool = True,
 ) -> tuple[set[str], Any | None]:
     """Build or reuse cached exact-SHA256 + CLIP FAISS firewall over heldout/external_eval."""
     if not eval_root.exists():
         return set(), None
 
-    fp, img_files, pq_files = _eval_firewall_fingerprint(eval_root)
+    fp, img_files, pq_files = _eval_firewall_fingerprint(eval_root, aspect_preserving=aspect_preserving)
     if not img_files and not pq_files:
         return set(), None
 
@@ -129,6 +131,7 @@ def _load_or_build_eval_firewall(
             clip_model=clip_model,
             clip_processor=clip_processor,
             batch_size=min(batch_size, 256),
+            aspect_preserving=aspect_preserving,
         )
         if len(loose_embs) > 0:
             clip_vecs.append(loose_embs)
@@ -139,6 +142,12 @@ def _load_or_build_eval_firewall(
         import pyarrow.parquet as pq
         from PIL import Image, ImageOps
 
+        ip_obj = getattr(clip_processor, "image_processor", clip_processor)
+        crop_sz = getattr(ip_obj, "crop_size", None)
+        ap_target = int(crop_sz["height"] if isinstance(crop_sz, dict) else getattr(crop_sz, "height", 0) or 0)
+        mean_vals = getattr(ip_obj, "image_mean", (0.48145, 0.45782, 0.40821))
+        ap_fill = tuple(int(round(float(m) * 255.0)) for m in mean_vals[:3]) if isinstance(mean_vals, (list, tuple)) and len(mean_vals) >= 3 else (123, 117, 104)
+
         def _decode_blob(raw_b: bytes) -> tuple[str, Any | None]:
             h = hashlib.sha256(raw_b).hexdigest()
             if not need_clip:
@@ -146,6 +155,10 @@ def _load_or_build_eval_firewall(
             try:
                 with Image.open(io.BytesIO(raw_b)) as raw_im:
                     im = ImageOps.exif_transpose(raw_im).convert("RGB")
+                    if aspect_preserving and ap_target > 0:
+                        boxed = _letterbox_pil_square(im, ap_target, fill_rgb=ap_fill)
+                        im.close()
+                        return h, boxed
                     if im.width > 1024 or im.height > 1024:
                         im.thumbnail((768, 768), Image.Resampling.BILINEAR)
                     return h, im
@@ -333,6 +346,8 @@ class DedupStage(Stage):
             or (config.data_root / "heldout")
         ) / "external_eval"
         semantic_enabled = stage_cfg.get("semantic_dedup", False)
+        aspect_preserving = bool(stage_cfg.get("aspect_preserving", True))
+        max_ar_diff = float(stage_cfg.get("max_aspect_ratio_diff", 1.35))
         loop = asyncio.get_running_loop()
         eval_hashes, eval_idx = await loop.run_in_executor(
             None,
@@ -342,6 +357,7 @@ class DedupStage(Stage):
                 engine.clip_model if (semantic_enabled and engine is not None) else None,
                 engine.clip_processor if (semantic_enabled and engine is not None) else None,
                 batch_size=stage_cfg.get("embedding_batch_size", 256),
+                aspect_preserving=aspect_preserving,
             ),
         )
 
@@ -543,6 +559,7 @@ class DedupStage(Stage):
                 clip_model=engine.clip_model,
                 clip_processor=engine.clip_processor,
                 batch_size=batch_size,
+                aspect_preserving=aspect_preserving,
             )
         )
 
@@ -558,6 +575,12 @@ class DedupStage(Stage):
 
         candidate_records = [valid_records[i] for i in valid_indices]
         candidate_ids = [r.id for r in candidate_records]
+        candidate_aspects: list[float | None] = [
+            (float(r.image_width) / float(r.image_height))
+            if (getattr(r, "image_width", None) or 0) > 0 and (getattr(r, "image_height", None) or 0) > 0
+            else None
+            for r in candidate_records
+        ]
 
         if not candidate_ids:
             total_excluded = exact_dupes + len(missing_ids) + len(failed_indices)
@@ -580,26 +603,45 @@ class DedupStage(Stage):
             similarity_threshold=threshold,
             index_type=index_type,
             nprobe=nprobe,
+            max_aspect_ratio_diff=max_ar_diff,
         )
 
-        # Step 2a: Intra-batch deduplication
+        # Step 2a: Intra-batch deduplication (with aspect-ratio & orientation guard)
         intra_dupes, intra_survivor_indices = await loop.run_in_executor(
             None,
-            dedup_engine.dedup_batch,
-            embeddings, candidate_ids, threshold
+            lambda: dedup_engine.dedup_batch(
+                embeddings,
+                candidate_ids,
+                threshold,
+                aspect_ratios=candidate_aspects,
+                max_aspect_ratio_diff=max_ar_diff,
+            ),
         )
         intra_survivor_embeddings = embeddings[intra_survivor_indices]
         intra_survivor_ids = [candidate_ids[i] for i in intra_survivor_indices]
+        intra_survivor_aspects = [candidate_aspects[i] for i in intra_survivor_indices]
 
         # Step 2b: Inter-batch deduplication against persistent index
         index_path = manifests_dir / "faiss_index.bin"
         if index_path.exists():
             await loop.run_in_executor(None, dedup_engine.load_index, index_path)
 
+        hist_aspects = (
+            manifest.get_aspect_ratios(dedup_engine._id_map)
+            if dedup_engine._id_map
+            else {}
+        )
         inter_dupes, true_survivor_indices = await loop.run_in_executor(
             None,
-            dedup_engine.search_existing,
-            intra_survivor_embeddings, intra_survivor_ids, threshold
+            lambda: dedup_engine.search_existing(
+                intra_survivor_embeddings,
+                intra_survivor_ids,
+                threshold,
+                k=24,
+                aspect_ratios=intra_survivor_aspects,
+                historical_aspect_ratios=hist_aspects,
+                max_aspect_ratio_diff=max_ar_diff,
+            ),
         )
         true_survivor_embeddings = intra_survivor_embeddings[true_survivor_indices]
         true_survivor_ids = [intra_survivor_ids[i] for i in true_survivor_indices]
