@@ -57,9 +57,9 @@ datasets:
       images.
     note: Primary graphic design & marketing collateral training corpus for Polish
       tier.
-    # BALANCE-PLAN 2026-11-04: Crello raw=18228 records (65.1% corpus). export_sample_cap=8500
-    # enforced at Stage 12 export time only. Records ranked by aesthetic_score DESC before cap.
-    export_sample_cap: 8500
+    # BALANCE-PLAN 2026-12-08: Keep top 5,000 aesthetic Crello layouts so square marketing posters
+    # don't overshadow interactive desktop/web UIs. Records ranked by aesthetic_score DESC before cap.
+    export_sample_cap: 5000
     # resample_weight not needed; cap achieves target share directly.
     fetch_config:
       download_mode: hf_parquet_images
@@ -168,8 +168,8 @@ datasets:
       laws, patents, tenders, and scientific articles with 11 distinct layout units.'
     note: Cross-domain real-world document layout corpus preventing scientific paper
       distribution collapse.
-    export_sample_cap: 4500
-    resample_weight: 2
+    export_sample_cap: 2500
+    resample_weight: 1
     fetch_config:
       download_mode: hf_parquet_images
       file_patterns:
@@ -316,8 +316,8 @@ datasets:
     # BALANCE-PLAN 2026-11-04: Figma2Code raw=2585 quality_scored (9.2% corpus), severely
     # under-represented relative to its importance as the primary SaaS/Web UI pillar.
     # resample_weight=3 gives each record 3 exposures per epoch (~7,755 effective exposures,
-    # ~31.0% of balanced pool). Implemented via weighted-reservoir sampling in S12 export.
-    resample_weight: 3
+    # resample_weight=4 strengthens SaaS/Figma UI signal without adding wild scrapes.
+    resample_weight: 4
     fetch_config:
       download_mode: figma2code
       file_patterns:
@@ -919,7 +919,7 @@ datasets:
     license_status: verified
     license_notes: Apache-2.0 (AndroidControl Google Research upstream). Real 1080x2400 Material Design 3 mobile app UI screenshots without baked bounding-box overlays.
     note: Closes the Mobile App UI pillar gap with clean high-res Android UIs; restricted to 20 train parquet shards (~9.7 GB).
-    export_sample_cap: 8500
+    export_sample_cap: 6500
     resample_weight: 1
     fetch_config:
       download_mode: hf_parquet_images
@@ -948,8 +948,8 @@ datasets:
     license_url: https://www.apache.org/licenses/LICENSE-2.0
     license_status: verified
     license_notes: Apache-2.0 (moondream/seeclick mirror of NJU-Link/SeeClick). Real 1920x1080 desktop/web screenshots; Stage 3 quality gate filters legacy blogs and missing-font pages.
-    note: Closes the Web/Desktop UI pillar gap alongside Figma2Code; expanded to train shards 0000*-0006* (~45k) so post-Stage-3 survivors reach the 8,500 export cap.
-    export_sample_cap: 8500
+    note: Closes the Web/Desktop UI pillar gap alongside Figma2Code; expanded to train shards 0000*-0006* (~45k) so post-Stage-3 survivors reach the export cap.
+    export_sample_cap: 5500
     resample_weight: 1
     fetch_config:
       download_mode: hf_parquet_images
@@ -982,7 +982,7 @@ datasets:
     license_status: verified
     license_notes: CC-BY-4.0 (confirmed in repo LICENSE and README). 600 real 1440x900 screenshots across 95 open-source Admin, Commerce, Content, and SaaS applications.
     note: High-signal modern React/Tailwind Admin dashboard and SaaS UI pillar addition.
-    resample_weight: 2
+    resample_weight: 4
     fetch_config:
       download_mode: hf_sanitized_files
       file_patterns:
@@ -1008,7 +1008,7 @@ datasets:
     license_notes: MIT (confirmed in repo metadata and README). Real Windows, macOS Retina (2880x1800), and Linux (1920x1080) desktop application screens; filtered strictly to train.json.
     note: Fills the Desktop App / Native OS UI pillar gap without GPT-4o derivative annotations; Stage 2 dedup collapses sequential task frames (101 unique train desktop screens in data.zip).
     export_sample_cap: 4000
-    resample_weight: 2
+    resample_weight: 5
     fetch_config:
       file_patterns:
       - data.zip
@@ -1036,7 +1036,7 @@ datasets:
     license_notes: Apache-2.0 (confirmed in OS-Copilot/OS-Atlas-data README). Real macOS and Linux desktop environment screenshots; _sub* crops excluded via exclude_path_substrings.
     note: Expands Desktop App UI coverage across macOS and Linux environments (~8.6 GB compressed); Stage 2 Eval-Firewall guards against UI-Vision/ScreenSpot overlap.
     export_sample_cap: 4000
-    resample_weight: 1
+    resample_weight: 4
     fetch_config:
       file_patterns:
       - desktop_domain/macos_images.zip
@@ -1067,7 +1067,7 @@ datasets:
     license_notes: Apache-2.0 (confirmed in OS-Copilot/OS-Atlas-data README). 11,769 unique full-resolution Windows desktop screenshots; _sub* crops excluded.
     note: Closes the Desktop App / Windows OS UI pillar gap alongside macOS/Linux OS-Atlas and OmniACT; split archive (~71.5 GB) unpacked automatically via *_aa..ad concatenation.
     export_sample_cap: 4000
-    resample_weight: 1
+    resample_weight: 3
     fetch_config:
       file_patterns:
       - desktop_domain/windows_image_aa
@@ -1081,7 +1081,7 @@ datasets:
       - _sub3
       max_archive_members: 200000
       max_unpacked_bytes: 160000000000
-      sample_size: 4500
+      sample_size: 11769
   figma_slides:
     enabled: true
     display_name: Figma Slide Benchmark (GroundTruthA 4K Presentations)
@@ -1101,7 +1101,7 @@ datasets:
     license_status: verified
     license_notes: CC-BY-4.0 (confirmed on live HF dataset card). 409 real 3840x2160 16:9 Figma presentation slides from *_GroundTruthA/frames/.
     note: High-resolution 4K 16:9 presentation & slide deck layout pillar addition; excludes noisy *_TestA inputs.
-    resample_weight: 2
+    resample_weight: 5
     fetch_config:
       file_patterns:
       - '*_GroundTruthA/frames/*.png'

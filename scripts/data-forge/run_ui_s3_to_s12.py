@@ -42,8 +42,8 @@ UI_VLM_STAGES = [
     "s04_safety",
     "s04_5_escalation",
     "s05_recaption",
-    "s05_ocr_enrichment",
     "s06_structure",
+    "s05_ocr_enrichment",
     "s05_5_pii_text_redact",
 ]
 
@@ -130,6 +130,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Reset non-banned doclaynet/crello rows falsely marked defect_non_design_content/legacy_design_era back to deduped before running.",
     )
+    parser.add_argument(
+        "--rescue-curated-ui",
+        action="store_true",
+        help="Reset figma2code rows with AR<=4.0 (excluded as extreme_aspect_ratio) and complete android_control placeholder/overlay screens back to deduped.",
+    )
     return parser.parse_args()
 
 
@@ -171,6 +176,54 @@ def _rescue_false_phase2_exclusions(manifest: Manifest) -> dict[str, int]:
     return {"doclaynet_rescued": res_doc, "crello_rescued": res_crello}
 
 
+def _rescue_curated_ui_exclusions(manifest: Manifest) -> dict[str, int]:
+    """Restore clean vertical figma2code UIs (<=4:1) and complete android_control screens flagged only for overlay/placeholder."""
+    cur = manifest._conn.cursor()
+    res_figma = cur.execute(
+        """
+        UPDATE records
+        SET status = 'deduped',
+            exclusion_reason = NULL,
+            aesthetic_score = NULL,
+            quality_output_json = NULL,
+            safety_tier = NULL,
+            safety_output_json = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+        WHERE source_dataset = 'figma2code'
+          AND status = 'excluded_low_quality'
+          AND exclusion_reason = 'extreme_aspect_ratio'
+          AND COALESCE(image_width, 0) > 0
+          AND COALESCE(image_height, 0) > 0
+          AND (1.0 * MAX(image_width, image_height) / MAX(1, MIN(image_width, image_height))) <= 4.0
+        """
+    ).rowcount
+    res_android = cur.execute(
+        """
+        UPDATE records
+        SET status = 'deduped',
+            exclusion_reason = NULL,
+            aesthetic_score = NULL,
+            quality_output_json = NULL,
+            safety_tier = NULL,
+            safety_output_json = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+        WHERE source_dataset = 'android_control'
+          AND status = 'excluded_low_quality'
+          AND exclusion_reason = 'defect_broken_layout'
+          AND COALESCE(aesthetic_score, 0.0) >= 0.55
+          AND COALESCE(quality_output_json, '') NOT LIKE '%"is_complete_ui": false%'
+          AND COALESCE(quality_output_json, '') NOT LIKE '%"is_complete_ui":false%'
+          AND (
+            LOWER(COALESCE(quality_output_json, '')) LIKE '%placeholder_content%'
+            OR LOWER(COALESCE(quality_output_json, '')) LIKE '%unloaded_hero%'
+            OR LOWER(COALESCE(quality_output_json, '')) LIKE '%system_overlay%'
+          )
+        """
+    ).rowcount
+    manifest._conn.commit()
+    return {"figma2code_rescued": res_figma, "android_control_rescued": res_android}
+
+
 def _print_phase2_summary(manifest: Manifest) -> None:
     rows = manifest._conn.execute(
         """
@@ -202,6 +255,9 @@ async def _async_main(args: argparse.Namespace) -> None:
         if args.rescue_false_excl:
             rescue_summary = _rescue_false_phase2_exclusions(manifest)
             print("RESCUE_SUMMARY:", json.dumps(rescue_summary), flush=True)
+        if args.rescue_curated_ui:
+            curated_summary = _rescue_curated_ui_exclusions(manifest)
+            print("RESCUE_CURATED_UI_SUMMARY:", json.dumps(curated_summary), flush=True)
 
         if not args.skip_prebudget:
             caps: dict[str, int] = {}

@@ -54,6 +54,8 @@ _DOCLAYNET_EXCLUDED_CATEGORIES = frozenset({
     "patents",
     "laws_and_regulations",
 })
+_VERTICAL_WEB_UI_DATASETS = frozenset({"figma2code"})
+_MOBILE_UI_SYSTEM_TAGS = frozenset({"placeholder_content", "unloaded_hero", "system_overlay"})
 
 
 def _has_excessive_uniform_border(path: Path) -> tuple[bool, float, float]:
@@ -145,8 +147,9 @@ class QualityStage(Stage):
                 return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Below min resolution: {w}x{h}", "exclusion_reason": "below_min_resolution", "w": w, "h": h}
             if w > max_res[0] or h > max_res[1]:
                 return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Above max resolution: {w}x{h}", "exclusion_reason": "above_max_resolution", "w": w, "h": h}
-            if max(w, h) / max(min(w, h), 1) > max_aspect_ratio:
-                return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Extreme aspect ratio: {w}x{h} (>{max_aspect_ratio}:1)", "exclusion_reason": "extreme_aspect_ratio", "w": w, "h": h}
+            ds_max_aspect = max(max_aspect_ratio, 4.0) if rec.source_dataset in _VERTICAL_WEB_UI_DATASETS else max_aspect_ratio
+            if max(w, h) / max(min(w, h), 1) > ds_max_aspect:
+                return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Extreme aspect ratio: {w}x{h} (>{ds_max_aspect}:1)", "exclusion_reason": "extreme_aspect_ratio", "w": w, "h": h}
 
             if rec.source_dataset == "doclaynet" and (rec.source_caption or "").strip().lower() in _DOCLAYNET_EXCLUDED_CATEGORIES:
                 return {
@@ -221,12 +224,25 @@ class QualityStage(Stage):
                         return "defect_broken_layout"
                     if "screenshot_artifact" in ilow or "partial_screenshot" in ilow or "partial_view" in ilow:
                         return "defect_broken_layout"
-                    if "placeholder_content" in ilow or "unloaded_hero" in ilow:
-                        return "defect_broken_layout"
                     if "license_page" in ilow or "readme_cover" in ilow:
                         if ds_name != "doclaynet":
                             return "defect_non_design_content"
-                    if "system_overlay" in ilow or "share_sheet" in ilow or "cookie_banner" in ilow:
+                    if (
+                        "placeholder_content" in ilow
+                        or "unloaded_hero" in ilow
+                        or "system_overlay" in ilow
+                        or "share_sheet" in ilow
+                        or "cookie_banner" in ilow
+                    ):
+                        # Valid AndroidControl Material screens often show status bars or sample skeleton cards;
+                        # preserve them when the overall screen is complete and aesthetically adequate.
+                        if (
+                            ds_name == "android_control"
+                            and any(tag in ilow for tag in _MOBILE_UI_SYSTEM_TAGS)
+                            and quality_out.is_complete_ui is not False
+                            and quality_out.aesthetic_score >= 0.55
+                        ):
+                            continue
                         return "defect_broken_layout"
                     if is_software_ui and (
                         "not_a_software_interface" in ilow

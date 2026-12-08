@@ -3,8 +3,8 @@
 Vulnerabilities Resolved:
 1. Monolithic In-Memory Gather: Replaced with 1,024-record subchunk batches with intermediate SQLite commits.
    Reduces heap RAM from 12.65 GB to <1.0 GB and prevents 100% data loss on interruption.
-2. Invariant Trap (excluded_failed): Deployed canonical safe fallback on timeout/I/O error,
-   strictly guaranteeing excluded_failed = 0.
+2. Strict Failure Hygiene (excluded_failed): Retries transient timeouts/errors and marks
+   unrecoverable inference or missing-image failures as excluded_failed with zero synthetic fallbacks.
 3. Domain-Aware Captioning: Specialized handling for doclaynet (documents) and crello (graphics)
    preventing hallucination of non-existent UI components.
 4. Schema Integrity: Guarantees CaptionOutput conformity across all edge cases.

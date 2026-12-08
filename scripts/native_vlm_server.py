@@ -432,8 +432,9 @@ def _ram_preloader_worker() -> None:
     uri_db = f"file:{os.path.abspath(db_path)}?mode=ro"
 
     def _preload_single(abs_p: str) -> bool:
+        cache_key = _ram_cache_key_for_path(os.path.normpath(abs_p))
         with RAM_CACHE_LOCK:
-            if abs_p in RAM_IMAGE_CACHE:
+            if cache_key in RAM_IMAGE_CACHE or abs_p in RAM_IMAGE_CACHE:
                 return False
         return get_or_load_ram_image(abs_p) is not None
 
@@ -468,7 +469,8 @@ def _ram_preloader_worker() -> None:
                     if not rel_p:
                         continue
                     abs_p = os.path.normpath(os.path.join(data_root, rel_p) if not os.path.isabs(rel_p) else rel_p)
-                    if abs_p not in RAM_IMAGE_CACHE:
+                    cache_key = _ram_cache_key_for_path(abs_p)
+                    if cache_key not in RAM_IMAGE_CACHE and abs_p not in RAM_IMAGE_CACHE:
                         to_load.append(abs_p)
 
             if not to_load:
@@ -516,9 +518,9 @@ _TASK_TARGET_RES: dict[str, float] = {
     "safety": 512.0,
     "quality": 512.0,
     "license": 512.0,
-    "caption": 640.0,
-    "structure": 768.0,
-    "ocr": 768.0,
+    "caption": 768.0,
+    "structure": 896.0,
+    "ocr": 1024.0,
     "audit_caption": 768.0,
     "audit_structure": 768.0,
     "generic": 768.0,
@@ -609,7 +611,7 @@ _TASK_PART_SIZES: dict[str, int] = {
     "safety": 64,
     "quality": 40,
     "license": 48,
-    "caption": 48,
+    "caption": 40,
     "structure": 20,
     "ocr": 20,
     "audit_caption": 20,

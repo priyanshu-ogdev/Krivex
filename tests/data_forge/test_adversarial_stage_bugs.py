@@ -850,6 +850,115 @@ def test_native_vlm_inode_cache_json_stopper_and_phase2_rescue(tmp_path, manifes
         sys.modules.pop(rspec.name, None)
 
 
+@pytest.mark.asyncio
+async def test_dora_pillar_balance_figma_ar_android_tags_and_exif_dims(tmp_path: Path, manifest, config, data_root: Path) -> None:
+    """Verify finalized datasets.yaml/pipeline.yaml balance, figma2code AR<=4.0, android_control tag guard, and EXIF dim sync."""
+    from unittest.mock import MagicMock, patch
+    import importlib.util
+    import sys
+    from PIL import Image, ImageDraw
+    from data_forge.config import StageConfig, load_config
+    from data_forge.inference.structured_output import QualityOutput
+    from data_forge.stages.s03_quality import QualityStage
+    from data_forge.stages.s03_5_pii_scrub import PIIScrubStage
+
+    repo_root = Path(__file__).resolve().parents[2]
+    prod_cfg = load_config(
+        pipeline_yaml=repo_root / "data-forge" / "configs" / "pipeline.yaml",
+        models_yaml=repo_root / "data-forge" / "configs" / "models.yaml",
+        datasets_yaml=repo_root / "data-forge" / "configs" / "datasets.yaml",
+    )
+    assert prod_cfg.datasets["doclaynet"].resample_weight == 1
+    assert prod_cfg.datasets["doclaynet"].export_sample_cap == 2500
+    assert prod_cfg.datasets["os_atlas_desktop_windows"].fetch_config["sample_size"] == 11769
+    for st_name in ("s05_recaption", "s05_ocr_enrichment", "s06_structure"):
+        assert prod_cfg.get_stage(st_name).get("batch_size") == 320
+
+    config.models = {"tier1": prod_cfg.models["tier1"]}
+    config.stages["s03_quality"] = StageConfig(params={
+        "aesthetic_score_threshold": 0.70,
+        "max_aspect_ratio": 2.5,
+        "min_resolution": [400, 400],
+        "max_resolution": [8192, 8192],
+        "purge_legacy_era": True,
+        "require_complete_ui": True,
+    })
+    config.stages["s03_5_pii_scrub"] = StageConfig(params={"face_detection_confidence": 0.72, "blur_kernel_size": 99})
+
+    (data_root / "raw" / "figma2code").mkdir(parents=True, exist_ok=True)
+    (data_root / "raw" / "seeclick_web").mkdir(parents=True, exist_ok=True)
+    (data_root / "raw" / "android_control").mkdir(parents=True, exist_ok=True)
+    p_fig_ok = data_root / "raw" / "figma2code" / "tall_ok.png"
+    p_see_bad = data_root / "raw" / "seeclick_web" / "tall_bad.png"
+    p_and_ok = data_root / "raw" / "android_control" / "screen_ok.jpg"
+    im_fig = Image.new("RGB", (600, 2280), (245, 247, 250))
+    ImageDraw.Draw(im_fig).rectangle((40, 60, 560, 2200), fill=(30, 80, 180))
+    im_fig.save(p_fig_ok)  # AR=3.8
+    Image.new("RGB", (600, 2280), (40, 80, 120)).save(p_see_bad)  # AR=3.8 -> rejected for non-figma2code
+    im_exif = Image.new("RGB", (1200, 800), (245, 247, 250))
+    ImageDraw.Draw(im_exif).rectangle((80, 80, 1120, 720), fill=(25, 110, 90))
+    exif = im_exif.getexif()
+    exif[274] = 6  # 90 deg CW -> upright dims become 800x1200
+    im_exif.save(p_and_ok, format="JPEG", exif=exif)
+
+    r_fig = manifest.create_record(source_dataset="figma2code", image_path="raw/figma2code/tall_ok.png", image_width=600, image_height=2280)
+    r_see = manifest.create_record(source_dataset="seeclick_web", image_path="raw/seeclick_web/tall_bad.png", image_width=600, image_height=2280)
+    r_and = manifest.create_record(source_dataset="android_control", image_path="raw/android_control/screen_ok.jpg", image_width=1200, image_height=800)
+    for rec in (r_fig, r_see, r_and):
+        manifest.update_record(rec.id, "dedup", new_status="deduped")
+
+    fake_engine = MagicMock()
+    fake_engine.vllm_client = MagicMock()
+    q_resp = {
+        "tall_ok.png": QualityOutput(aesthetic_score=0.78, resolution_adequate=True, is_complete_ui=True, design_era="modern", issues=[], confidence=0.95),
+        "screen_ok.jpg": QualityOutput(aesthetic_score=0.74, resolution_adequate=True, is_complete_ui=True, design_era="modern", issues=["placeholder_content", "system_overlay"], confidence=0.95),
+    }
+
+    async def _fake_score(self, image_path, source_dataset=None):
+        return q_resp[Path(image_path).name]
+
+    with patch("data_forge.stages.s03_quality.Tier1Engine.score_quality", new=_fake_score):
+        q_res = await QualityStage().run(manifest, config, [r_fig.id, r_see.id, r_and.id], engine=fake_engine)
+    assert q_res.records_processed == 2
+    assert q_res.records_excluded == 1
+    assert manifest.get_record(r_see.id).exclusion_reason == "extreme_aspect_ratio"
+    assert manifest.get_record(r_fig.id).status == "quality_scored"
+    assert manifest.get_record(r_and.id).status == "quality_scored"
+
+    # EXIF transpose in s03_5 must sync manifest image_width / image_height to upright dimensions (800x1200)
+    with patch("data_forge.stages.s03_5_pii_scrub.load_face_detector", return_value=MagicMock(close=lambda: None)), \
+         patch("data_forge.stages.s03_5_pii_scrub.blur_faces", side_effect=lambda img, det, bk: (img, False, [])):
+        await PIIScrubStage().run(manifest, config, [r_and.id], engine=None)
+    and_after = manifest.get_record(r_and.id)
+    assert and_after.status == "pii_scrubbed"
+    assert (and_after.image_width, and_after.image_height) == (800, 1200)
+
+    # Verify curated-UI rescue helper
+    runner_path = repo_root / "scripts" / "data-forge" / "run_ui_s3_to_s12.py"
+    rspec = importlib.util.spec_from_file_location("run_ui_s3_to_s12_curated_test", runner_path)
+    assert rspec is not None and rspec.loader is not None
+    rmod = importlib.util.module_from_spec(rspec)
+    sys.modules[rspec.name] = rmod
+    try:
+        rspec.loader.exec_module(rmod)
+        f_38 = manifest.create_record(source_dataset="figma2code", image_path="f38.png", image_width=600, image_height=2280)
+        f_48 = manifest.create_record(source_dataset="figma2code", image_path="f48.png", image_width=500, image_height=2400)
+        a_ph = manifest.create_record(source_dataset="android_control", image_path="aph.jpg")
+        a_inc = manifest.create_record(source_dataset="android_control", image_path="ainc.jpg")
+        manifest.update_record(f_38.id, "q", new_status="excluded_low_quality", exclusion_reason="extreme_aspect_ratio")
+        manifest.update_record(f_48.id, "q", new_status="excluded_low_quality", exclusion_reason="extreme_aspect_ratio")
+        manifest.update_record(a_ph.id, "q", new_status="excluded_low_quality", exclusion_reason="defect_broken_layout", aesthetic_score=0.65, quality_output={"is_complete_ui": True, "issues": ["placeholder_content"]})
+        manifest.update_record(a_inc.id, "q", new_status="excluded_low_quality", exclusion_reason="defect_broken_layout", aesthetic_score=0.65, quality_output={"is_complete_ui": False, "issues": ["system_overlay"]})
+        res_cur = rmod._rescue_curated_ui_exclusions(manifest)
+        assert res_cur == {"figma2code_rescued": 1, "android_control_rescued": 1}
+        assert manifest.get_record(f_38.id).status == "deduped"
+        assert manifest.get_record(f_48.id).status == "excluded_low_quality"
+        assert manifest.get_record(a_ph.id).status == "deduped"
+        assert manifest.get_record(a_inc.id).status == "excluded_low_quality"
+    finally:
+        sys.modules.pop(rspec.name, None)
+
+
 
 
 

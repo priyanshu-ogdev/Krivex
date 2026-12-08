@@ -148,7 +148,14 @@ class PIIScrubStage(Stage):
                     link_or_copy(img_path, temp_path)
                     os.replace(temp_path, scrubbed_path)
                 
-                return {"id": rec.id, "status": "pii_scrubbed", "scrubbed_path": _rel(scrubbed_path), "detections": detections}
+                return {
+                    "id": rec.id,
+                    "status": "pii_scrubbed",
+                    "scrubbed_path": _rel(scrubbed_path),
+                    "detections": detections,
+                    "w": img.width if exif_rotated else None,
+                    "h": img.height if exif_rotated else None,
+                }
             except Exception as e:
                 return {"id": rec.id, "status": "error", "error": str(e)}
 
@@ -166,13 +173,17 @@ class PIIScrubStage(Stage):
                     updates: list[dict[str, Any]] = []
                     for res in results:
                         if res["status"] == "pii_scrubbed":
-                            updates.append({
+                            upd: dict[str, Any] = {
                                 "id": res["id"],
                                 "new_status": "pii_scrubbed",
                                 "scrubbed_image_path": res["scrubbed_path"],
                                 "pii_scrubbed": True,
                                 "pii_detections": res["detections"] if res["detections"] else None,
-                            })
+                            }
+                            if res.get("w") and res.get("h"):
+                                upd["image_width"] = res["w"]
+                                upd["image_height"] = res["h"]
+                            updates.append(upd)
                             processed += 1
                         elif res["status"] == "error":
                             log.error("pii_scrub_failed", record_id=res["id"], error=res["error"])
