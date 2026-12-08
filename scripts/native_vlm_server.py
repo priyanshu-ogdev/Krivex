@@ -475,15 +475,15 @@ _TASK_MAX_TOKENS: dict[str, int] = {
 }
 
 _TASK_PART_SIZES: dict[str, int] = {
-    "safety": 80,
-    "quality": 80,
-    "license": 80,
-    "caption": 64,
-    "structure": 48,
-    "ocr": 48,
-    "audit_caption": 48,
-    "audit_structure": 48,
-    "generic": 48,
+    "safety": 64,
+    "quality": 64,
+    "license": 64,
+    "caption": 48,
+    "structure": 32,
+    "ocr": 32,
+    "audit_caption": 32,
+    "audit_structure": 32,
+    "generic": 32,
 }
 
 

@@ -631,8 +631,8 @@ def test_native_vlm_server_double_buffered_batch_preserves_order_and_part_sizes(
     sys.modules[spec.name] = mod
     try:
         spec.loader.exec_module(mod)
-        assert mod._TASK_PART_SIZES["safety"] == 80
-        assert mod._TASK_PART_SIZES["ocr"] == 48
+        assert mod._TASK_PART_SIZES["safety"] == 64
+        assert mod._TASK_PART_SIZES["ocr"] == 32
         assert mod.MAX_RAM_IMAGES == 60_000
 
         seen_parts: list[tuple[str, int]] = []
@@ -661,10 +661,10 @@ def test_native_vlm_server_double_buffered_batch_preserves_order_and_part_sizes(
             for idx, val in enumerate(out):
                 exp_t = "safety" if idx % 2 == 0 else "ocr"
                 assert val == f"{exp_t}:{idx}"
-            # 50 safety fit in 1 part (<=80), 50 ocr split into 48 + 2
+            # 50 safety fit in 1 part (<=64), 50 ocr split into 32 + 18
             assert ("safety", 50) in seen_parts
-            assert ("ocr", 48) in seen_parts
-            assert ("ocr", 2) in seen_parts
+            assert ("ocr", 32) in seen_parts
+            assert ("ocr", 18) in seen_parts
         finally:
             mod._prepare_part_tensors = orig_prep
             mod._infer_prepared_part = orig_infer
