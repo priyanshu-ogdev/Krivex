@@ -100,21 +100,30 @@ class OCREnrichmentStage(Stage):
             return rec.id, None, f"OCR inference failed: {last_err or 'no structured result'}"
 
         stage_cfg = config.get_stage("s05_ocr_enrichment")
-        batch_concurrency = stage_cfg.get("batch_size", 64)
-        sem = asyncio.Semaphore(batch_concurrency)
-        async def _bounded_process(rec):
-            async with sem:
-                return await _process(rec)
+        batch_concurrency = max(1, int(stage_cfg.get("batch_size", 320)))
+        worker_count = min(batch_concurrency, len(records))
+        done_queue: asyncio.Queue[tuple[str, Any, str | None]] = asyncio.Queue(
+            maxsize=max(64, batch_concurrency * 2)
+        )
+        rec_iter = iter(records)
 
-        from data_forge.inference.structured_output import OCROutput
-        SUBCHUNK_SIZE = 1024
+        async def _worker() -> None:
+            while True:
+                rec = next(rec_iter, None)
+                if rec is None:
+                    return
+                try:
+                    item = await _process(rec)
+                except Exception as exc:
+                    item = (rec.id, None, f"OCR unexpected error: {exc}")
+                await done_queue.put(item)
+
         FLUSH_SIZE = 128
-        for chunk_idx in range(0, len(records), SUBCHUNK_SIZE):
-            sub_batch = records[chunk_idx : chunk_idx + SUBCHUNK_SIZE]
-            tasks = [asyncio.create_task(_bounded_process(rec)) for rec in sub_batch]
-            updates: list[dict[str, Any]] = []
-            for fut in asyncio.as_completed(tasks):
-                rec_id, ocr_out, error = await fut
+        workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+        updates: list[dict[str, Any]] = []
+        try:
+            for _ in range(len(records)):
+                rec_id, ocr_out, error = await done_queue.get()
                 if error:
                     log.warning("ocr_extraction_failed", record_id=rec_id, error=error)
                     updates.append({
@@ -135,7 +144,8 @@ class OCREnrichmentStage(Stage):
             if updates:
                 manifest.bulk_update_records(updates, stage="ocr_enrichment")
                 updates.clear()
-            tasks.clear()
+        finally:
+            await asyncio.gather(*workers, return_exceptions=True)
 
         result.records_processed = processed
         result.records_failed = failed

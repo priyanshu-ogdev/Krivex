@@ -422,3 +422,96 @@ async def test_vlm_coordinator_reuses_valid_source_structure_and_strips_groundin
         source_caption_hint="Web or application user interface screenshot",
         image_payload=res_ctx.image_payload,
     )
+
+
+@pytest.mark.asyncio
+async def test_vlm_coordinator_multi_res_tiers_pii_safe_hint_and_refusal_retry(tmp_path: Path) -> None:
+    """High-res UIs get 1024/1280px payloads for Structure/OCR, OCR PII stays out of caption hints, and refusals retry."""
+    from PIL import ImageDraw
+
+    config = PipelineConfig()
+    config.data_root = tmp_path
+    config.stages["s05_recaption"] = StageConfig(params={"ground_with_ocr": True, "batch_size": 320})
+
+    big_img = tmp_path / "scrubbed" / "os_atlas_desktop_windows" / "desk.png"
+    big_img.parent.mkdir(parents=True, exist_ok=True)
+    im = Image.new("RGB", (1920, 1080), (20, 24, 32))
+    ImageDraw.Draw(im).rectangle([100, 100, 1800, 960], fill=(45, 95, 180))
+    im.save(big_img)
+
+    seen_struct_payloads: list[tuple[str, str] | None] = []
+    seen_ocr_payloads: list[tuple[str, str] | None] = []
+    seen_caption_calls: list[dict] = []
+
+    t1 = MagicMock()
+
+    async def _struct(path, image_payload=None):
+        seen_struct_payloads.append(image_payload)
+        return StructureOutput(
+            elements=[UIElement(type="card", label="Main panel", bbox=[0.0, 0.0, 0.98, 0.98])],
+            layout_type="presentation",
+            hierarchy_depth=1,
+            background_style="solid_dark",
+        )
+
+    async def _cap(path, source_caption_hint=None, image_payload=None):
+        seen_caption_calls.append({"hint": source_caption_hint, "payload": image_payload})
+        if len(seen_caption_calls) == 1:
+            return CaptionOutput(
+                caption="As an AI language model I am unable to view this image.",
+                ui_elements_mentioned=[],
+                confidence=0.2,
+            )
+        return CaptionOutput(
+            caption="Dark themed desktop workspace containing a primary panel and action button.",
+            ui_elements_mentioned=["card", "button"],
+            confidence=0.96,
+        )
+
+    t1.extract_structure = AsyncMock(side_effect=_struct)
+    t1.generate_caption = AsyncMock(side_effect=_cap)
+
+    ocr = MagicMock()
+
+    async def _ocr(path, image_payload=None):
+        seen_ocr_payloads.append(image_payload)
+        return OCROutput(
+            text_regions=[
+                TextRegion(text="alice@private.io", bbox=[0.1, 0.1, 0.3, 0.15], role="body"),
+                TextRegion(text="Deploy App", bbox=[0.5, 0.5, 0.7, 0.6], role="button_label"),
+            ],
+            confidence=0.95,
+        )
+
+    ocr.extract_text = AsyncMock(side_effect=_ocr)
+
+    cache = ImagePayloadCache(max_size=16)
+    coord = VLMUnifiedPassCoordinator(config=config, tier1_engine=t1, ocr_engine=ocr, image_cache=cache)
+    rec = ManifestRecord(
+        id="rec_desk_01",
+        source_dataset="os_atlas_desktop_windows",
+        scrubbed_image_path="scrubbed/os_atlas_desktop_windows/desk.png",
+        image_width=1920,
+        image_height=1080,
+        safety_tier="safe",
+        status="safety_classified",
+    )
+    out_ctx = await coord.process_record(
+        VLMRecordContext(record_id=rec.id, manifest_record=rec),
+        run_recaption=True,
+        run_structure=True,
+        run_ocr=True,
+    )
+    assert out_ctx.status == "structured"
+    assert len(seen_caption_calls) == 2
+    assert "As an AI" not in out_ctx.caption_output.caption
+    assert out_ctx.structure_output.layout_type == "split"
+    assert len(out_ctx.structure_output.elements) == 1
+    hint = seen_caption_calls[1]["hint"]
+    assert "Theme: solid_dark" in hint
+    assert "button_label:Deploy App" in hint
+    assert "alice@private.io" not in hint
+    # Confirm higher-resolution encoded payloads were supplied cleanly (different size from 768px caption payload)
+    assert seen_caption_calls[1]["payload"] is not None
+    assert seen_struct_payloads[0] != seen_caption_calls[1]["payload"]
+    assert seen_ocr_payloads[0] != seen_caption_calls[1]["payload"]

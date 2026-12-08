@@ -255,7 +255,10 @@ class StructureOutput(BaseModel):
                         h = abs(y2 - y1)
                         if w <= 0.001 or h <= 0.001:
                             continue
-                        if depth == 0 and not has_children and el_type not in ("container", "canvas", "background", "image"):
+                        if depth == 0 and not has_children and el_type not in (
+                            "container", "canvas", "background", "image",
+                            "card", "modal", "panel", "dashboard", "section", "page", "slide", "poster", "table",
+                        ):
                             if w >= 0.95 and h >= 0.95:
                                 continue
                     except (ValueError, TypeError):
@@ -284,6 +287,9 @@ class StructureOutput(BaseModel):
             "popup": "modal", "dialog": "modal", "overlay": "modal",
             "tabs": "tabbed", "split_view": "split", "details": "detail",
             "single": "freeform", "feed": "list", "timeline": "list",
+            "landing": "split", "hero": "split", "presentation": "split", "slide": "split",
+            "editorial": "split", "document": "list", "article": "list",
+            "report": "grid", "catalog": "grid", "ecommerce": "grid", "gallery": "grid",
         }
         return mapping.get(v_clean, "freeform")
 

@@ -45,6 +45,7 @@ class OCREngine:
             image_payload=image_payload,
             schema=OCROutput,
             max_tokens=max_tokens,  # OCR can produce long output for text-heavy UIs
+            max_dimension=1024,
         )
         return result if isinstance(result, OCROutput) else None
 

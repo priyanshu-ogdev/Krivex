@@ -1258,3 +1258,74 @@ async def test_s04_5_escalation_confidence_gate_blur_hint_and_thinking_json(tmp_
     assert blur_req["chat_template_kwargs"] == {"enable_thinking": True}
     assert blur_req["max_tokens"] == 512
     manifest.close()
+
+
+@pytest.mark.asyncio
+async def test_s05_5_re_runs_after_new_extraction_and_fails_closed_on_unredactable_secret(tmp_path: Path) -> None:
+    """Stage 5.5 must re-scrub records re-extracted after a prior Stage 5.5 run and fail closed when secrets lack valid bbox."""
+    from data_forge.inference.structured_output import StructureOutput
+    from data_forge.stages.s05_5_pii_text_redact import PIITextRedactStage
+
+    cfg = _make_config(tmp_path)
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+    img_p = tmp_path / "scrubbed" / "seeclick_web" / "recheck.png"
+    img_p.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (400, 400), (242, 244, 247)).save(img_p)
+
+    manifest.bulk_create_records(
+        [
+            {"source_file": "r1.png", "image_path": "scrubbed/seeclick_web/recheck.png", "content_hash_sha256": "1" * 64, "image_width": 400, "image_height": 400},
+            {"source_file": "r2.png", "image_path": "scrubbed/seeclick_web/recheck.png", "content_hash_sha256": "2" * 64, "image_width": 400, "image_height": 400},
+        ],
+        source_dataset="seeclick_web",
+        license_verified=True,
+    )
+    r_rerun, r_unred = manifest.query_by_dataset("seeclick_web")
+    manifest.update_record(
+        r_rerun.id, "recaption", new_status="structured", scrubbed_image_path="scrubbed/seeclick_web/recheck.png",
+        caption="Initial clean dashboard", ocr_output={"text_regions": []},
+    )
+    res1 = await PIITextRedactStage().run(manifest, cfg, [r_rerun.id])
+    assert res1.records_processed == 1
+
+    # Simulate rescue + fresh extraction AFTER prior Stage 5.5 timestamp
+    manifest._conn.execute(
+        "INSERT INTO stage_history (record_id, stage, old_status, new_status, reason, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+        (r_rerun.id, "recaption", "deduped", "recaptioned", "rescued", "9999-12-31T23:59:59+00:00"),
+    )
+    manifest._conn.commit()
+    manifest.update_record(
+        r_rerun.id,
+        "test",
+        caption="Account contact user@leak.com",
+        ocr_output={"text_regions": [{"text": "user@leak.com", "bbox": [0.1, 0.1, 0.4, 0.2], "role": "body"}]},
+    )
+    res2 = await PIITextRedactStage().run(manifest, cfg, [r_rerun.id])
+    assert res2.records_processed == 1
+    assert "user@leak.com" not in (manifest.get_record(r_rerun.id).caption or "")
+    assert manifest.get_record(r_rerun.id).scrubbed_image_path == "scrubbed/seeclick_web/recheck.png"
+
+    # Unredactable OCR secret (bbox=None) must fail closed, never promote pii_scrubbed=True
+    manifest.update_record(
+        r_unred.id,
+        "recaption",
+        new_status="structured",
+        scrubbed_image_path="scrubbed/seeclick_web/recheck.png",
+        ocr_output={"text_regions": [{"text": "ghp_1234567890abcdefghijklmn", "bbox": None, "role": "body"}]},
+    )
+    res3 = await PIITextRedactStage().run(manifest, cfg, [r_unred.id])
+    assert res3.records_failed == 1
+    bad_rec = manifest.get_record(r_unred.id)
+    assert bad_rec.status == "excluded_failed"
+    assert bad_rec.exclusion_reason == "pii_unredactable_box"
+    assert bad_rec.pii_scrubbed is False
+
+    # Validate StructureOutput keeps editorial/presentation layouts structured and keeps root cards
+    st = StructureOutput.model_validate({
+        "elements": [{"type": "card", "bbox": [0.0, 0.0, 0.98, 0.98], "label": "Slide canvas"}],
+        "layout_type": "presentation",
+        "hierarchy_depth": 1,
+    })
+    assert st.layout_type == "split"
+    assert len(st.elements) == 1
+    manifest.close()

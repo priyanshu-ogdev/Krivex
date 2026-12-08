@@ -528,6 +528,7 @@ class InferenceClient:
         temperature: float = 0.1,
         image_payload: tuple[str, str] | None = None,
         extra_body: dict[str, Any] | None = None,
+        max_dimension: int = 768,
     ) -> dict[str, Any] | T:
         """Send a completion request to vLLM.
 
@@ -549,7 +550,9 @@ class InferenceClient:
         # Image loading/base64 encoding happens here, concurrently up to the caller's
         # task limit (e.g. 128), so it never steals time from the strict vLLM semaphore.
         # This prevents disk IO latency from starving the GPU's continuous batching.
-        messages = await self._build_messages(prompt, image_path, image_payload=image_payload)
+        messages = await self._build_messages(
+            prompt, image_path, image_payload=image_payload, max_dimension=max_dimension
+        )
         body: dict[str, Any] = {
             "model": self._model_id,
             "messages": messages,
@@ -736,6 +739,7 @@ class InferenceClient:
         prompt: str,
         image_path: Path | None,
         image_payload: tuple[str, str] | None = None,
+        max_dimension: int = 768,
     ) -> list[dict[str, Any]]:
         """Build OpenAI-format messages with optional image."""
         content: list[dict[str, Any]] = []
@@ -775,7 +779,9 @@ class InferenceClient:
                         },
                     })
                 else:
-                    mime, image_data = await asyncio.to_thread(self._encode_image, image_path)
+                    mime, image_data = await asyncio.to_thread(
+                        self._encode_image, image_path, max_dimension
+                    )
                     if mime and image_data:
                         content.append({
                             "type": "image_url",

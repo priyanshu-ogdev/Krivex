@@ -135,26 +135,35 @@ class StructureStage(Stage):
                     "out": structure_out.model_dump(),
                 }
 
-        batch_concurrency = stage_cfg.get("batch_size", 64)
-        sem = asyncio.Semaphore(batch_concurrency)
+        batch_concurrency = max(1, int(stage_cfg.get("batch_size", 320)))
+        worker_count = min(batch_concurrency, len(records))
+        done_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=max(64, batch_concurrency * 2)
+        )
+        rec_iter = iter(records)
 
-        async def _bounded_process(rec: Any) -> dict[str, Any]:
-            async with sem:
-                return await _process(rec)
+        async def _worker() -> None:
+            while True:
+                rec = next(rec_iter, None)
+                if rec is None:
+                    return
+                try:
+                    res_item = await _process(rec)
+                except Exception as exc:
+                    res_item = {
+                        "id": rec.id,
+                        "status": "excluded_failed",
+                        "reason": f"Structure unexpected error: {exc}",
+                        "exclusion_reason": "structure_extraction_failed",
+                    }
+                await done_queue.put(res_item)
 
-        # Hardened Subchunk Execution (1,024 records per batch) with streaming 128-record SQLite flushes
-        SUBCHUNK_SIZE = 1024
         FLUSH_SIZE = 128
-        total_records = len(records)
-        log.info("stage6_subchunked_execution_starting", total_records=total_records, subchunk_size=SUBCHUNK_SIZE)
-
-        for chunk_idx in range(0, total_records, SUBCHUNK_SIZE):
-            sub_batch = records[chunk_idx : chunk_idx + SUBCHUNK_SIZE]
-            tasks = [asyncio.create_task(_bounded_process(rec)) for rec in sub_batch]
-            updates: list[dict[str, Any]] = []
-            subchunk_committed = 0
-            for fut in asyncio.as_completed(tasks):
-                res = await fut
+        workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+        updates: list[dict[str, Any]] = []
+        try:
+            for _ in range(len(records)):
+                res = await done_queue.get()
                 status = res["status"]
                 update_item: dict[str, Any] = {
                     "id": res["id"],
@@ -169,20 +178,14 @@ class StructureStage(Stage):
                     failed += 1
                 updates.append(update_item)
                 if len(updates) >= FLUSH_SIZE:
-                    subchunk_committed += len(updates)
                     manifest.bulk_update_records(updates, stage="structure")
                     updates.clear()
 
             if updates:
-                subchunk_committed += len(updates)
                 manifest.bulk_update_records(updates, stage="structure")
                 updates.clear()
-            log.info(
-                "stage6_subchunk_committed",
-                progress=f"{min(chunk_idx + SUBCHUNK_SIZE, total_records)}/{total_records}",
-                committed=subchunk_committed,
-            )
-            tasks.clear()
+        finally:
+            await asyncio.gather(*workers, return_exceptions=True)
 
         result.records_processed = processed
         result.records_failed = failed

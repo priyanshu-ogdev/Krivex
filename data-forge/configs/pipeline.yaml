@@ -116,12 +116,12 @@ stages:
   s05_ocr_enrichment:
     enabled: true
     batch_size: 320
-    max_ocr_tokens: 2048
+    max_ocr_tokens: 3072
   s06_structure:
     enabled: true
     batch_size: 320
     max_retries_on_schema_fail: 1
-    max_structure_tokens: 2048
+    max_structure_tokens: 3072
   s05_5_pii_text_redact:
     enabled: true
     regex_patterns:

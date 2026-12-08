@@ -93,6 +93,26 @@ def _contains_phone_number(text: str) -> bool:
     return any(_is_plausible_phone(m.group(0)) for m in PHONE_CANDIDATE.finditer(text))
 
 
+_DEFAULT_TEXT_PII_PATTERNS: dict[str, re.Pattern[str]] = {
+    "email": re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"),
+    "ssn": re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+    "credit_card": re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b"),
+    "aws_access_key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    "github_token": re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
+    "api_bearer_key": re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+    "slack_token": re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b"),
+}
+
+
+def contains_sensitive_pii(text: str) -> bool:
+    """Return True if a short label/snippet contains emails, phones, SSNs, cards, or API tokens."""
+    if not text:
+        return False
+    if _contains_phone_number(text):
+        return True
+    return any(pat.search(text) for pat in _DEFAULT_TEXT_PII_PATTERNS.values())
+
+
 @register_stage("s05_5_pii_text_redact")
 class PIITextRedactStage(Stage):
     name = "s05_5_pii_text_redact"
@@ -113,8 +133,8 @@ class PIITextRedactStage(Stage):
         if not records:
             return result
 
-        # Idempotency Filter: Skip records that have already completed pii_text_redact
-        # Checks SQLite stage_history in batches of 900 to prevent re-opening and re-redacting already finalized records
+        # Idempotency Filter: Skip records whose most recent Stage 5.5 redaction happened
+        # AFTER (or at) their latest Stage 5/6 extraction so re-queued/rescued records are re-scrubbed!
         already_redacted: set[str] = set()
         if hasattr(manifest, "_conn") and manifest._conn:
             try:
@@ -122,7 +142,14 @@ class PIITextRedactStage(Stage):
                 id_list = [r.id for r in records]
                 for b_start in range(0, len(id_list), 900):
                     batch = id_list[b_start : b_start + 900]
-                    q = f"SELECT record_id FROM stage_history WHERE stage = 'pii_text_redact' AND record_id IN ({','.join('?' for _ in batch)})"
+                    q = (
+                        "SELECT record_id, "
+                        "MAX(CASE WHEN stage = 'pii_text_redact' THEN timestamp END) AS last_redact, "
+                        "MAX(CASE WHEN stage IN ('recaption', 'structure', 'ocr_enrichment', 'vlm_unified_phase4') THEN timestamp END) AS last_extract "
+                        f"FROM stage_history WHERE record_id IN ({','.join('?' for _ in batch)}) "
+                        "GROUP BY record_id "
+                        "HAVING last_redact IS NOT NULL AND (last_extract IS NULL OR last_redact >= last_extract)"
+                    )
                     already_redacted.update(row[0] for row in cur.execute(q, batch).fetchall())
             except Exception as e:
                 log.warning("failed_querying_stage_history_idempotency", error=str(e))
@@ -147,20 +174,8 @@ class PIITextRedactStage(Stage):
                 except re.error as e:
                     log.warning("invalid_pii_pattern_falling_back", name=name, error=str(e))
 
-        if "email" not in compiled_patterns:
-            compiled_patterns["email"] = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
-        if "ssn" not in compiled_patterns:
-            compiled_patterns["ssn"] = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-        if "credit_card" not in compiled_patterns:
-            compiled_patterns["credit_card"] = re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b")
-        if "aws_access_key" not in compiled_patterns:
-            compiled_patterns["aws_access_key"] = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
-        if "github_token" not in compiled_patterns:
-            compiled_patterns["github_token"] = re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b")
-        if "api_bearer_key" not in compiled_patterns:
-            compiled_patterns["api_bearer_key"] = re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b")
-        if "slack_token" not in compiled_patterns:
-            compiled_patterns["slack_token"] = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b")
+        for pat_key, pat_re in _DEFAULT_TEXT_PII_PATTERNS.items():
+            compiled_patterns.setdefault(pat_key, pat_re)
 
         redaction_token = stage_cfg.get("redaction_token", "[REDACTED]")
         paths = config.paths.resolve(config.data_root) if config.paths else config.resolved_paths
@@ -237,8 +252,11 @@ class PIITextRedactStage(Stage):
                             for r in rec.ocr_output.text_regions
                         ]
 
-                raw_source_path = resolve_data_path(config.data_root, rec.image_path) if rec.image_path else None
-                source_img_path = resolve_data_path(config.data_root, rec.scrubbed_image_path or rec.image_path) if (rec.scrubbed_image_path or rec.image_path) else None
+                source_img_path = (
+                    resolve_data_path(config.data_root, rec.scrubbed_image_path or rec.image_path)
+                    if (rec.scrubbed_image_path or rec.image_path)
+                    else None
+                )
 
                 new_detections: list[str] = []
                 boxes_to_redact: list[list[float]] = []
@@ -274,22 +292,51 @@ class PIITextRedactStage(Stage):
                             unredactable = True
 
                 if unredactable:
-                    new_detections.append("pii_unredactable_box_masked_in_metadata")
-                    log.warning("pii_unredactable_box_metadata_masked", record_id=rec.id)
+                    log.error("pii_unredactable_box_failed_closed", record_id=rec.id, detections=new_detections)
+                    return {
+                        "id": rec.id,
+                        "status": "excluded_failed",
+                        "reason": "OCR detected text PII without valid bounding box; failing closed",
+                        "exclusion_reason": "pii_unredactable_box",
+                        "old_detections": list(rec.pii_detections or []),
+                        "new_detections": new_detections,
+                    }
 
                 # Visual redaction on image pixels: preserves raw/ by allocating in scrubbed/
                 visual_redaction_applied = False
-                final_scrubbed_rel_path = rec.scrubbed_image_path
+                final_scrubbed_rel_path = (
+                    str(rec.scrubbed_image_path).replace("\\", "/")
+                    if rec.scrubbed_image_path
+                    else None
+                )
+                updated_w: int | None = None
+                updated_h: int | None = None
 
-                if boxes_to_redact and source_img_path and source_img_path.is_file():
+                if boxes_to_redact:
+                    if not source_img_path or not source_img_path.is_file():
+                        return {
+                            "id": rec.id,
+                            "status": "excluded_failed",
+                            "reason": "Source image missing for OCR text PII visual redaction",
+                            "exclusion_reason": "image_missing",
+                            "old_detections": list(rec.pii_detections or []),
+                            "new_detections": new_detections,
+                        }
+                    img = None
                     try:
                         with Image.open(source_img_path) as source_image:
                             image_format = source_image.format or "PNG"
-                            # Ensure EXIF orientation is corrected before drawing boxes
-                            transposed = ImageOps.exif_transpose(source_image)
+                            exif_orient = source_image.getexif().get(274, 1) if (
+                                "exif" in source_image.info or source_image.format in ("JPEG", "TIFF", "WEBP", "MPO")
+                            ) else 1
+                            transposed = ImageOps.exif_transpose(source_image) if exif_orient not in (None, 1) else source_image
                             img = transposed.convert("RGB")
+                            if transposed is not source_image:
+                                transposed.close()
 
                         w, h = img.size
+                        if exif_orient not in (None, 1):
+                            updated_w, updated_h = w, h
                         draw = ImageDraw.Draw(img)
 
                         def _sample_surface_fill(x1_p: float, y1_p: float, x2_p: float, y2_p: float) -> tuple[int, int, int]:
@@ -313,6 +360,7 @@ class PIITextRedactStage(Stage):
                             mid = len(samples) // 2
                             return (int(rs[mid]), int(gs[mid]), int(bs[mid]))
 
+                        drawn_boxes = 0
                         for bbox in boxes_to_redact:
                             x1, y1, x2, y2 = bbox
                             if all(0.0 <= coordinate <= 1.0 for coordinate in bbox):
@@ -332,6 +380,17 @@ class PIITextRedactStage(Stage):
                             pad_py2 = min(h, py2 + 1)
                             fill_rgb = _sample_surface_fill(pad_px1, pad_py1, pad_px2, pad_py2)
                             draw.rectangle([pad_px1, pad_py1, pad_px2, pad_py2], fill=fill_rgb)
+                            drawn_boxes += 1
+
+                        if drawn_boxes == 0:
+                            return {
+                                "id": rec.id,
+                                "status": "excluded_failed",
+                                "reason": "All OCR PII boxes collapsed to zero area; failing closed",
+                                "exclusion_reason": "pii_unredactable_box",
+                                "old_detections": list(rec.pii_detections or []),
+                                "new_detections": new_detections,
+                            }
 
                         # Target destination: always write to scrubbed/ directory, never mutate raw/
                         if rec.scrubbed_image_path:
@@ -346,30 +405,53 @@ class PIITextRedactStage(Stage):
                         save_options = {"quality": 95} if save_fmt == "JPEG" else {}
                         img.save(temp_path, format=save_fmt, **save_options)
                         del draw
-                        del img
 
                         # Windows NTFS shared file handle retry loop (up to 10 attempts)
                         for replace_attempt in range(10):
                             try:
                                 os.replace(temp_path, target_dest)
                                 visual_redaction_applied = True
-                                final_scrubbed_rel_path = str(target_dest.relative_to(config.data_root))
+                                try:
+                                    final_scrubbed_rel_path = target_dest.relative_to(config.data_root.resolve()).as_posix()
+                                except ValueError:
+                                    final_scrubbed_rel_path = target_dest.relative_to(config.data_root).as_posix()
                                 break
                             except (PermissionError, OSError) as pe:
                                 if replace_attempt == 9:
-                                    log.warning("pii_image_replace_retry_exhausted", record_id=rec.id, error=str(pe))
+                                    log.error("pii_image_replace_retry_exhausted", record_id=rec.id, error=str(pe))
                                     if temp_path.exists():
                                         try:
                                             temp_path.unlink()
                                         except Exception:
                                             pass
                                 time.sleep(0.15 * (replace_attempt + 1))
+
+                        if not visual_redaction_applied:
+                            return {
+                                "id": rec.id,
+                                "status": "excluded_failed",
+                                "reason": "Failed to persist visually redacted PII image to disk",
+                                "exclusion_reason": "pii_visual_redaction_failed",
+                                "old_detections": list(rec.pii_detections or []),
+                                "new_detections": new_detections,
+                            }
                     except Exception as img_err:
-                        log.warning("pii_visual_redaction_exception", record_id=rec.id, error=str(img_err))
-                        new_detections.append("pii_visual_box_skipped_metadata_scrubbed")
+                        log.error("pii_visual_redaction_exception", record_id=rec.id, error=str(img_err))
+                        return {
+                            "id": rec.id,
+                            "status": "excluded_failed",
+                            "reason": f"Visual PII redaction failed: {img_err}",
+                            "exclusion_reason": "pii_visual_redaction_failed",
+                            "old_detections": list(rec.pii_detections or []),
+                            "new_detections": new_detections,
+                        }
+                    finally:
+                        if img is not None:
+                            img.close()
 
                 return {
                     "id": rec.id,
+                    "status": "pii_scrubbed",
                     "new_detections": new_detections,
                     "old_detections": list(rec.pii_detections or []),
                     "redacted_count": len(boxes_to_redact) if visual_redaction_applied else 0,
@@ -380,22 +462,19 @@ class PIITextRedactStage(Stage):
                     "structure_output": _sanitize(rec.structure_output),
                     "critique_output": _sanitize(rec.critique_output),
                     "scrubbed_image_path": final_scrubbed_rel_path,
+                    "w": updated_w,
+                    "h": updated_h,
                 }
 
             except Exception as e:
-                log.error("pii_text_redact_exception_sanitizing", record_id=rec.id, error=str(e))
+                log.error("pii_text_redact_exception", record_id=rec.id, error=str(e))
                 return {
                     "id": rec.id,
-                    "new_detections": [f"pii_redact_recovered_{type(e).__name__}"],
+                    "status": "excluded_failed",
+                    "reason": f"PII text redaction exception: {e}",
+                    "exclusion_reason": "pii_text_redact_failed",
                     "old_detections": list(rec.pii_detections or []),
-                    "redacted_count": 0,
-                    "ocr_output": _sanitize(rec.ocr_output),
-                    "caption": _sanitize(rec.caption),
-                    "source_caption": _sanitize(rec.source_caption),
-                    "caption_output": _sanitize(rec.caption_output),
-                    "structure_output": _sanitize(rec.structure_output),
-                    "critique_output": _sanitize(rec.critique_output),
-                    "scrubbed_image_path": rec.scrubbed_image_path,
+                    "new_detections": [f"pii_redact_failed_{type(e).__name__}"],
                 }
 
         updates: list[dict[str, Any]] = []
@@ -405,23 +484,37 @@ class PIITextRedactStage(Stage):
             for coro in asyncio.as_completed(tasks):
                 res = await coro
                 merged_detections = list(dict.fromkeys(res["old_detections"] + res["new_detections"]))
-                update_item: dict[str, Any] = {
-                    "id": res["id"],
-                    "ocr_output": res["ocr_output"],
-                    "caption": res["caption"],
-                    "source_caption": res["source_caption"],
-                    "caption_output": res["caption_output"],
-                    "structure_output": res["structure_output"],
-                    "critique_output": res["critique_output"],
-                    "pii_detections": merged_detections,
-                    "pii_scrubbed": True,
-                }
-                if res.get("scrubbed_image_path"):
-                    update_item["scrubbed_image_path"] = res["scrubbed_image_path"]
+                if res.get("status") == "excluded_failed":
+                    failed += 1
+                    updates.append({
+                        "id": res["id"],
+                        "new_status": "excluded_failed",
+                        "reason": res.get("reason"),
+                        "exclusion_reason": res.get("exclusion_reason"),
+                        "pii_detections": merged_detections,
+                        "pii_scrubbed": False,
+                    })
+                else:
+                    update_item: dict[str, Any] = {
+                        "id": res["id"],
+                        "ocr_output": res["ocr_output"],
+                        "caption": res["caption"],
+                        "source_caption": res["source_caption"],
+                        "caption_output": res["caption_output"],
+                        "structure_output": res["structure_output"],
+                        "critique_output": res["critique_output"],
+                        "pii_detections": merged_detections,
+                        "pii_scrubbed": True,
+                    }
+                    if res.get("scrubbed_image_path"):
+                        update_item["scrubbed_image_path"] = res["scrubbed_image_path"]
+                    if res.get("w") and res.get("h"):
+                        update_item["image_width"] = res["w"]
+                        update_item["image_height"] = res["h"]
 
-                updates.append(update_item)
-                redacted_count += res["redacted_count"]
-                processed += 1
+                    updates.append(update_item)
+                    redacted_count += res["redacted_count"]
+                    processed += 1
 
                 if len(updates) >= 500:
                     manifest.bulk_update_records(updates, stage="pii_text_redact")
@@ -431,7 +524,7 @@ class PIITextRedactStage(Stage):
             manifest.bulk_update_records(updates, stage="pii_text_redact")
 
         result.records_processed = processed
-        result.records_failed = 0
-        result.metadata = {"redaction_token": redaction_token, "regions_redacted": redacted_count}
-        log.info("pii_text_redact_complete", processed=processed, regions_redacted=redacted_count)
+        result.records_failed = failed
+        result.metadata = {"redaction_token": redaction_token, "regions_redacted": redacted_count, "failed": failed}
+        log.info("pii_text_redact_complete", processed=processed, failed=failed, regions_redacted=redacted_count)
         return result

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Any
 
 from data_forge.config import PipelineConfig
@@ -20,40 +21,78 @@ from data_forge.inference.structured_output import CaptionOutput, OCROutput, Str
 from data_forge.inference.tier1 import Tier1Engine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import ManifestRecord
+from data_forge.stages.s05_5_pii_text_redact import contains_sensitive_pii
 from data_forge.utils.caption_hints import resolve_caption_hint
 from data_forge.utils.path_safety import resolve_data_path
 
 log = get_logger("inference.vlm_batch")
 
+_REFUSAL_CAPTION_RE = re.compile(
+    r"^\s*(?:i(?:'m| am)?\s+(?:sorry|unable|cannot|can't)|as an ai|unable to view|no image provided|cannot determine)\b",
+    re.IGNORECASE,
+)
+
+
+def is_refusal_caption(text: str | None) -> bool:
+    """Reject boilerplate VLM refusals so recaption retries rather than exporting junk."""
+    if not isinstance(text, str):
+        return True
+    cleaned = text.strip()
+    return len(cleaned) < 20 or bool(_REFUSAL_CAPTION_RE.match(cleaned))
+
 
 def _build_ocr_layout_hint(
     base_hint: str | None,
-    structure_res: StructureOutput | None,
+    structure_res: StructureOutput | Any | None,
     ocr_res: Any | None,
 ) -> str | None:
-    """Fuse extracted layout_type and OCR visible labels into a concise recaption grounding hint."""
+    """Fuse extracted layout_type, theme, and PII-sanitized OCR visible labels into a caption hint."""
     parts: list[str] = []
     if base_hint:
         parts.append(base_hint)
     if structure_res is not None:
-        ltype = getattr(structure_res, "layout_type", None)
-        elems = getattr(structure_res, "elements", None) or []
+        ltype = (
+            structure_res.get("layout_type")
+            if isinstance(structure_res, dict)
+            else getattr(structure_res, "layout_type", None)
+        )
+        elems = (
+            structure_res.get("elements")
+            if isinstance(structure_res, dict)
+            else getattr(structure_res, "elements", None)
+        ) or []
+        bg_style = (
+            structure_res.get("background_style")
+            if isinstance(structure_res, dict)
+            else getattr(structure_res, "background_style", None)
+        )
         if ltype and ltype != "freeform":
             parts.append(f"Layout pattern: {ltype} (~{len(elems)} primary blocks)")
+        if bg_style:
+            parts.append(f"Theme: {bg_style}")
     if ocr_res is not None:
-        regions = getattr(ocr_res, "text_regions", None) or []
+        regions = (
+            ocr_res.get("text_regions")
+            if isinstance(ocr_res, dict)
+            else getattr(ocr_res, "text_regions", None)
+        ) or []
         seen_txt: set[str] = set()
         snippets: list[str] = []
         for reg in regions:
-            txt = (getattr(reg, "text", None) or "").strip()
-            if not txt or len(txt) > 48:
+            raw_txt = reg.get("text") if isinstance(reg, dict) else getattr(reg, "text", None)
+            txt = (raw_txt or "").strip()
+            if not txt or len(txt) > 48 or contains_sensitive_pii(txt):
                 continue
             low = txt.lower()
             if low in seen_txt:
                 continue
             seen_txt.add(low)
-            snippets.append(txt)
-            if len(snippets) >= 10:
+            role = reg.get("role") if isinstance(reg, dict) else getattr(reg, "role", None)
+            if role in ("heading", "button_label", "tab_label", "menu_item"):
+                snippets.append(f"{role}:{txt}")
+            else:
+                snippets.append(txt)
+            if len(snippets) >= 12:
                 break
         if snippets:
             parts.append("Visible OCR labels: " + " | ".join(snippets))
@@ -115,17 +154,19 @@ class VLMUnifiedPassCoordinator:
     async def _extract_structure_with_retry(
         self,
         ctx: VLMRecordContext,
+        structure_payload: tuple[str, str] | None = None,
     ) -> StructureOutput | None:
         """Extract UI structure with schema validation and retry loop."""
         if ctx.image_path is None:
             return None
 
+        payload_to_use = ctx.image_payload if structure_payload is None else structure_payload
         structure_out = None
         for attempt in range(self.max_structure_retries + 1):
             try:
                 structure_out = await self.tier1.extract_structure(
                     ctx.image_path,
-                    image_payload=ctx.image_payload,
+                    image_payload=payload_to_use,
                 )
                 if structure_out is not None:
                     out_dict = structure_out.model_dump()
@@ -182,6 +223,8 @@ class VLMUnifiedPassCoordinator:
         # the server uses task-native resolution (640px/768px) and hits RAM_IMAGE_CACHE across calls.
         tier1_client = getattr(self.tier1, "_client", None)
         use_local_path = isinstance(tier1_client, InferenceClient) and tier1_client.is_local
+        struct_payload: tuple[str, str] | None = None
+        ocr_payload: tuple[str, str] | None = None
         if use_local_path:
             try:
                 if ctx.image_path.stat().st_size <= 0:
@@ -193,11 +236,30 @@ class VLMUnifiedPassCoordinator:
                 return ctx
             ctx.image_payload = None
         else:
-            # Remote server or test mock: pre-cache payload once in worker thread at >=768px
+            # Remote/vLLM host: pre-encode task-calibrated sizes when source dims > 768px
+            # (keeps small <=768px / synthetic test inputs sharing a single 768px payload cleanly).
+            ds = getattr(rec, "source_dataset", None)
+            nw = int(getattr(rec, "image_width", 0) or 0)
+            nh = int(getattr(rec, "image_height", 0) or 0)
+            max_native = max(nw, nh)
+            ar_native = (max(nw, nh) / max(1, min(nw, nh))) if (nw > 0 and nh > 0) else 1.0
             try:
                 ctx.image_payload = await asyncio.to_thread(
                     self.image_cache.get_or_encode, ctx.image_path, max_dimension=768
                 )
+                struct_payload = ctx.image_payload
+                ocr_payload = ctx.image_payload
+                if max_native > 768:
+                    struct_dim = 1024 if (ar_native >= 2.0 or ds in ("figma2code", "omniact", "os_atlas_desktop_windows")) else 896
+                    ocr_dim = 1280 if (ar_native >= 2.0 or ds in ("figma2code", "omniact", "os_atlas_desktop_windows", "os_atlas_desktop")) else 1024
+                    if run_structure and struct_dim != 768:
+                        struct_payload = await asyncio.to_thread(
+                            self.image_cache.get_or_encode, ctx.image_path, max_dimension=struct_dim
+                        )
+                    if run_ocr and ocr_dim != 768:
+                        ocr_payload = await asyncio.to_thread(
+                            self.image_cache.get_or_encode, ctx.image_path, max_dimension=ocr_dim
+                        )
             except Exception as e:
                 ctx.status = "excluded_failed"
                 ctx.failure_reason = f"Image read/encode failed: {e}"
@@ -220,7 +282,7 @@ class VLMUnifiedPassCoordinator:
                         source_caption_hint=eff_hint,
                         image_payload=ctx.image_payload,
                     )
-                    if res is not None:
+                    if res is not None and not is_refusal_caption(getattr(res, "caption", None)):
                         return res
                 except Exception as e:
                     log.warning("caption_task_failed", record_id=ctx.record_id, attempt=attempt, error=str(e))
@@ -248,7 +310,7 @@ class VLMUnifiedPassCoordinator:
                     hierarchy_depth=0,
                     background_style="image",
                 )
-            return await self._extract_structure_with_retry(ctx)
+            return await self._extract_structure_with_retry(ctx, structure_payload=struct_payload)
 
         async def _ocr_task() -> Any | None:
             if not run_ocr or self.ocr is None:
@@ -266,7 +328,7 @@ class VLMUnifiedPassCoordinator:
                 try:
                     res = await self.ocr.extract_text(
                         ctx.image_path,  # type: ignore[arg-type]
-                        image_payload=ctx.image_payload,
+                        image_payload=ocr_payload,
                     )
                     if res is not None:
                         return res
@@ -347,19 +409,25 @@ class VLMUnifiedPassCoordinator:
             for r in records
         ]
 
-        sem = asyncio.Semaphore(concurrency)
+        results: list[VLMRecordContext | None] = [None] * len(contexts)
+        idx_iter = iter(range(len(contexts)))
+        worker_count = min(max(1, int(concurrency)), len(contexts))
 
-        async def _bounded_process(ctx: VLMRecordContext) -> VLMRecordContext:
-            async with sem:
-                return await self.process_record(
-                    ctx,
+        async def _worker() -> None:
+            while True:
+                idx = next(idx_iter, None)
+                if idx is None:
+                    return
+                results[idx] = await self.process_record(
+                    contexts[idx],
                     run_recaption=run_recaption,
                     run_structure=run_structure,
                     run_ocr=run_ocr,
                 )
 
-        tasks = [asyncio.create_task(_bounded_process(ctx)) for ctx in contexts]
-        return await asyncio.gather(*tasks)
+        if worker_count:
+            await asyncio.gather(*(_worker() for _ in range(worker_count)))
+        return [c for c in results if c is not None]
 
     @staticmethod
     def to_manifest_updates(

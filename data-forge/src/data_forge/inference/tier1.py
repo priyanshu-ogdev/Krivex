@@ -145,6 +145,7 @@ class Tier1Engine:
             max_tokens=self._config.get_stage("s06_structure").get(
                 "max_structure_tokens", 2048
             ),
+            max_dimension=896,
         )
         return result if isinstance(result, StructureOutput) else None
 
