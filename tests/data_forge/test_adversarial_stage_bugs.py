@@ -565,5 +565,41 @@ def test_prebudget_deduped_sources_preserves_cluster_diversity_and_caps_cleanly(
     assert manifest.get_record(excl_doc[0].id).exclusion_reason == "prebudget_excess"
 
 
+def test_native_vlm_server_classifies_all_prompt_templates_without_collisions():
+    """Every prompt template in configs/prompts/ must map to its exact task without keyword collisions."""
+    import importlib.util
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    srv_path = repo_root / "scripts" / "native_vlm_server.py"
+    spec = importlib.util.spec_from_file_location("native_vlm_server_test", srv_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    prompts_dir = repo_root / "data-forge" / "configs" / "prompts"
+    expected = {
+        "aesthetic_scoring.txt": ("quality", '{\n  "aesthetic_score": '),
+        "audit_caption.txt": ("audit_caption", '{\n  "caption_matches_image": '),
+        "audit_structure.txt": ("audit_structure", '{\n  "structure_matches_image": '),
+        "license_verification.txt": ("license", '{\n  "license_type": "'),
+        "ocr_extraction.txt": ("ocr", '{\n  "text_regions": '),
+        "recaption.txt": ("caption", '{\n  "caption": "'),
+        "safety_classification.txt": ("safety", '{\n  "tier": "'),
+        "safety_classification_general.txt": ("safety", '{\n  "tier": "'),
+        "structural_extraction.txt": ("structure", '{\n  "elements": ['),
+    }
+    for fname, (exp_task, exp_prefix) in expected.items():
+        text = (prompts_dir / fname).read_text(encoding="utf-8")
+        got_task = mod._classify_prompt_task(text)
+        assert got_task == exp_task, f"{fname} misclassified as {got_task!r} instead of {exp_task!r}"
+        assert mod._TASK_PREFIXES[got_task] == exp_prefix
+
+
+
 
 

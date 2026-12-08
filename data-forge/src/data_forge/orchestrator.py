@@ -557,8 +557,8 @@ class Orchestrator:
                 if not active_ids:
                     continue
                 log.info("chunk_starting", chunk=chunk_id, phase="4_tier1_extract", records=len(active_ids))
-                for idx in range(0, len(active_ids), 2048):
-                    subchunk_ids = active_ids[idx : idx + 2048]
+                for idx in range(0, len(active_ids), 1024):
+                    subchunk_ids = active_ids[idx : idx + 1024]
                     subchunk_tag = f"{chunk_id}_{idx}"
 
                     # If not using coordinator, run sequentially via _run_stage

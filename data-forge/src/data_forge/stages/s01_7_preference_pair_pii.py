@@ -11,7 +11,7 @@ import re
 import uuid
 from typing import Any, ClassVar
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from data_forge.config import PipelineConfig
 from data_forge.inference.ocr import OCREngine
@@ -19,6 +19,7 @@ from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
 from data_forge.orchestrator import register_stage
 from data_forge.stages.base import Stage, StageResult
+from data_forge.stages.s05_5_pii_text_redact import _contains_phone_number, _redact_phone_numbers
 
 log = get_logger("stages.s01_7")
 
@@ -30,27 +31,31 @@ def _redact_image(path: Path, regions: list[dict[str, Any]], patterns: dict[str,
         text = region.get("text", "")
         if not isinstance(text, str):
             continue
+        region_hits: list[str] = []
         for name, pattern in patterns.items():
-            if not pattern.search(text):
-                continue
-            matched.append(name)
-            bbox = region.get("bbox")
-            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-                return False, matched
-            try:
-                coordinates = [float(value) for value in bbox]
-            except (TypeError, ValueError):
-                return False, matched
-            if not all(math.isfinite(value) for value in coordinates):
-                return False, matched
-            boxes.append(coordinates)
+            has_match = _contains_phone_number(text) if name == "phone" else bool(pattern.search(text))
+            if has_match:
+                region_hits.append(name)
+        if not region_hits:
+            continue
+        matched.extend(region_hits)
+        bbox = region.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            return False, matched
+        try:
+            coordinates = [float(value) for value in bbox]
+        except (TypeError, ValueError):
+            return False, matched
+        if not all(math.isfinite(value) for value in coordinates):
+            return False, matched
+        boxes.append(coordinates)
 
     if not boxes:
         return True, matched
 
     with Image.open(path) as source:
         image_format = source.format
-        image = source.convert("RGB")
+        image = ImageOps.exif_transpose(source).convert("RGB")
     if image_format not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
         return False, matched
 
@@ -106,7 +111,18 @@ class PreferencePairPIIStage(Stage):
             raise ValueError("Preference-pair PII scrub requires at least one configured detection pattern")
 
         ocr = OCREngine(engine, config)
-        ocr_cache: dict[str, Any] = {}
+        cache_path = root / ".ocr_sha_cache.jsonl"
+        ocr_cache: dict[str, list[dict[str, Any]]] = {}
+        if cache_path.is_file():
+            for line in cache_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                    if isinstance(entry.get("sha"), str) and isinstance(entry.get("text_regions"), list):
+                        ocr_cache[entry["sha"]] = entry["text_regions"]
+                except Exception:
+                    continue
         processed = failed = 0
 
         def _safe_path(directory: Path, name: str) -> Path | None:
@@ -128,8 +144,11 @@ class PreferencePairPIIStage(Stage):
 
         def _sanitize(value: Any) -> Any:
             if isinstance(value, str):
-                for pattern in patterns.values():
-                    value = pattern.sub(token, value)
+                for name, pattern in patterns.items():
+                    if name == "phone":
+                        value = _redact_phone_numbers(value, token)
+                    else:
+                        value = pattern.sub(token, value)
                 return value
             if isinstance(value, list):
                 return [_sanitize(item) for item in value]
@@ -252,8 +271,18 @@ class PreferencePairPIIStage(Stage):
                                 outs = await ocr.batch_extract_text([p for _, p in sub])
                             except Exception:
                                 outs = [None] * len(sub)
+                            new_lines: list[str] = []
                             for (sha, _), out in zip(sub, outs):
-                                ocr_cache[sha] = out
+                                if out is not None:
+                                    regs = out.model_dump().get("text_regions", [])
+                                    ocr_cache[sha] = regs
+                                    new_lines.append(json.dumps({"sha": sha, "text_regions": regs}, ensure_ascii=False))
+                            if new_lines:
+                                def _append_cache(lines=new_lines):
+                                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                                    with cache_path.open("a", encoding="utf-8") as cf:
+                                        cf.write("\n".join(lines) + "\n")
+                                await loop.run_in_executor(executor, _append_cache)
 
                     await asyncio.gather(*(
                         _run_ocr_sub(ocr_items[i : i + 64])
@@ -272,8 +301,8 @@ class PreferencePairPIIStage(Stage):
                         continue
                     to_finalize.append((
                         m_path, meta, pa, pb,
-                        res_a.model_dump().get("text_regions", []),
-                        res_b.model_dump().get("text_regions", []),
+                        res_a,
+                        res_b,
                     ))
 
                 if to_finalize:

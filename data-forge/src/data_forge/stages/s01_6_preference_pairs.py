@@ -140,6 +140,28 @@ class PreferencePairsStage(Stage):
 
         seen_pair_hashes: set[str] = set()
         safety_cache: dict[str, Any] = {}
+        safety_cache_path = pref_root / ".safety_sha_cache.jsonl"
+        safety_prompt_sigs: dict[str, str] = {}
+        for _pk in ("safety_classification", "safety_classification_general"):
+            try:
+                _ptxt = config.get_prompt(_pk)
+            except Exception:
+                _ptxt = _pk
+            safety_prompt_sigs[_pk] = f"{_pk}:{hashlib.sha256(_ptxt.encode('utf-8')).hexdigest()[:12]}"
+
+        if safety_cache_path.is_file():
+            from data_forge.inference.structured_output import SafetyOutput
+
+            for line in safety_cache_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec_c = json.loads(line)
+                    ckey = rec_c.get("key")
+                    if isinstance(ckey, str) and isinstance(rec_c.get("val"), dict):
+                        safety_cache[ckey] = SafetyOutput.model_validate(rec_c["val"])
+                except Exception:
+                    continue
         kept = 0
         dropped_duplicate = 0
         dropped_corrupt = 0
@@ -297,16 +319,30 @@ class PreferencePairsStage(Stage):
 
                     if len(res_list) == len(sub):
                         for (sha, _), res_val in zip(sub, res_list):
-                            safety_cache[sha] = res_val
+                            safety_cache[f"{safety_prompt_sigs.get(prompt_key, prompt_key)}:{sha}"] = res_val
                     else:
                         for sha, p in sub:
                             try:
                                 single = await tier1.batch_classify_safety([p])
-                                safety_cache[sha] = single[0] if single else None
+                                safety_cache[f"{safety_prompt_sigs.get(prompt_key, prompt_key)}:{sha}"] = single[0] if single else None
                             except Exception:
-                                safety_cache[sha] = None
+                                safety_cache[f"{safety_prompt_sigs.get(prompt_key, prompt_key)}:{sha}"] = None
 
             await asyncio.gather(*(_run_sub(c) for c in chunks))
+            # Persist newly resolved non-None safety verdicts across restarts
+            psig = safety_prompt_sigs.get(prompt_key, prompt_key)
+            to_persist = []
+            for sha, _ in unique_items:
+                ckey = f"{psig}:{sha}"
+                val = safety_cache.get(ckey)
+                if val is not None and hasattr(val, "model_dump"):
+                    to_persist.append(json.dumps({"key": ckey, "val": val.model_dump()}, ensure_ascii=False))
+            if to_persist:
+                def _write_safety_cache(lines=to_persist):
+                    safety_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    with safety_cache_path.open("a", encoding="utf-8") as cf:
+                        cf.write("\n".join(lines) + "\n")
+                await asyncio.get_running_loop().run_in_executor(executor, _write_safety_cache)
 
         async def _flush_prep_batch(
             prep_results: list[tuple[Any, ...]],
@@ -351,9 +387,10 @@ class PreferencePairsStage(Stage):
                     dropped_duplicate += 1
                     continue
 
-                if ha not in safety_cache and ha not in unique_needed:
+                psig = safety_prompt_sigs.get(prompt_key, prompt_key)
+                if f"{psig}:{ha}" not in safety_cache and ha not in unique_needed:
                     unique_needed[ha] = a_path
-                if hb not in safety_cache and hb not in unique_needed:
+                if f"{psig}:{hb}" not in safety_cache and hb not in unique_needed:
                     unique_needed[hb] = b_path
                 ready_pairs.append((pair_hash, m_path, m_data, f_blurred, a_path, b_path, ha, hb))
 
@@ -366,8 +403,8 @@ class PreferencePairsStage(Stage):
 
             # Handle legacy 2-item-per-pair AsyncMock fallback cleanly if needed
             for pair_hash, m_path, m_data, f_blurred, a_path, b_path, ha, hb in ready_pairs:
-                safety_a = safety_cache.get(ha)
-                safety_b = safety_cache.get(hb)
+                safety_a = safety_cache.get(f"{psig}:{ha}")
+                safety_b = safety_cache.get(f"{psig}:{hb}")
                 if safety_a is None or safety_b is None:
                     try:
                         pair_res = await tier1.batch_classify_safety([a_path, b_path])

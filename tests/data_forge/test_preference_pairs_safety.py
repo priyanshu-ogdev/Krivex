@@ -394,3 +394,67 @@ class TestPreferencePairsSafetyGate:
         assert res.metadata["sources"] == ["pickapic_v2"]
         assert "safety_vlm_checked" not in json.loads((pref_root / "hpdv2" / "h1.json").read_text(encoding="utf-8"))
 
+    async def test_s01_7_guards_dates_resolutions_and_persists_ocr_sha_cache(self, config, manifest):
+        """s01_7 must not treat dates/resolutions as phones and must persist SHA OCR cache across runs."""
+        from data_forge.stages.s01_7_preference_pair_pii import PreferencePairPIIStage
+
+        pref_root = config.resolved_paths["preference_pairs"]
+        _configure_preference_source(config, "pickapic_v2")
+        config.stages["s01_7_preference_pair_pii"] = {"batch_size": 128}
+        config.stages["s05_5_pii_text_redact"] = {
+            "redaction_token": "[REDACTED]",
+            "regex_patterns": {
+                "email": r"[\w.+-]+@[\w-]+\.[\w.]+",
+                "phone": r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
+            },
+        }
+        _write_pair(pref_root, "pickapic_v2", "d1", color_a=(11, 22, 33), color_b=(44, 55, 66))
+        mp1 = pref_root / "pickapic_v2" / "d1.json"
+        m1 = json.loads(mp1.read_text(encoding="utf-8"))
+        m1["prompt"] = "UI released 2024-10-08 at 1920x1080 resolution"
+        m1["dedup_status"] = "unique"
+        m1["safety_tier"] = "safe"
+        m1["pii_scrubbed"] = True
+        mp1.write_text(json.dumps(m1), encoding="utf-8")
+
+        @dataclass
+        class _FakeOCR:
+            text_regions: list
+
+            def model_dump(self):
+                return {"text_regions": self.text_regions}
+
+        calls: list[int] = []
+
+        async def _fake_ocr(paths):
+            calls.append(len(paths))
+            return [_FakeOCR([{"text": "2024-10-08 1920x1080", "bbox": [0.1, 0.1, 0.5, 0.2]}]) for _ in paths]
+
+        with patch("data_forge.stages.s01_7_preference_pair_pii.OCREngine") as MockOCR:
+            MockOCR.return_value.batch_extract_text = AsyncMock(side_effect=_fake_ocr)
+            res1 = await PreferencePairPIIStage().run(manifest, config, [], engine=object())
+
+        assert res1.records_processed == 1
+        assert sum(calls) == 2
+        updated1 = json.loads(mp1.read_text(encoding="utf-8"))
+        assert updated1["prompt"] == "UI released 2024-10-08 at 1920x1080 resolution"
+        assert (pref_root / ".ocr_sha_cache.jsonl").is_file()
+
+        # Second new pair sharing identical images must reuse persisted .ocr_sha_cache.jsonl with 0 VLM OCR calls
+        calls.clear()
+        _write_pair(pref_root, "pickapic_v2", "d2", color_a=(11, 22, 33), color_b=(44, 55, 66))
+        mp2 = pref_root / "pickapic_v2" / "d2.json"
+        m2 = json.loads(mp2.read_text(encoding="utf-8"))
+        m2["dedup_status"] = "unique"
+        m2["safety_tier"] = "safe"
+        m2["pii_scrubbed"] = True
+        mp2.write_text(json.dumps(m2), encoding="utf-8")
+
+        with patch("data_forge.stages.s01_7_preference_pair_pii.OCREngine") as MockOCR:
+            MockOCR.return_value.batch_extract_text = AsyncMock(side_effect=_fake_ocr)
+            res2 = await PreferencePairPIIStage().run(manifest, config, [], engine=object())
+
+        assert res2.records_processed == 1
+        assert calls == []
+
+
