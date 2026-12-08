@@ -185,7 +185,7 @@ class ImagePayloadCache:
             self._cache.clear()
 
 
-_GLOBAL_IMAGE_CACHE = ImagePayloadCache(max_size=8192)
+_GLOBAL_IMAGE_CACHE = ImagePayloadCache(max_size=65536)
 
 
 def get_global_image_cache() -> ImagePayloadCache:

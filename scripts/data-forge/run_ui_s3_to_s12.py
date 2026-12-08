@@ -403,14 +403,18 @@ async def _expand_local_windows_desktop(cfg: Any, manifest: Manifest, *, run_ded
 
 
 async def _repair_stage2_and_rebuild(cfg: Any, manifest: Manifest) -> dict[str, int]:
-    """Restore incompatible-AR semantic duplicates, rebuild active FAISS index cleanly, and re-run Stage 2."""
+    """Restore incompatible-AR semantic duplicates, re-verify eval firewall, rebuild active FAISS index cleanly, and re-run Stage 2."""
+    import faiss
+    import numpy as np
     from data_forge.data.dedup import DedupEngine, _aspect_ratios_compatible
-    from data_forge.stages.s02_dedup import DedupStage
+    from data_forge.stages.s02_dedup import DedupStage, _cluster_dataset_groups, _load_or_build_eval_firewall
 
     s2_cfg = cfg.get_stage("s02_dedup")
     max_ar_diff = float(s2_cfg.get("max_aspect_ratio_diff", 1.35))
     aspect_preserving = bool(s2_cfg.get("aspect_preserving", True))
     batch_size = int(s2_cfg.get("embedding_batch_size", 512))
+    eval_thresh = float(s2_cfg.get("eval_overlap_threshold", 0.90))
+    group_thresh = float(s2_cfg.get("group_similarity_threshold", 0.88))
 
     cur = manifest._conn.cursor()
     dup_rows = cur.execute(
@@ -446,10 +450,10 @@ async def _repair_stage2_and_rebuild(cfg: Any, manifest: Manifest) -> dict[str, 
     if false_ids:
         manifest._conn.commit()
 
-    # Rebuild FAISS index cleanly over active post-Stage-2 records so space matches aspect_preserving CLIP
+    # Rebuild FAISS index cleanly over active post-Stage-2 records and re-verify eval firewall
     active_rows = cur.execute(
         """
-        SELECT id, image_path
+        SELECT id, image_path, content_hash_sha256
         FROM records
         WHERE status IN ('deduped', 'quality_scored', 'pii_scrubbed', 'safety_classified')
           AND image_path IS NOT NULL
@@ -458,16 +462,31 @@ async def _repair_stage2_and_rebuild(cfg: Any, manifest: Manifest) -> dict[str, 
     ).fetchall()
     active_ids: list[str] = []
     active_paths: list[Path] = []
-    for rid, rel_p in active_rows:
+    active_hashes: list[str | None] = []
+    for rid, rel_p, sha in active_rows:
         p = Path(rel_p)
         img_p = p if p.is_absolute() else (cfg.data_root / p)
         if img_p.is_file():
             active_ids.append(rid)
             active_paths.append(img_p)
+            active_hashes.append(sha)
 
     manifests_dir = cfg.resolved_paths["manifests"]
+    eval_root = cfg.resolved_paths["heldout"] / "external_eval"
     index_path = manifests_dir / "faiss_index.bin"
+    eval_dupes_marked = 0
+    groups_backfilled = 0
+    clean_count = len(active_ids)
+
     async with ModelEngine.clip_session(cfg) as clip_eng:
+        eval_hashes, eval_idx = _load_or_build_eval_firewall(
+            eval_root,
+            manifests_dir,
+            clip_eng.clip_model,
+            clip_eng.clip_processor,
+            batch_size=min(batch_size, 256),
+            aspect_preserving=aspect_preserving,
+        )
         if active_paths:
             embs, valid_idx, _ = DedupEngine.generate_embeddings(
                 image_paths=active_paths,
@@ -477,6 +496,41 @@ async def _repair_stage2_and_rebuild(cfg: Any, manifest: Manifest) -> dict[str, 
                 aspect_preserving=aspect_preserving,
             )
             valid_ids = [active_ids[i] for i in valid_idx]
+            valid_hashes = [active_hashes[i] for i in valid_idx]
+
+            # Screen active records (especially rescued ones) against external_eval firewall
+            eval_hit_indices: set[int] = set()
+            eval_updates: list[dict[str, Any]] = []
+            for pos, (rid, sha) in enumerate(zip(valid_ids, valid_hashes)):
+                if sha and sha in eval_hashes:
+                    eval_hit_indices.add(pos)
+                    eval_updates.append({
+                        "record_id": rid,
+                        "duplicate_of": None,
+                        "reason": "Exact SHA-256 overlap with heldout/external_eval",
+                        "exclusion_reason": "external_eval_overlap",
+                    })
+            if eval_idx is not None and len(embs) > 0:
+                q_eval = np.ascontiguousarray(embs, dtype=np.float32)
+                faiss.normalize_L2(q_eval)
+                eval_sims, _ = eval_idx.search(q_eval, 1)
+                for pos, sim_val in enumerate(eval_sims[:, 0]):
+                    if pos not in eval_hit_indices and float(sim_val) >= eval_thresh:
+                        eval_hit_indices.add(pos)
+                        eval_updates.append({
+                            "record_id": valid_ids[pos],
+                            "duplicate_of": None,
+                            "reason": f"CLIP similarity {float(sim_val):.4f} to heldout/external_eval",
+                            "exclusion_reason": "external_eval_overlap",
+                        })
+            if eval_updates:
+                manifest.bulk_mark_duplicates(eval_updates, stage="dedup")
+                eval_dupes_marked = len(eval_updates)
+                keep_mask = [i for i in range(len(valid_ids)) if i not in eval_hit_indices]
+                valid_ids = [valid_ids[i] for i in keep_mask]
+                embs = embs[keep_mask]
+
+            clean_count = len(valid_ids)
             de = DedupEngine(
                 similarity_threshold=float(s2_cfg.get("similarity_threshold", 0.95)),
                 index_type=s2_cfg.get("faiss_index_type", "Flat"),
@@ -487,6 +541,25 @@ async def _repair_stage2_and_rebuild(cfg: Any, manifest: Manifest) -> dict[str, 
             de.save_index(index_path)
             de.cleanup()
 
+            # Backfill source_group_id on any active survivors still missing a cluster tag
+            missing_group_ids = [
+                r[0]
+                for r in cur.execute(
+                    "SELECT id FROM records WHERE status IN ('deduped','quality_scored','pii_scrubbed','safety_classified') AND source_group_id IS NULL"
+                ).fetchall()
+            ]
+            if missing_group_ids:
+                id_to_pos = {rid: idx for idx, rid in enumerate(valid_ids)}
+                present = [(manifest.get_record(rid), id_to_pos[rid]) for rid in missing_group_ids if rid in id_to_pos]
+                if present:
+                    recs_to_grp = [r for r, _ in present if r is not None]
+                    pos_to_grp = [pos for r, pos in present if r is not None]
+                    if recs_to_grp:
+                        grp_updates = _cluster_dataset_groups(recs_to_grp, embs[pos_to_grp], group_thresh)
+                        if grp_updates:
+                            manifest.bulk_update_records(grp_updates, stage="dedup")
+                            groups_backfilled = len(grp_updates)
+
         fetched_ids = [r[0] for r in cur.execute("SELECT id FROM records WHERE status='fetched' ORDER BY rowid ASC").fetchall()]
         re_deduped = 0
         if fetched_ids:
@@ -494,7 +567,13 @@ async def _repair_stage2_and_rebuild(cfg: Any, manifest: Manifest) -> dict[str, 
                 s2_res = await DedupStage().run(manifest, cfg, fetched_ids[i : i + 10000], engine=clip_eng)
                 re_deduped += int((s2_res.metadata or {}).get("surviving_records", 0))
 
-    return {"false_dupes_reset": len(false_ids), "index_rebuilt_vectors": len(active_ids), "re_deduped_survivors": re_deduped}
+    return {
+        "false_dupes_reset": len(false_ids),
+        "eval_dupes_marked": eval_dupes_marked,
+        "groups_backfilled": groups_backfilled,
+        "index_rebuilt_vectors": clean_count,
+        "re_deduped_survivors": re_deduped,
+    }
 
 
 def _print_phase2_summary(manifest: Manifest) -> None:

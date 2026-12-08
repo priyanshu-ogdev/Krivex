@@ -251,6 +251,7 @@ class PreferencePairPIIStage(Stage):
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             pending_prep = None
+            pending_fin: Any = None
             for start in range(0, len(meta_paths), batch_size):
                 chunk = meta_paths[start : start + batch_size]
                 if pending_prep is None:
@@ -288,36 +289,27 @@ class PreferencePairPIIStage(Stage):
 
                 if unique_ocr_needed:
                     ocr_items = list(unique_ocr_needed.items())
-                    sem = asyncio.Semaphore(ocr_concurrency)
-
-                    async def _run_ocr_sub(sub: list[tuple[str, Path]]) -> None:
-                        async with sem:
-                            paths = [p for _, p in sub]
-                            try:
-                                outs = (
-                                    await ocr.batch_extract_text(paths, max_tokens=max_ocr_tokens)
-                                    if supports_max_tokens
-                                    else await ocr.batch_extract_text(paths)
-                                )
-                            except Exception:
-                                outs = [None] * len(sub)
-                            new_lines: list[str] = []
-                            for (sha, _), out in zip(sub, outs):
-                                if out is not None:
-                                    regs = out.model_dump().get("text_regions", [])
-                                    ocr_cache[sha] = regs
-                                    new_lines.append(json.dumps({"sha": sha, "text_regions": regs}, ensure_ascii=False))
-                            if new_lines:
-                                def _append_cache(lines=new_lines):
-                                    cache_path.parent.mkdir(parents=True, exist_ok=True)
-                                    with cache_path.open("a", encoding="utf-8") as cf:
-                                        cf.write("\n".join(lines) + "\n")
-                                await loop.run_in_executor(executor, _append_cache)
-
-                    await asyncio.gather(*(
-                        _run_ocr_sub(ocr_items[i : i + ocr_sub_batch])
-                        for i in range(0, len(ocr_items), ocr_sub_batch)
-                    ))
+                    paths = [p for _, p in ocr_items]
+                    try:
+                        outs = (
+                            await ocr.batch_extract_text(paths, max_tokens=max_ocr_tokens)
+                            if supports_max_tokens
+                            else await ocr.batch_extract_text(paths)
+                        )
+                    except Exception:
+                        outs = [None] * len(ocr_items)
+                    new_lines: list[str] = []
+                    for (sha, _), out in zip(ocr_items, outs):
+                        if out is not None:
+                            regs = out.model_dump().get("text_regions", [])
+                            ocr_cache[sha] = regs
+                            new_lines.append(json.dumps({"sha": sha, "text_regions": regs}, ensure_ascii=False))
+                    if new_lines:
+                        def _append_cache(lines=new_lines):
+                            cache_path.parent.mkdir(parents=True, exist_ok=True)
+                            with cache_path.open("a", encoding="utf-8") as cf:
+                                cf.write("\n".join(lines) + "\n")
+                        await loop.run_in_executor(executor, _append_cache)
 
                 to_finalize = []
                 for m_path, meta, pa, pb, ha, hb in ready_pairs:
@@ -336,16 +328,24 @@ class PreferencePairPIIStage(Stage):
                     ))
 
                 if to_finalize:
-                    fin_results = await loop.run_in_executor(
+                    if pending_fin is not None:
+                        for was_processed, _err in await pending_fin:
+                            if was_processed:
+                                processed += 1
+                            else:
+                                failed += 1
+                    pending_fin = loop.run_in_executor(
                         None,
                         lambda items: list(executor.map(lambda it: _finalize_pair(*it), items)),
                         to_finalize,
                     )
-                    for was_processed, _err in fin_results:
-                        if was_processed:
-                            processed += 1
-                        else:
-                            failed += 1
+
+            if pending_fin is not None:
+                for was_processed, _err in await pending_fin:
+                    if was_processed:
+                        processed += 1
+                    else:
+                        failed += 1
 
         result.records_processed = processed
         result.records_failed = failed
