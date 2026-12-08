@@ -873,6 +873,13 @@ async def test_dora_pillar_balance_figma_ar_android_tags_and_exif_dims(tmp_path:
     assert prod_cfg.datasets["os_atlas_desktop_windows"].fetch_config["sample_size"] == 11769
     for st_name in ("s05_recaption", "s05_ocr_enrichment", "s06_structure"):
         assert prod_cfg.get_stage(st_name).get("batch_size") == 320
+    assert prod_cfg.get_stage("s04_5_escalation").enabled is False
+    assert prod_cfg.get_stage("s11_registry_watcher").enabled is False
+    assert prod_cfg.get_stage("s10_audit").get("ensemble_escalation") is False
+    assert prod_cfg.get_stage("s12_model_data_export").get("active_targets") == [
+        "polish_qwen_image21",
+        "eval_external",
+    ]
 
     config.models = {"tier1": prod_cfg.models["tier1"]}
     config.stages["s03_quality"] = StageConfig(params={
@@ -941,6 +948,13 @@ async def test_dora_pillar_balance_figma_ar_android_tags_and_exif_dims(tmp_path:
     sys.modules[rspec.name] = rmod
     try:
         rspec.loader.exec_module(rmod)
+        assert rmod.UI_PHASE2_STAGES == ["s03_quality", "s03_5_pii_scrub", "s04_safety"]
+        assert rmod.UI_STAGE5_TO_6_STAGES == [
+            "s05_recaption",
+            "s06_structure",
+            "s05_ocr_enrichment",
+            "s05_5_pii_text_redact",
+        ]
         f_38 = manifest.create_record(source_dataset="figma2code", image_path="f38.png", image_width=600, image_height=2280)
         f_48 = manifest.create_record(source_dataset="figma2code", image_path="f48.png", image_width=500, image_height=2400)
         a_ph = manifest.create_record(source_dataset="android_control", image_path="aph.jpg")

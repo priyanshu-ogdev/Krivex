@@ -90,7 +90,9 @@ stages:
     confidence_threshold: 0.8
     batch_size: 320
   s04_5_escalation:
-    enabled: true
+    # Single-VLM Windows host runs Tier-1 Qwen3.5-9B; borderline safety records stay excluded
+    # from Stage 5+ rather than re-running self-review on the same 9B model.
+    enabled: false
     batch_size: 128
   s05_recaption:
     enabled: true
@@ -141,15 +143,14 @@ stages:
     sample_rate: 0.03
     min_samples: 200
     pass_rate_threshold: 0.90
-    ensemble_escalation: true
+    ensemble_escalation: false
   s11_registry_watcher:
-    enabled: true
+    # Standalone manual/cron check (`data-forge registry check`), excluded from pipeline runs.
+    enabled: false
   s12_model_data_export:
     enabled: true
     active_targets:
       - polish_qwen_image21
-      - dpo_alignment
-      - planner_rag_corpus
       - eval_external
 storage:
   safety_margin: 0.1

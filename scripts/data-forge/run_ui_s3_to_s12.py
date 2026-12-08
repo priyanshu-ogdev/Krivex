@@ -33,19 +33,16 @@ UI_PHASE2_STAGES = [
     "s03_quality",
     "s03_5_pii_scrub",
     "s04_safety",
-    "s04_5_escalation",
 ]
 
-UI_VLM_STAGES = [
-    "s03_quality",
-    "s03_5_pii_scrub",
-    "s04_safety",
-    "s04_5_escalation",
+UI_STAGE5_TO_6_STAGES = [
     "s05_recaption",
     "s06_structure",
     "s05_ocr_enrichment",
     "s05_5_pii_text_redact",
 ]
+
+UI_VLM_STAGES = UI_PHASE2_STAGES + UI_STAGE5_TO_6_STAGES
 
 UI_EXPORT_STAGES = [
     "s07_routing",
@@ -118,12 +115,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--phase2-only",
         action="store_true",
-        help="Execute only Phase 2 + Stage 4.5 escalation (s03..s04_5) and halt cleanly before Stage 5.",
+        help="Execute only streamlined Phase 2 (s03 -> s03_5 -> s04) and halt cleanly before Stage 5.",
+    )
+    parser.add_argument(
+        "--from-stage5",
+        action="store_true",
+        help="Resume strictly from Stage 5 through Stage 12 export (s05..s12), skipping Phase 2.",
+    )
+    parser.add_argument(
+        "--export-only",
+        action="store_true",
+        help="Execute only downstream non-VLM stages (s07 -> s08 -> s09 -> s10 -> s12).",
+    )
+    parser.add_argument(
+        "--with-escalation",
+        action="store_true",
+        help="Opt-in to include s04_5_escalation (Tier-2 review) when running Phase 2 or full VLM stages.",
     )
     parser.add_argument(
         "--skip-escalation",
         action="store_true",
-        help="When paired with --phase2-only, stop right after s04_safety before running s04_5_escalation.",
+        help="Legacy no-op alias (s04_5_escalation is now skipped by default unless --with-escalation is passed).",
     )
     parser.add_argument(
         "--rescue-false-excl",
@@ -272,17 +284,31 @@ async def _async_main(args: argparse.Namespace) -> None:
                 print("PREBUDGET_SUMMARY:", json.dumps(prebudget_summary), flush=True)
 
         orchestrator = Orchestrator(cfg, manifest)
+        use_escalation = bool(args.with_escalation and not args.skip_escalation)
         if args.phase2_only:
-            p2_stages = [s for s in UI_PHASE2_STAGES if not (args.skip_escalation and s == "s04_5_escalation")]
+            p2_stages = list(UI_PHASE2_STAGES)
+            if use_escalation:
+                p2_stages.append("s04_5_escalation")
             async with ModelEngine.vllm_session(cfg, "tier1"):
                 await orchestrator.execute_pipeline(stages_filter=p2_stages, resume=True)
             _print_phase2_summary(manifest)
             return
 
-        # Keep Tier-1 VLM resident through Stage 5.5 (so Stage 4.5 attaches cleanly without 27B reload),
+        if args.export_only:
+            await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
+            return
+
+        if args.from_stage5:
+            async with ModelEngine.vllm_session(cfg, "tier1"):
+                await orchestrator.execute_pipeline(stages_filter=UI_STAGE5_TO_6_STAGES, resume=True)
+            await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
+            return
+
+        # Keep Tier-1 VLM resident through Stage 5.5,
         # then release VRAM completely before Stage 8 VAE encoding and Stage 10 audit.
+        vlm_stages = list(UI_PHASE2_STAGES) + (["s04_5_escalation"] if use_escalation else []) + list(UI_STAGE5_TO_6_STAGES)
         async with ModelEngine.vllm_session(cfg, "tier1"):
-            await orchestrator.execute_pipeline(stages_filter=UI_VLM_STAGES, resume=True)
+            await orchestrator.execute_pipeline(stages_filter=vlm_stages, resume=True)
         await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
     finally:
         stop_mon.set()
