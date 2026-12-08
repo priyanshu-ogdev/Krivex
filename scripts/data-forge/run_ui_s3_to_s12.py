@@ -10,14 +10,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import glob
 import json
+import os
 import psutil
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+if sys.platform != "win32":
+    try:
+        import uvloop
+        uvloop.install()
+    except ImportError:
+        pass
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "data-forge" / "src"))
@@ -505,6 +514,12 @@ def _print_phase2_summary(manifest: Manifest) -> None:
 
 
 async def _async_main(args: argparse.Namespace) -> None:
+    if sys.platform != "win32":
+        loop = asyncio.get_running_loop()
+        io_workers = min(64, max(32, (os.cpu_count() or 8) * 2))
+        loop.set_default_executor(
+            concurrent.futures.ThreadPoolExecutor(max_workers=io_workers, thread_name_prefix="krivex-io")
+        )
     cfg = load_config(
         pipeline_yaml=REPO_ROOT / "data-forge" / "configs" / "pipeline.yaml",
         models_yaml=REPO_ROOT / "data-forge" / "configs" / "models.yaml",

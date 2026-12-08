@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 from pathlib import Path
 
 log = logging.getLogger("krivex_training.polish.train_dpo")
@@ -283,6 +284,8 @@ def main() -> int:
     )
 
     mixed_precision = args.mixed_precision if torch.cuda.is_available() else "no"
+    if torch.cuda.is_available() and hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision("high")
     accelerator = Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=mixed_precision,
@@ -353,7 +356,14 @@ def main() -> int:
             )
 
     dataset = build_dataset(args, split="train")
-    dataloader = DataLoader(dataset, batch_size=args.train_batch_size, shuffle=True)
+    is_cuda = torch.cuda.is_available()
+    dl_workers = 0 if os.name == "nt" else min(8, max(2, (os.cpu_count() or 4) // 2))
+    dl_kwargs = {
+        "num_workers": dl_workers,
+        "pin_memory": is_cuda,
+        "persistent_workers": dl_workers > 0,
+    }
+    dataloader = DataLoader(dataset, batch_size=args.train_batch_size, shuffle=True, **dl_kwargs)
 
     if args.target_passes is not None:
         effective_batch = max(1, args.train_batch_size * args.gradient_accumulation_steps)
@@ -387,7 +397,7 @@ def main() -> int:
         try:
             val_dataset = build_dataset(args, split="val")
             val_batch_size = args.val_batch_size if args.val_batch_size is not None else args.train_batch_size
-            val_dataloader = DataLoader(val_dataset, batch_size=val_batch_size, shuffle=False)
+            val_dataloader = DataLoader(val_dataset, batch_size=val_batch_size, shuffle=False, **dl_kwargs)
         except ValueError as e:
             log.warning("dpo_validation_split_empty", extra={"error": str(e)})
 
@@ -538,9 +548,12 @@ def main() -> int:
     else:
         log.warning("policy_transformer_gradient_checkpointing_unavailable")
 
+    optimizer_kwargs: dict[str, object] = {"lr": args.learning_rate}
+    if torch.cuda.is_available():
+        optimizer_kwargs["fused"] = True
     optimizer = torch.optim.AdamW(
         [p for p in policy_transformer.parameters() if p.requires_grad],
-        lr=args.learning_rate,
+        **optimizer_kwargs,
     )
     from diffusers.optimization import get_scheduler
 

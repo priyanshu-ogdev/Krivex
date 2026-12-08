@@ -46,7 +46,7 @@ class SafetyStage(Stage):
                 return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
             p = Path(raw_path)
             img_path = p if p.is_absolute() else (config.data_root / p)
-            if not img_path.is_file():
+            if not await asyncio.to_thread(img_path.is_file):
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Image missing", "exclusion_reason": "image_missing"}
 
             had_face_blur = any(

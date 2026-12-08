@@ -38,6 +38,8 @@ def setup_logging(log_dir: Path, log_level: str = "INFO") -> None:
     root_logger.addHandler(file_handler)
     root_logger.addHandler(stderr_handler)
     root_logger.setLevel(getattr(logging, log_level.upper(), logging.INFO))
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     # --- structlog configuration ---
     structlog.configure(

@@ -29,6 +29,10 @@ if sys.platform == 'win32':
     if hasattr(sys.stderr, "reconfigure"):
         with suppress(Exception):
             sys.stderr.reconfigure(encoding="utf-8")
+else:
+    with suppress(ImportError):
+        import uvloop
+        uvloop.install()
 
 import click
 from rich.console import Console

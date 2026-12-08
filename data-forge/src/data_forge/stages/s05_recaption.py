@@ -69,7 +69,7 @@ class RecaptionStage(Stage):
                 log.warning("recaption_path_resolve_warning", record_id=rec.id, error=str(e))
                 return {"id": rec.id, "status": "excluded_failed", "reason": f"Image path resolution failed: {e}", "exclusion_reason": "image_missing"}
 
-            if not img_path.is_file():
+            if not await asyncio.to_thread(img_path.is_file):
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Image missing", "exclusion_reason": "image_missing"}
 
             hint = resolve_caption_hint(getattr(rec, "source_dataset", None), rec.source_caption)
@@ -98,7 +98,7 @@ class RecaptionStage(Stage):
 
         # Hardened Subchunk Execution (1,024 records per batch) with streaming 128-record SQLite flushes
         SUBCHUNK_SIZE = 1024
-        FLUSH_SIZE = 128
+        FLUSH_SIZE = 256
         total_records = len(records)
         log.info("stage5_subchunked_execution_starting", total_records=total_records, subchunk_size=SUBCHUNK_SIZE)
 

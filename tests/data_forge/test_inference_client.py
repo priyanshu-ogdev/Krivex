@@ -65,7 +65,9 @@ async def test_build_messages_uses_data_url_under_vllm_or_posix(tmp_path: Path, 
     try:
         assert client.is_local is False
         msgs = await client._build_messages("score this", img_path)
-        img_url = msgs[0]["content"][0]["image_url"]["url"]
+        assert msgs[0]["content"][0]["type"] == "text"
+        assert msgs[0]["content"][1]["type"] == "image_url"
+        img_url = msgs[0]["content"][1]["image_url"]["url"]
         assert img_url.startswith("data:image/") and ";base64," in img_url
     finally:
         await client._client.aclose()

@@ -76,6 +76,56 @@ class ImagePayloadCache:
         return mime, b64_str
 
     @staticmethod
+    def encode_pil_rgb(img: Any, max_dimension: int = 768) -> tuple[str, str]:
+        """Encode an already-decoded, EXIF-transposed RGB PIL image into compact base64 JPEG."""
+        import io
+        from PIL import Image
+
+        w, h = img.size
+        if max(w, h) > max_dimension:
+            ratio = min(max_dimension / w, max_dimension / h)
+            resized = img.resize(
+                (max(1, int(w * ratio)), max(1, int(h * ratio))),
+                Image.Resampling.BICUBIC,
+            )
+        else:
+            resized = img
+        try:
+            rgb = resized if resized.mode == "RGB" else resized.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=90, optimize=False)
+            return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
+        finally:
+            if resized is not img:
+                resized.close()
+
+    def put_if_absent(
+        self,
+        image_path: Path,
+        *,
+        max_dimension: int = 768,
+        mime: str,
+        b64_str: str,
+        mtime_ns: int | None = None,
+        size_bytes: int | None = None,
+    ) -> None:
+        """Store an externally encoded payload without re-reading disk."""
+        if mtime_ns is None or size_bytes is None:
+            try:
+                st = image_path.stat()
+                mtime_ns = st.st_mtime_ns
+                size_bytes = st.st_size
+            except OSError:
+                return
+        cache_key = f"{image_path}::{max_dimension}"
+        with self._lock:
+            if cache_key not in self._cache:
+                self._cache[cache_key] = (mtime_ns, size_bytes, mime, b64_str)
+                self._cache.move_to_end(cache_key)
+                while len(self._cache) > self._max_size:
+                    self._cache.popitem(last=False)
+
+    @staticmethod
     def _encode_file(image_path: Path, max_dimension: int = 768) -> tuple[str, str]:
         suffix = image_path.suffix.lower()
         file_size = 0
@@ -95,20 +145,28 @@ class ImagePayloadCache:
                     with open(image_path, "rb") as f:
                         return mime, base64.b64encode(f.read()).decode("ascii")
 
-                # Oversized image: downscale to safe max dimension to prevent VLM vision token overflow and OOM
+                # Oversized image: downscale cleanly with fast BICUBIC before JPEG/PNG encoding
                 img = ImageOps.exif_transpose(raw_img)
                 ratio = min(max_dimension / w, max_dimension / h)
                 new_w = max(1, int(w * ratio))
                 new_h = max(1, int(h * ratio))
-                img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                img = img.resize((new_w, new_h), Image.Resampling.BICUBIC)
 
                 buf = io.BytesIO()
-                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                    img.save(buf, format="PNG", optimize=True)
+                has_real_alpha = False
+                if img.mode in ("RGBA", "LA"):
+                    alpha_min, _ = img.getchannel("A").getextrema()
+                    has_real_alpha = alpha_min < 255
+                elif img.mode == "P" and "transparency" in img.info:
+                    has_real_alpha = True
+
+                if has_real_alpha:
+                    img.save(buf, format="PNG", optimize=False, compress_level=1)
                     mime = "image/png"
                 else:
-                    img = img.convert("RGB")
-                    img.save(buf, format="JPEG", quality=92, optimize=True)
+                    if img.mode != "RGB":
+                        img = img.convert("RGB")
+                    img.save(buf, format="JPEG", quality=90, optimize=False)
                     mime = "image/jpeg"
                 return mime, base64.b64encode(buf.getvalue()).decode("ascii")
         except Exception as e:
@@ -127,7 +185,7 @@ class ImagePayloadCache:
             self._cache.clear()
 
 
-_GLOBAL_IMAGE_CACHE = ImagePayloadCache(max_size=4096)
+_GLOBAL_IMAGE_CACHE = ImagePayloadCache(max_size=8192)
 
 
 def get_global_image_cache() -> ImagePayloadCache:
@@ -590,6 +648,13 @@ class InferenceClient:
         """Build OpenAI-format messages with optional image."""
         content: list[dict[str, Any]] = []
 
+        # Put constant instruction prompt FIRST so vLLM Automatic Prefix Caching
+        # shares KV blocks (e.g. 576/1152 tokens) across concurrent requests.
+        content.append({
+            "type": "text",
+            "text": prompt,
+        })
+
         is_mm = _MODEL_MULTIMODAL_SUPPORT.get(self._model_id)
         if image_path is not None or image_payload is not None:
             if is_mm is False:
@@ -628,11 +693,6 @@ class InferenceClient:
                         })
             else:
                 pass
-
-        content.append({
-            "type": "text",
-            "text": prompt,
-        })
 
         return [{"role": "user", "content": content}]
 

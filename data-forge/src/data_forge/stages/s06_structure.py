@@ -84,12 +84,13 @@ class StructureStage(Stage):
                     }
                 log.info("source_structure_not_canonical", record_id=rec.id, errors=source_errors[:2])
 
-            if img_path is None or not img_path.is_file() or engine is None:
+            img_exists = img_path is not None and await asyncio.to_thread(img_path.is_file)
+            if not img_exists or engine is None:
                 return {
                     "id": rec.id,
                     "status": "excluded_failed",
                     "reason": "Structure image missing or engine unavailable",
-                    "exclusion_reason": "image_missing" if (img_path is None or not img_path.is_file()) else "inference_failed",
+                    "exclusion_reason": "image_missing" if not img_exists else "inference_failed",
                 }
 
             # Bypass UI extraction for non-UI general visual datasets (e.g. pd12m, cc12m)

@@ -78,54 +78,108 @@ _CURATED_MOCKUP_UI_PILLARS = frozenset({"android_control", "figma2code", "ui2app
 
 def _inspect_image_metrics(path: Path) -> tuple[bool, float, float, float]:
     """Compute uniform border void stats plus native-resolution edge sharpness (0.0..1.0)."""
+    is_excessive, bg_frac, bbox_area_frac, native_sharpness, _, _, _ = _inspect_image_single_open(
+        path, min_res=(0, 0), max_res=(10**9, 10**9), max_aspect_ratio=1e9, populate_cache=False
+    )
+    return is_excessive, bg_frac, bbox_area_frac, native_sharpness
+
+
+def _inspect_image_single_open(
+    path: Path,
+    *,
+    min_res: tuple[int, int],
+    max_res: tuple[int, int],
+    max_aspect_ratio: float,
+    known_w: int = 0,
+    known_h: int = 0,
+    skip_metrics: bool = False,
+    populate_cache: bool = True,
+) -> tuple[bool, float, float, float, int, int, str | None]:
+    """Single-open Linux/9p helper returning metrics, (w, h), and optional pre-check exclusion reason."""
     import numpy as np
+    from data_forge.inference.client import get_global_image_cache
+
+    try:
+        st = path.stat()
+    except OSError:
+        return False, 0.0, 1.0, 0.0, known_w, known_h, "image_missing"
 
     with Image.open(path) as raw_im:
+        exif_orient = raw_im.getexif().get(274, 1)
+        w, h = raw_im.size
+        if exif_orient in (5, 6, 7, 8):
+            w, h = h, w
+
+        min_dim_limit = min(min_res[0], min_res[1])
+        if not (min(w, h) >= min_dim_limit and max(w, h) >= max(min_res[0], min_res[1])):
+            return False, 0.0, 1.0, 0.0, w, h, "below_min_resolution"
+        if w > max_res[0] or h > max_res[1]:
+            return False, 0.0, 1.0, 0.0, w, h, "above_max_resolution"
+        if max(w, h) / max(min(w, h), 1) > max_aspect_ratio:
+            return False, 0.0, 1.0, 0.0, w, h, "extreme_aspect_ratio"
+        if skip_metrics:
+            return False, 0.0, 1.0, 0.0, w, h, None
+
         im = ImageOps.exif_transpose(raw_im)
         rgb_full = _composite_rgb(im)
-        small = rgb_full.resize((128, 128), Image.Resampling.BILINEAR)
-        arr = np.asarray(small, dtype=np.int16)
-        small.close()
+        try:
+            small = rgb_full.resize((128, 128), Image.Resampling.BILINEAR)
+            arr = np.asarray(small, dtype=np.int16)
+            small.close()
 
-        # Native-resolution high-frequency typography/edge crispness (cap at 1024px, never downscale below)
-        w, h = rgb_full.size
-        if max(w, h) > 1024:
-            scale = 1024.0 / float(max(w, h))
-            sharp_im = rgb_full.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
-        else:
-            sharp_im = rgb_full
-        y = np.asarray(sharp_im.convert("L"), dtype=np.float32)
-        if sharp_im is not rgb_full:
-            sharp_im.close()
-        rgb_full.close()
+            rw, rh = rgb_full.size
+            if max(rw, rh) > 1024:
+                scale = 1024.0 / float(max(rw, rh))
+                sharp_im = rgb_full.resize((max(1, int(rw * scale)), max(1, int(rh * scale))), Image.Resampling.BILINEAR)
+            else:
+                sharp_im = rgb_full
+            y = np.asarray(sharp_im.convert("L"), dtype=np.float32)
+            if sharp_im is not rgb_full:
+                sharp_im.close()
 
-    if y.shape[0] >= 4 and y.shape[1] >= 4:
-        lap = y[:-2, 1:-1] + y[2:, 1:-1] + y[1:-1, :-2] + y[1:-1, 2:] - 4.0 * y[1:-1, 1:-1]
-        lap_p95 = float(np.percentile(np.abs(lap), 95))
-        native_sharpness = round(min(1.0, max(0.0, lap_p95 / 80.0)), 4)
-    else:
-        native_sharpness = 0.0
+            if y.shape[0] >= 4 and y.shape[1] >= 4:
+                lap = y[:-2, 1:-1] + y[2:, 1:-1] + y[1:-1, :-2] + y[1:-1, 2:] - 4.0 * y[1:-1, 1:-1]
+                lap_p95 = float(np.percentile(np.abs(lap), 95))
+                native_sharpness = round(min(1.0, max(0.0, lap_p95 / 80.0)), 4)
+            else:
+                native_sharpness = 0.0
 
-    perim = np.vstack([
-        arr[:2, :, :].reshape(-1, 3),
-        arr[-2:, :, :].reshape(-1, 3),
-        arr[:, :2, :].reshape(-1, 3),
-        arr[:, -2:, :].reshape(-1, 3),
-    ])
-    med = np.median(perim, axis=0)
-    perim_uniform = float(np.mean(np.max(np.abs(perim - med), axis=1) <= 12))
-    if perim_uniform < 0.88:
-        return False, 0.0, 1.0, native_sharpness
+            perim = np.vstack([
+                arr[:2, :, :].reshape(-1, 3),
+                arr[-2:, :, :].reshape(-1, 3),
+                arr[:, :2, :].reshape(-1, 3),
+                arr[:, -2:, :].reshape(-1, 3),
+            ])
+            med = np.median(perim, axis=0)
+            perim_uniform = float(np.mean(np.max(np.abs(perim - med), axis=1) <= 12))
+            if perim_uniform < 0.88:
+                is_excessive, bg_frac, bbox_area_frac = False, 0.0, 1.0
+            else:
+                dist = np.max(np.abs(arr - med), axis=2)
+                bg_frac = float(np.mean(dist <= 10))
+                arr_std = float(arr.std())
+                ys, xs = np.where(dist > 10)
+                if len(xs) == 0 or (bg_frac >= 0.985 and arr_std < 15.0):
+                    is_excessive, bbox_area_frac = False, 0.0
+                else:
+                    bbox_area_frac = float(((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1)) / (128 * 128))
+                    is_excessive = bg_frac >= 0.65 and 0.01 <= bbox_area_frac <= 0.36
 
-    dist = np.max(np.abs(arr - med), axis=2)
-    bg_frac = float(np.mean(dist <= 10))
-    arr_std = float(arr.std())
-    ys, xs = np.where(dist > 10)
-    if len(xs) == 0 or (bg_frac >= 0.985 and arr_std < 15.0):
-        return False, bg_frac, 0.0, native_sharpness
-    bbox_area_frac = float(((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1)) / (128 * 128))
-    is_excessive = bg_frac >= 0.65 and 0.01 <= bbox_area_frac <= 0.36
-    return is_excessive, bg_frac, bbox_area_frac, native_sharpness
+            if populate_cache and not is_excessive:
+                cache = get_global_image_cache()
+                mime, b64 = cache.encode_pil_rgb(rgb_full, max_dimension=768)
+                cache.put_if_absent(
+                    path,
+                    max_dimension=768,
+                    mime=mime,
+                    b64_str=b64,
+                    mtime_ns=st.st_mtime_ns,
+                    size_bytes=st.st_size,
+                )
+
+            return is_excessive, bg_frac, bbox_area_frac, native_sharpness, w, h, None
+        finally:
+            rgb_full.close()
 
 
 def _has_excessive_uniform_border(path: Path) -> tuple[bool, float, float]:
@@ -173,27 +227,37 @@ class QualityStage(Stage):
                 return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
             p = Path(rec.image_path)
             img_path = p if p.is_absolute() else (config.data_root / p)
-            if not img_path.is_file():
-                return {"id": rec.id, "status": "excluded_failed", "reason": "Image file not found", "exclusion_reason": "image_missing"}
-            
-            w, h = rec.image_width or 0, rec.image_height or 0
-            if (w == 0 or h == 0) and img_path.is_file():
-                try:
-                    w, h = await asyncio.to_thread(_read_image_size, img_path)
-                except Exception:
-                    pass
-
-            min_dim_limit = min(min_res[0], min_res[1])
-            is_adequate_res = min(w, h) >= min_dim_limit and max(w, h) >= max(min_res[0], min_res[1])
-            if not is_adequate_res:
-                return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Below min resolution: {w}x{h}", "exclusion_reason": "below_min_resolution", "w": w, "h": h}
-            if w > max_res[0] or h > max_res[1]:
-                return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Above max resolution: {w}x{h}", "exclusion_reason": "above_max_resolution", "w": w, "h": h}
             ds_max_aspect = max(max_aspect_ratio, 4.0) if rec.source_dataset in _VERTICAL_WEB_UI_DATASETS else max_aspect_ratio
-            if max(w, h) / max(min(w, h), 1) > ds_max_aspect:
+            is_doclaynet_banned = (
+                rec.source_dataset == "doclaynet"
+                and (rec.source_caption or "").strip().lower() in _DOCLAYNET_EXCLUDED_CATEGORIES
+            )
+            w, h = rec.image_width or 0, rec.image_height or 0
+            try:
+                is_void, bg_frac, bbox_area, native_sharpness, w, h, pre_excl = await asyncio.to_thread(
+                    _inspect_image_single_open,
+                    img_path,
+                    min_res=tuple(min_res),
+                    max_res=tuple(max_res),
+                    max_aspect_ratio=ds_max_aspect,
+                    known_w=w,
+                    known_h=h,
+                    skip_metrics=is_doclaynet_banned,
+                    populate_cache=not is_doclaynet_banned,
+                )
+            except Exception:
+                return {"id": rec.id, "status": "excluded_failed", "reason": "Image file not found", "exclusion_reason": "image_missing"}
+
+            if pre_excl == "image_missing":
+                return {"id": rec.id, "status": "excluded_failed", "reason": "Image file not found", "exclusion_reason": "image_missing"}
+            if pre_excl == "below_min_resolution":
+                return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Below min resolution: {w}x{h}", "exclusion_reason": "below_min_resolution", "w": w, "h": h}
+            if pre_excl == "above_max_resolution":
+                return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Above max resolution: {w}x{h}", "exclusion_reason": "above_max_resolution", "w": w, "h": h}
+            if pre_excl == "extreme_aspect_ratio":
                 return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Extreme aspect ratio: {w}x{h} (>{ds_max_aspect}:1)", "exclusion_reason": "extreme_aspect_ratio", "w": w, "h": h}
 
-            if rec.source_dataset == "doclaynet" and (rec.source_caption or "").strip().lower() in _DOCLAYNET_EXCLUDED_CATEGORIES:
+            if is_doclaynet_banned:
                 return {
                     "id": rec.id,
                     "status": "excluded_low_quality",
@@ -203,10 +267,6 @@ class QualityStage(Stage):
                     "h": h,
                 }
 
-            try:
-                is_void, bg_frac, bbox_area, native_sharpness = await asyncio.to_thread(_inspect_image_metrics, img_path)
-            except Exception:
-                is_void, bg_frac, bbox_area, native_sharpness = False, 0.0, 1.0, 0.0
             if is_void and rec.source_dataset not in ("figma_slides", "crello", "doclaynet"):
                 return {
                     "id": rec.id,

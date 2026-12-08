@@ -140,6 +140,8 @@ class ModelEngine:
                 cmd.extend(["--default-chat-template-kwargs", json.dumps(model_spec.chat_template_kwargs)])
             if model_spec.revision != "main":
                 cmd.extend(["--revision", model_spec.revision])
+            if sys.platform != "win32":
+                cmd.extend(["--safetensors-load-strategy", "prefetch"])
 
         log.info(
             "vllm_starting",
@@ -162,6 +164,9 @@ class ModelEngine:
             env["VLLM_ENGINE_ITERATION_TIMEOUT_S"] = "300"
             env["CUDA_MODULE_LOADING"] = "LAZY"
             env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
+            env.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+            env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+            env.setdefault("OMP_NUM_THREADS", "8")
             self._vllm_process = subprocess.Popen(
                 cmd,
                 stdout=self._vllm_log_handle,
@@ -330,6 +335,8 @@ class ModelEngine:
         device = embed_spec.device if hasattr(embed_spec, "device") else "cuda"
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA is required for production CLIP inference")
+        if device == "cuda" and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
         try:
             from transformers import CLIPModel, CLIPProcessor
 
@@ -418,6 +425,8 @@ class ModelEngine:
             try:
                 if spec.device == "cuda" and not torch.cuda.is_available():
                     raise RuntimeError("CUDA is required for production VAE encoding")
+                if spec.device == "cuda" and hasattr(torch, "set_float32_matmul_precision"):
+                    torch.set_float32_matmul_precision("high")
                 target_device = spec.device
                 dtype = getattr(torch, spec.dtype.replace("float", "float"))
                 if target_device == "cpu" and dtype in (torch.float16, torch.bfloat16):
