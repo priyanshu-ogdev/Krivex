@@ -15,6 +15,7 @@ paths:
   processed:
     root: processed/
     latents_zimage: processed/latents_zimage/
+    latents_qwen: processed/latents_qwen/
     vq_tokens_sketch: processed/vq_tokens_sketch/
     control_tokens: processed/control_tokens/
     dpo_latents: processed/dpo_latents/
@@ -139,6 +140,8 @@ stages:
     canny_low_threshold: 50
     canny_high_threshold: 150
     vae_batch_size: 64
+    encode_zimage_latents: true
+    encode_qwen_latents: true
   s08_5_dpo_encoding:
     enabled: false
   s09_heldout:
@@ -172,6 +175,7 @@ storage:
     raw_image_bytes: 500000
     scrubbed_image_bytes: 500000
     z_image_latent_bytes: 524288
+    qwen_image_latent_bytes: 524288
     vq_tokens_bytes: 8192
     control_map_bytes: 4096
     metadata_bytes: 2048

@@ -74,8 +74,8 @@ def image_to_tensor(image: Image.Image) -> "torch.Tensor":
         arr = np.array(image, dtype=np.float32) / 255.0
         if arr.ndim == 2:
             arr = np.stack([arr] * 3, axis=-1)
-        elif arr.shape[-1] > 3:
-            arr = arr[..., :3]
+        elif arr.shape[-1] > 4:
+            arr = arr[..., :4]
         return torch.from_numpy(arr.transpose(2, 0, 1))
 
 
@@ -86,6 +86,15 @@ def normalize_for_vae(
 ) -> "torch.Tensor":
     """Normalize tensor from [0, 1] to [-1, 1] for VAE input and clamp NaNs."""
     import torch
+    if (
+        tensor.ndim >= 3
+        and tensor.shape[0] != len(mean)
+        and mean == (0.5, 0.5, 0.5)
+        and std == (0.5, 0.5, 0.5)
+    ):
+        c = int(tensor.shape[0])
+        mean = (0.5,) * c
+        std = (0.5,) * c
     try:
         import torchvision.transforms.functional as TF
 

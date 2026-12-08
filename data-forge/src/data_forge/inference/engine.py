@@ -461,6 +461,35 @@ class ModelEngine:
                             f"Failed to load real VAE {spec.model_id}@{spec.revision}: {e}"
                         ) from e
 
+                elif key == "qwen_image_vae":
+                    # Qwen/Qwen-Image-2.1 bundles AutoencoderKLQwenImage21 under vae/
+                    # taking 4-channel RGBA images and encoding to 64-ch 16x spatial latents.
+                    try:
+                        import diffusers
+
+                        vae_cls = getattr(diffusers, "AutoencoderKLQwenImage21", None) or getattr(
+                            diffusers, "AutoencoderKL"
+                        )
+                        try:
+                            model = vae_cls.from_pretrained(
+                                spec.model_id,
+                                subfolder="vae",
+                                torch_dtype=dtype,
+                                revision=spec.revision,
+                                local_files_only=True,
+                            ).to(target_device).eval()
+                        except Exception:
+                            model = vae_cls.from_pretrained(
+                                spec.model_id,
+                                subfolder="vae",
+                                torch_dtype=dtype,
+                                revision=spec.revision,
+                            ).to(target_device).eval()
+                    except Exception as e:
+                        raise RuntimeError(
+                            f"Failed to load real Qwen VAE {spec.model_id}@{spec.revision}: {e}"
+                        ) from e
+
                 # REMOVED: `elif key == "maskgit_vq"`. This loader always
                 # raised RuntimeError by design (Open-MAGVIT2 isn't a
                 # transformers-native repo), which meant s08_encoding.py's
@@ -473,21 +502,33 @@ class ModelEngine:
                     log.warning("unknown_encoder", key=key)
                     continue
 
-                # Deterministic VAE channel-count assertion (only when the config
-                # actually pins expected_channels — leave unpinned specs alone
-                # rather than silently validating against the wrong numbers).
-                # z_image_vae only now — qwen_image_vae was removed along with
-                # the frozen-model decision (see models.yaml's encoders comment).
-                if key == "z_image_vae" and spec.expected_channels is not None:
+                # Deterministic VAE channel-count & downsample assertions when pinned.
+                if key in ("z_image_vae", "qwen_image_vae"):
                     from data_forge.agents.vae_checker import VAEConfigError
 
-                    actual_channels = getattr(model.config, "latent_channels", None)
-                    if actual_channels is not None and actual_channels != spec.expected_channels:
-                        raise VAEConfigError(
-                            f"{key}: VAE channel count mismatch — expected "
-                            f"{spec.expected_channels}, got {actual_channels}. Storage "
-                            "budget calculations in pipeline.yaml assume the wrong value."
+                    if spec.expected_channels is not None:
+                        actual_channels = (
+                            getattr(model.config, "latent_channels", None)
+                            or getattr(model.config, "z_dim", None)
                         )
+                        if actual_channels is not None and actual_channels != spec.expected_channels:
+                            raise VAEConfigError(
+                                f"{key}: VAE channel count mismatch — expected "
+                                f"{spec.expected_channels}, got {actual_channels}. Storage "
+                                "budget calculations in pipeline.yaml assume the wrong value."
+                            )
+                    if spec.expected_downsample is not None:
+                        actual_ds = (
+                            getattr(model.config, "spatial_downsample_ratio", None)
+                            or getattr(model.config, "scale_factor_spatial", None)
+                        )
+                        if actual_ds is None and isinstance(getattr(model.config, "temperal_downsample", None), list):
+                            actual_ds = 2 ** len(model.config.temperal_downsample)
+                        if actual_ds is not None and actual_ds != spec.expected_downsample:
+                            raise VAEConfigError(
+                                f"{key}: VAE downsample mismatch — expected "
+                                f"{spec.expected_downsample}, got {actual_ds}."
+                            )
 
                 self._encoders[key] = model
                 log.info("encoder_loaded", key=key)

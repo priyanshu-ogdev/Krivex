@@ -34,7 +34,7 @@ class StorageManager:
     # scale and false-failing pre_flight_check on a perfectly safe disk.
     _PER_IMAGE_ESTIMATE_KEYS = frozenset({
         "raw_image_bytes", "scrubbed_image_bytes", "z_image_latent_bytes",
-        "vq_tokens_bytes", "control_map_bytes", "metadata_bytes",
+        "qwen_image_latent_bytes", "vq_tokens_bytes", "control_map_bytes", "metadata_bytes",
     })
     _PER_PREFERENCE_PAIR_ESTIMATE_KEYS = frozenset({
         "preference_pair_source_bytes", "preference_pair_latent_bytes",

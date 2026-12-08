@@ -52,14 +52,26 @@ _REQUIRED_ALWAYS = frozenset({"z_image_latent", "control_map"})
 _REQUIRED_UI_FIRST_ONLY: frozenset[str] = frozenset()
 
 
-def required_artifacts_for(domain: str | None) -> frozenset[str]:
+def required_artifacts_for(domain: str | None, config: Any | None = None) -> frozenset[str]:
     """The complete artifact set a record of this domain should have."""
+    reqs = set(_REQUIRED_ALWAYS)
+    if config is not None:
+        encoders = getattr(config, "encoders", None) or {}
+        s08_cfg = config.get_stage("s08_encoding") if hasattr(config, "get_stage") else {}
+        if "z_image_vae" not in encoders and encoders:
+            reqs.discard("z_image_latent")
+        elif hasattr(s08_cfg, "get") and not s08_cfg.get("encode_zimage_latents", True):
+            reqs.discard("z_image_latent")
+        if "qwen_image_vae" in encoders and (
+            not hasattr(s08_cfg, "get") or bool(s08_cfg.get("encode_qwen_latents", True))
+        ):
+            reqs.add("qwen_image_latent")
     if domain == "ui_first":
-        return _REQUIRED_ALWAYS | _REQUIRED_UI_FIRST_ONLY
-    return _REQUIRED_ALWAYS
+        reqs |= _REQUIRED_UI_FIRST_ONLY
+    return frozenset(reqs)
 
 
-def is_encoding_complete(rec: ManifestRecord) -> bool:
+def is_encoding_complete(rec: ManifestRecord, config: Any | None = None) -> bool:
     """Whether a record has every artifact its domain requires.
 
     Used wherever downstream code (heldout carve, audit sampling, the
@@ -71,13 +83,13 @@ def is_encoding_complete(rec: ManifestRecord) -> bool:
     """
     if not rec.encoding_paths:
         return False
-    required = required_artifacts_for(rec.domain)
+    required = required_artifacts_for(rec.domain, config=config)
     return required.issubset(rec.encoding_paths.keys())
 
 
-def missing_artifacts(rec: ManifestRecord) -> frozenset[str]:
+def missing_artifacts(rec: ManifestRecord, config: Any | None = None) -> frozenset[str]:
     """Which required artifacts (if any) this record is missing."""
+    required = required_artifacts_for(rec.domain, config=config)
     if not rec.encoding_paths:
-        return required_artifacts_for(rec.domain)
-    required = required_artifacts_for(rec.domain)
+        return required
     return required - rec.encoding_paths.keys()

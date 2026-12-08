@@ -170,3 +170,107 @@ async def test_encoding_pipeline_normalizes_mode_latent_and_edge_pads_after_cann
     if "canny_edges" in encoded_update["encoding_paths"]:
         with Image.open(tmp_path / encoded_update["encoding_paths"]["canny_edges"]) as edges_img:
             assert edges_img.size == (600, 400)
+
+
+@pytest.mark.asyncio
+async def test_encoding_pipeline_dual_zimage_and_qwen_rgba_paired_latents(tmp_path, monkeypatch):
+    from safetensors import safe_open
+    from data_forge.utils.completeness import is_encoding_complete
+
+    monkeypatch.setattr(StorageManager, "mid_flight_check", lambda self: {"safe": True})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    class _ZImgVae:
+        config = SimpleNamespace(scaling_factor=0.36, shift_factor=0.1)
+
+        def encode(self, batch):
+            raw = torch.ones((batch.shape[0], 16, batch.shape[2] // 8, batch.shape[3] // 8), dtype=torch.float32)
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: raw))
+
+    class _QwenVae:
+        def __init__(self):
+            self.config = SimpleNamespace(
+                z_dim=64,
+                scale_factor_spatial=16,
+                latents_mean=[0.5] * 64,
+                latents_std=[2.0] * 64,
+            )
+            self.calls = []
+
+        def encode(self, batch):
+            self.calls.append(tuple(batch.shape))
+            raw = torch.full(
+                (batch.shape[0], 64, 1, batch.shape[3] // 16, batch.shape[4] // 16),
+                2.5,
+                dtype=torch.float32,
+            )
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: raw))
+
+    class _DualEngine:
+        def __init__(self, zv, qv):
+            self.encoders = {"z_image_vae": zv, "qwen_image_vae": qv}
+
+        def get_encoder(self, name):
+            return self.encoders[name]
+
+    config = PipelineConfig()
+    config.data_root = tmp_path
+    config.encoders = {
+        "z_image_vae": EncoderSpec(model_id="z-vae", revision="a" * 40),
+        "qwen_image_vae": EncoderSpec(
+            model_id="Qwen/Qwen-Image-2.1",
+            revision="b" * 40,
+            expected_channels=64,
+            expected_downsample=16,
+        ),
+    }
+    config.stages["s08_encoding"] = StageConfig(
+        enabled=True,
+        params={"vae_batch_size": 2, "encode_zimage_latents": True, "encode_qwen_latents": True},
+    )
+
+    img_path = tmp_path / "ui_1080p.png"
+    Image.new("RGB", (1920, 1080), (24, 36, 52)).save(img_path)
+    rec = SimpleNamespace(
+        id="rec-dual-0",
+        status="routed",
+        scrubbed_image_path=img_path.name,
+        domain="ui_first",
+        source_dataset="seeclick_web",
+        structure_output={
+            "layout_type": "dashboard",
+            "hierarchy_depth": 1,
+            "background_style": "solid_dark",
+            "elements": [{"type": "button", "bbox": [0.1, 0.2, 0.3, 0.3], "label": "Save"}],
+        },
+        ocr_output={"text_regions": [{"text": "Save", "bbox": [0.12, 0.22, 0.28, 0.28]}]},
+    )
+    manifest = _Manifest([rec])
+    z_vae, q_vae = _ZImgVae(), _QwenVae()
+    res = await EncodingStage().run(manifest, config, [rec.id], _DualEngine(z_vae, q_vae))
+    assert res.records_processed == 1
+
+    # Qwen VAE receives 5D 4-channel RGBA at nearest 7-bucket 16:9 size (768, 1344) for both target & condition
+    assert q_vae.calls == [(1, 4, 1, 768, 1344), (1, 4, 1, 768, 1344)]
+    upd = next(u for u in manifest.updates if u.get("new_status") == "encoded")
+    ep = upd["encoding_paths"]
+    assert {"z_image_latent", "qwen_image_latent", "condition_image", "control_map"}.issubset(ep)
+    rec.encoding_paths = ep
+    assert is_encoding_complete(rec, config=config) is True
+
+    with safe_open(str(tmp_path / ep["qwen_image_latent"]), framework="pt") as sf:
+        meta = sf.metadata()
+        assert meta["z_dim"] == "64"
+        assert meta["bucket_height"] == "768"
+        assert meta["bucket_width"] == "1344"
+        t_lat = sf.get_tensor("target_latent")
+        c_lat = sf.get_tensor("condition_latent")
+        assert tuple(t_lat.shape) == (1, 64, 1, 48, 84)
+        assert tuple(c_lat.shape) == (1, 64, 1, 48, 84)
+        assert float(t_lat.mean()) == pytest.approx((2.5 - 0.5) / 2.0, rel=1e-4, abs=1e-4)
+
+    # Re-running cleanly hits both Z-Image and Qwen caches with 0 extra forward calls
+    calls_before = len(q_vae.calls)
+    res2 = await EncodingStage().run(manifest, config, [rec.id], _DualEngine(z_vae, q_vae))
+    assert res2.records_processed == 1
+    assert len(q_vae.calls) == calls_before

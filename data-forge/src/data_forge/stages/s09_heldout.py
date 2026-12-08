@@ -55,14 +55,14 @@ class HeldoutStage(Stage):
         incomplete_count = 0
         incomplete_updates: list[dict[str, Any]] = []
         for rec in candidates:
-            if is_encoding_complete(rec):
+            if is_encoding_complete(rec, config=config):
                 encoded.append(rec)
             else:
                 incomplete_count += 1
                 incomplete_updates.append({
                     "id": rec.id,
                     "new_status": "excluded_failed",
-                    "reason": f"Incomplete encoding artifacts: missing {sorted(missing_artifacts(rec))}",
+                    "reason": f"Incomplete encoding artifacts: missing {sorted(missing_artifacts(rec, config=config))}",
                     "exclusion_reason": "encoding_incomplete",
                 })
         if incomplete_updates:
@@ -116,24 +116,55 @@ class HeldoutStage(Stage):
                     if selected_count >= target_count:
                         break
             else:
+                # Preserve existing heldout/training_pool commitments per source_identity on resume
+                existing_splits: dict[str, str] = {}
+                for g, recs_in_g in by_source.items():
+                    statuses = {r.status for r in recs_in_g}
+                    if "heldout" in statuses:
+                        existing_splits[g] = "heldout"
+                    elif "training_pool" in statuses:
+                        existing_splits[g] = "training_pool"
+                for g, split_name in existing_splits.items():
+                    if split_name == "heldout":
+                        heldout_source_identities.append(g)
+                        heldout_ids.update(rec.id for rec in by_source[g])
+                        selected_count += len(by_source[g])
+
                 # Stratified group carving across multi-group datasets: keep at least
                 # 1 group per multi-group dataset in training_pool and carve ~fraction
                 # proportionally without leaking any upstream source_group_id.
                 leftover_multi: list[str] = []
                 leftover_single: list[str] = []
-                reserved_for_train: set[str] = set()
+                reserved_for_train: set[str] = {
+                    g for g, sname in existing_splits.items() if sname == "training_pool"
+                }
 
                 for ds_key in sorted(ds_to_groups):
-                    groups = sorted(ds_to_groups[ds_key])
+                    groups = [g for g in sorted(ds_to_groups[ds_key]) if g not in existing_splits]
                     rng.shuffle(groups)
-                    if len(groups) < 2:
+                    if not groups:
+                        continue
+                    has_train_group = any(
+                        g in reserved_for_train for g in ds_to_groups[ds_key]
+                    )
+                    if len(groups) < 2 and not has_train_group:
                         leftover_single.extend(groups)
                         continue
-                    reserved_for_train.add(groups[-1])
-                    pickable = groups[:-1]
-                    ds_total = sum(len(by_source[g]) for g in groups)
+                    if not has_train_group:
+                        reserved_for_train.add(groups[-1])
+                        pickable = groups[:-1]
+                    else:
+                        pickable = groups
+                    ds_total = sum(len(by_source[g]) for g in ds_to_groups[ds_key])
+                    existing_ds_heldout = sum(
+                        len(by_source[g]) for g in ds_to_groups[ds_key]
+                        if existing_splits.get(g) == "heldout"
+                    )
                     ds_target = max(1, int(round(ds_total * fraction)))
-                    ds_picked = 0
+                    ds_picked = existing_ds_heldout
+                    if ds_picked >= ds_target:
+                        leftover_multi.extend(pickable)
+                        continue
                     for g in pickable:
                         grp_len = len(by_source[g])
                         # Avoid taking a huge single group unless needed or reasonably sized

@@ -399,6 +399,9 @@ def synthesize_record_wireframe(rec: Any, config: Any, output_path: Path | None 
         canvas_h=target_h,
         style=wf_style,
     )
+    if len(layout.nodes) <= 1:
+        log.info("wireframe_skipped_no_renderable_nodes", record_id=rec.id)
+        return None
 
     if output_path is None:
         paths = config.paths.resolve(config.data_root) if config.paths else config.resolved_paths

@@ -57,11 +57,13 @@ def check_vae_config(
 
     log.info("vae_config_found", path=str(config_path))
 
-    # Extract channel count — check common config key names
+    # Extract latent channel count — check `z_dim` and `latent_channels` BEFORE
+    # `out_channels`/`in_channels` (which represent pixel channels like 4 RGBA on Qwen-Image-2.1).
     channels = (
         config_data.get("latent_channels")
-        or config_data.get("out_channels")
+        or config_data.get("z_dim")
         or config_data.get("z_channels")
+        or config_data.get("out_channels")
     )
 
     if channels is None:
@@ -70,8 +72,23 @@ def check_vae_config(
             f"Available keys: {list(config_data.keys())}"
         )
 
-    # Extract downsample ratio if available
-    downsample = config_data.get("spatial_downsample_ratio")
+    # Extract spatial downsample ratio from explicit keys or encoder block counts
+    downsample = (
+        config_data.get("spatial_downsample_ratio")
+        or config_data.get("scale_factor_spatial")
+    )
+    if downsample is None:
+        if isinstance(config_data.get("temperal_downsample"), list) and config_data["temperal_downsample"]:
+            downsample = 2 ** len(config_data["temperal_downsample"])
+        elif isinstance(config_data.get("down_block_types"), list) and len(config_data["down_block_types"]) >= 2:
+            downsample = 2 ** (len(config_data["down_block_types"]) - 1)
+
+    for stat_key in ("latents_mean", "latents_std"):
+        stat_val = config_data.get(stat_key)
+        if isinstance(stat_val, list) and len(stat_val) != channels:
+            raise VAEConfigError(
+                f"VAE {stat_key} length mismatch: expected {channels}, got {len(stat_val)}."
+            )
 
     # Assertions
     if channels != expected_channels:

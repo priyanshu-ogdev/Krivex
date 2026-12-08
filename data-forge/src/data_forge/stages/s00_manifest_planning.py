@@ -121,6 +121,11 @@ def _production_preflight(config: PipelineConfig) -> list[str]:
             blockers.append("encoder z_image_vae: no encoder is configured")
         elif not isinstance(encoder.revision, str) or not immutable_revision.fullmatch(encoder.revision):
             blockers.append("encoder z_image_vae: revision is not a full immutable commit SHA")
+        qwen_encoder = config.encoders.get("qwen_image_vae")
+        if qwen_encoder is not None and (
+            not isinstance(qwen_encoder.revision, str) or not immutable_revision.fullmatch(qwen_encoder.revision)
+        ):
+            blockers.append("encoder qwen_image_vae: revision is not a full immutable commit SHA")
 
     required_gates = (
         "s03_5_pii_scrub",

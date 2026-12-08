@@ -133,6 +133,17 @@ encoders:
     expected_channels: 16
     expected_downsample: 8
     vram_estimate_gb: 2
+  qwen_image_vae:
+    model_id: "Qwen/Qwen-Image-2.1"
+    revision: "d26bb61231c349cf6b7896fa83353113880e1ba3"
+    dtype: "bfloat16"
+    device: "cuda"
+    role: "qwen_image_paired_latents"
+    # VERIFIED against live HuggingFace vae/config.json: AutoencoderKLQwenImage21
+    # takes 4-channel RGBA images and outputs z_dim=64 channels at 16x spatial downsample.
+    expected_channels: 64
+    expected_downsample: 16
+    vram_estimate_gb: 2
 
   # REMOVED: maskgit_vq (TencentARC/Open-MAGVIT2). Sync audit item #1 —
   # this entry had no working encode/decode implementation behind it

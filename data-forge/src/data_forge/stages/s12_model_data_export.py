@@ -461,7 +461,7 @@ class ModelDataExportStage(Stage):
                     "reason": "source_disjoint_split_violation",
                 })
                 continue
-            reason = self._qwen_pair_exclusion_reason(rec, config)
+            reason = self._qwen_pair_exclusion_reason(rec, config, sha_cache=sha_cache)
             if reason is not None:
                 exclusions.append({"record_id": rec.id, "reason": reason})
                 continue
@@ -491,6 +491,20 @@ class ModelDataExportStage(Stage):
                     "reason": f"pair_materialization_failed:{type(exc).__name__}",
                 })
                 continue
+
+            qwen_latent_entry: str | None = None
+            qwen_latent_sha: str | None = None
+            qwen_latent_rel = (rec.encoding_paths or {}).get("qwen_image_latent")
+            if qwen_latent_rel:
+                try:
+                    qlat_src = resolve_data_path(config.data_root, qwen_latent_rel)
+                    qlat_dest = model_dir / "latents" / f"{rec.id}{qlat_src.suffix.lower() or '.safetensors'}"
+                    link_or_copy(qlat_src, qlat_dest)
+                    qwen_latent_entry = str(qlat_dest.relative_to(model_dir)).replace("\\", "/")
+                    qwen_latent_sha = _cached_sha256(qlat_src)
+                except (OSError, ValueError):
+                    qwen_latent_entry = None
+                    qwen_latent_sha = None
 
             provenance = self._qwen_source_provenance(rec, config)
             caption = (rec.caption or "").strip()
@@ -525,6 +539,9 @@ class ModelDataExportStage(Stage):
                     "target_image": target_sha,
                 },
             }
+            if qwen_latent_entry is not None and qwen_latent_sha is not None:
+                entry["qwen_image_latent"] = qwen_latent_entry
+                entry["qwen_latent_sha256"] = qwen_latent_sha
             entries.append(entry)
 
         manifest_path = model_dir / "manifest.jsonl"
@@ -549,6 +566,7 @@ class ModelDataExportStage(Stage):
             "pairs_exported": len(entries),
             "conditions_linked": len(entries),
             "targets_linked": len(entries),
+            "latents_linked": sum(1 for e in entries if "qwen_image_latent" in e),
             "excluded_records": len(exclusions),
             "exclusions_by_reason": reason_counts,
             "source_disjoint": source_disjoint,
@@ -573,7 +591,10 @@ class ModelDataExportStage(Stage):
 
     @staticmethod
     def _qwen_pair_exclusion_reason(
-        rec: ManifestRecord, config: PipelineConfig
+        rec: ManifestRecord,
+        config: PipelineConfig,
+        *,
+        sha_cache: dict[Path, str] | None = None,
     ) -> str | None:
         """Return a stable exclusion reason for a Qwen pair candidate."""
         if rec.status not in ("training_pool", "audited", "heldout"):
@@ -675,9 +696,18 @@ class ModelDataExportStage(Stage):
                 image.verify()
             if not condition.is_file():
                 return "condition_image_missing"
+            def _fast_sha(p: Path) -> str:
+                rp = p.resolve()
+                if sha_cache is not None and rp in sha_cache:
+                    return sha_cache[rp]
+                digest = sha256_file(rp)
+                if sha_cache is not None:
+                    sha_cache[rp] = digest
+                return digest
+
             if (
                 condition.resolve() == target.resolve()
-                or sha256_file(condition) == sha256_file(target)
+                or _fast_sha(condition) == _fast_sha(target)
             ):
                 return "condition_equals_target"
         except (OSError, UnidentifiedImageError, ValueError):

@@ -265,8 +265,12 @@ class TestQwenImage21Export:
         condition = data_root / "processed" / "wireframes" / "condition_val.png"
         condition.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (512, 512), color=(240, 240, 240)).save(condition)
+        qwen_lat = data_root / "processed" / "latents_qwen" / "sample_qwen.safetensors"
+        qwen_lat.parent.mkdir(parents=True, exist_ok=True)
+        qwen_lat.write_bytes(b"mock_qwen_safetensors")
         target_rel = str(sample_image.relative_to(data_root).as_posix())
         cond_rel = str(condition.relative_to(data_root).as_posix())
+        qlat_rel = str(qwen_lat.relative_to(data_root).as_posix())
 
         rec_ids = []
         for ds, rev in (("test_ui", "a" * 40), ("test_ui_b", "b" * 40)):
@@ -290,6 +294,7 @@ class TestQwenImage21Export:
                     structure_output=_structure(),
                     encoding_paths={
                         "z_image_latent": f"processed/latents/{rec.id}.safetensors",
+                        "qwen_image_latent": qlat_rel,
                         "control_map": f"processed/control/{rec.id}.json",
                         "condition_image": cond_rel,
                     },
@@ -316,6 +321,7 @@ class TestQwenImage21Export:
         train_rows = [row for row in manifest_rows if row["split"] == "train"]
         assert len(val_rows) == len(heldout_recs)
         assert not any(row["record_id"].endswith("_rep1") for row in val_rows)
+        assert all((model_dir / row["qwen_image_latent"]).is_file() for row in manifest_rows)
         # Train records from test_ui use resample_weight=3
         ui_a_train = [r for r in train_recs if r.source_dataset == "test_ui"]
         assert len([r for r in train_rows if r["source_dataset"] == "test_ui"]) == len(ui_a_train) * 3
@@ -323,4 +329,9 @@ class TestQwenImage21Export:
         prepared = prepare_qwen_pairs_from_manifest(model_dir / "manifest.jsonl", tmp_path / "qwen_pairs")
         assert (prepared / "train" / "data.parquet").is_file()
         assert (prepared / "validation" / "data.parquet").is_file()
+        from krivex_training.polish.qwen_trainer_contract import audit_prepared_dataset
+
+        audit_out = audit_prepared_dataset(prepared)
+        assert audit_out["split_counts"]["train"] == len(train_rows)
+        assert audit_out["split_counts"]["validation"] == len(val_rows)
 

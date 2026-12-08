@@ -56,6 +56,17 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _hardlink_or_copy(src: Path, dst: Path) -> None:
+    import os
+
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
 def prepare_qwen_pairs_from_manifest(
     manifest_path: str | Path,
     output_dir: str | Path,
@@ -76,6 +87,7 @@ def prepare_qwen_pairs_from_manifest(
     rows: list[dict] = []
     source_files: dict[str, tuple[Path, Path]] = {}
     seen: set[str] = set()
+    sha_cache: dict[Path, str] = {}
     for line_number, line in enumerate(manifest_path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
@@ -127,8 +139,10 @@ def prepare_qwen_pairs_from_manifest(
             raise ValueError(f"Pair {pair_id} image path escapes source root")
         if not condition.is_file() or not target.is_file():
             raise ValueError(f"Pair {pair_id} references a missing image")
-        condition_sha = _sha256_file(condition)
-        target_sha = _sha256_file(target)
+        condition_sha = sha_cache.get(condition) or _sha256_file(condition)
+        sha_cache[condition] = condition_sha
+        target_sha = sha_cache.get(target) or _sha256_file(target)
+        sha_cache[target] = target_sha
         if condition_sha == target_sha:
             raise ValueError(f"Pair {pair_id} condition and target are identical")
         if row.get("condition_sha256") != condition_sha or row.get("target_sha256") != target_sha:
@@ -241,8 +255,8 @@ def prepare_qwen_pairs_from_manifest(
                 )
                 for row in split_rows:
                     condition, target = source_files[row["pair_id"]]
-                    shutil.copy2(condition, split_dir / row["condition_image"])
-                    shutil.copy2(target, split_dir / row["image"])
+                    _hardlink_or_copy(condition, split_dir / row["condition_image"])
+                    _hardlink_or_copy(target, split_dir / row["image"])
 
         def sha(path: Path) -> str:
             return _sha256_file(path)
@@ -257,12 +271,17 @@ def prepare_qwen_pairs_from_manifest(
             if (output_dir / split / "data.parquet").exists()
         }
     counts = {split: sum(row["split"] == split for row in rows) for split in ("train", "validation", "test")}
+    source_counts: dict[str, dict[str, int]] = {}
+    for row in rows:
+        ds_counts = source_counts.setdefault(row["source_dataset"], {"train": 0, "validation": 0, "test": 0})
+        ds_counts[row["split"]] = ds_counts.get(row["split"], 0) + 1
     (output_dir / "dataset_receipt.json").write_text(
         json.dumps({
             "schema_version": 2,
             "manifest_path": str(manifest_path),
             "pair_count": len(rows),
             "split_counts": counts,
+            "source_counts": source_counts,
             "manifest_sha256": _sha256_file(manifest_path),
             "columns": columns,
             "metadata_sha256": metadata_hashes,

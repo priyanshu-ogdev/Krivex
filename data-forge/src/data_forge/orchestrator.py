@@ -811,8 +811,15 @@ class Orchestrator:
             )
 
         if self._should_run("s10_audit", stages_filter):
-            # Audit runs on training_pool records only
-            training_ids = [r.id for r in self.manifest.get_training_pool()]
+            # Audit runs exclusively on export-eligible training_pool records (or raw training_pool if mocked)
+            from data_forge.utils.audit_gate import eligible_training_records
+
+            eligible_recs = eligible_training_records(self.manifest, self.config.data_root)
+            training_ids = (
+                [r.id for r in eligible_recs]
+                if eligible_recs
+                else [r.id for r in self.manifest.get_training_pool()]
+            )
             if training_ids:
                 from data_forge.inference.engine import ModelEngine
                 async with ModelEngine.vllm_session(self.config, "tier1") as engine:

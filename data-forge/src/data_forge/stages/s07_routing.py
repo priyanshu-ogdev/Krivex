@@ -36,9 +36,20 @@ class RoutingStage(Stage):
         # so global shards receive balanced multi-pillar representation instead of contiguous blocks.
         from collections import defaultdict, deque
 
+        target_ids = record_ids
+        if hasattr(manifest, "_conn") and manifest._conn is not None and len(record_ids) > 1000:
+            try:
+                allowed_set = set(record_ids)
+                candidate_rows = manifest._conn.execute(
+                    "SELECT id FROM records WHERE status IN ('structured', 'recaptioned')"
+                ).fetchall()
+                target_ids = [row[0] for row in candidate_rows if row[0] in allowed_set]
+            except Exception:
+                target_ids = record_ids
+
         eligible_records = []
-        for start in range(0, len(record_ids), 5000):
-            batch = manifest.get_records_by_ids(record_ids[start : start + 5000])
+        for start in range(0, len(target_ids), 5000):
+            batch = manifest.get_records_by_ids(target_ids[start : start + 5000])
             eligible_records.extend(
                 r for r in batch
                 if r.status in ("structured", "recaptioned")
