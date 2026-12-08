@@ -646,9 +646,11 @@ class EncodingStage(Stage):
                         needs_qwen_by_bucket[res["qwen_bucket"]].append(res)
 
             if encode_zimage and z_vae is not None:
+                # Cap RGB 8x VAE batches at 16 by default to avoid WDDM/VRAM spillover on 48GB GPUs.
+                z_batch_cap = max(1, min(vae_batch_size, int(stage_cfg.get("zimage_vae_batch_size", 16))))
                 for res_items in needs_zimage_by_res.values():
-                    for b_start in range(0, len(res_items), vae_batch_size):
-                        batch = res_items[b_start : b_start + vae_batch_size]
+                    for b_start in range(0, len(res_items), z_batch_cap):
+                        batch = res_items[b_start : b_start + z_batch_cap]
                         batch_tensor = torch.stack([item["tensor"] for item in batch])
                         if enc_dev == "cuda":
                             batch_tensor = batch_tensor.pin_memory()
@@ -707,7 +709,8 @@ class EncodingStage(Stage):
                                     item.pop("tensor", None)
 
             if encode_qwen and q_vae is not None:
-                q_batch_cap = max(1, min(vae_batch_size, 32))
+                # Live RTX 6000 Ada telemetry: BS=8 peaks at 20.0 GB (8.8 img/s), whereas BS=32 spills 73.2 GB (0.5 img/s).
+                q_batch_cap = max(1, min(vae_batch_size, int(stage_cfg.get("qwen_vae_batch_size", 8))))
                 for bucket_hw, b_items in needs_qwen_by_bucket.items():
                     bh, bw = bucket_hw
                     per_bucket_tags = {
