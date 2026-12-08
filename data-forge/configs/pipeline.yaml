@@ -98,7 +98,7 @@ stages:
   s04_safety:
     enabled: true
     confidence_threshold: 0.8
-    batch_size: 320
+    batch_size: 512
   s04_5_escalation:
     # Single-VLM Windows host runs Tier-1 Qwen3.5-9B; borderline safety records stay excluded
     # from Stage 5+ rather than re-running self-review on the same 9B model.

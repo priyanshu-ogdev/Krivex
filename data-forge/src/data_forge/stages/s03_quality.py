@@ -170,6 +170,9 @@ def _inspect_image_single_open(
             is_pre_blank = False
             if perim_uniform < 0.88:
                 is_excessive, bg_frac, bbox_area_frac = False, 0.0, 1.0
+                if pre_gate_blank and float(arr.std()) < 4.5:
+                    is_pre_blank = True
+                    bg_frac, bbox_area_frac = 1.0, 0.0
             else:
                 dist = np.max(np.abs(arr - med), axis=2)
                 bg_frac = float(np.mean(dist <= 10))

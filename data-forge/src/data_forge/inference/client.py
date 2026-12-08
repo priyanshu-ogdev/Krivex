@@ -11,6 +11,7 @@ import base64
 from collections import OrderedDict
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -47,9 +48,12 @@ class ImagePayloadCache:
         self._lock = threading.Lock()
         self._cache: OrderedDict[str, tuple[int, int, str, str]] = OrderedDict()
 
+    @staticmethod
+    def _make_key(image_path: Path, max_dimension: int) -> str:
+        return f"{os.path.abspath(image_path)}::{max_dimension}"
+
     def get_or_encode(self, image_path: Path, *, max_dimension: int = 768) -> tuple[str, str]:
-        path_str = str(image_path)
-        cache_key = f"{path_str}::{max_dimension}"
+        cache_key = self._make_key(image_path, max_dimension)
         try:
             stat = image_path.stat()
             mtime_ns = stat.st_mtime_ns
@@ -117,13 +121,44 @@ class ImagePayloadCache:
                 size_bytes = st.st_size
             except OSError:
                 return
-        cache_key = f"{image_path}::{max_dimension}"
+        cache_key = self._make_key(image_path, max_dimension)
         with self._lock:
             if cache_key not in self._cache:
                 self._cache[cache_key] = (mtime_ns, size_bytes, mime, b64_str)
                 self._cache.move_to_end(cache_key)
                 while len(self._cache) > self._max_size:
                     self._cache.popitem(last=False)
+
+    def alias_if_present(
+        self,
+        src_path: Path,
+        dst_path: Path,
+        *,
+        max_dimension: int = 768,
+        dst_mtime_ns: int | None = None,
+        dst_size_bytes: int | None = None,
+    ) -> bool:
+        """Promote an already-encoded cached payload to an unmodified copy/hardlink path."""
+        src_key = self._make_key(src_path, max_dimension)
+        with self._lock:
+            entry = self._cache.get(src_key)
+        if entry is None:
+            return False
+        _, _, mime, b64_str = entry
+        if dst_mtime_ns is None or dst_size_bytes is None:
+            try:
+                st = dst_path.stat()
+                dst_mtime_ns = st.st_mtime_ns
+                dst_size_bytes = st.st_size
+            except OSError:
+                return False
+        dst_key = self._make_key(dst_path, max_dimension)
+        with self._lock:
+            self._cache[dst_key] = (dst_mtime_ns, dst_size_bytes, mime, b64_str)
+            self._cache.move_to_end(dst_key)
+            while len(self._cache) > self._max_size:
+                self._cache.popitem(last=False)
+        return True
 
     @staticmethod
     def _encode_file(image_path: Path, max_dimension: int = 768) -> tuple[str, str]:

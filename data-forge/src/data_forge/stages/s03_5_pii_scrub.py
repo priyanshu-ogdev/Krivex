@@ -147,15 +147,24 @@ class PIIScrubStage(Stage):
 
                 scrubbed_path.parent.mkdir(parents=True, exist_ok=True)
                 temp_path = scrubbed_path.with_name(f".{scrubbed_path.name}.tmp")
+                from data_forge.inference.client import get_global_image_cache
+
+                cache = get_global_image_cache()
+                scrubbed_cache_path = Path(rec.image_path) if Path(rec.image_path).is_absolute() else (config.data_root / rec.image_path)
+                dst_cache_path = scrubbed_path if _rel(scrubbed_path) == str(scrubbed_path) else (config.data_root / _rel(scrubbed_path))
                 if modified or exif_rotated:
                     if image_format not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
                         raise ValueError(f"Unsupported image format for face redaction: {image_format}")
                     save_options = {"quality": 95} if image_format == "JPEG" else {}
                     img.save(temp_path, format=image_format, **save_options)
                     os.replace(temp_path, scrubbed_path)
+                    mime, b64 = cache.encode_pil_rgb(img, max_dimension=768)
+                    cache.put_if_absent(dst_cache_path, max_dimension=768, mime=mime, b64_str=b64)
                 else:
                     link_or_copy(img_path, temp_path)
                     os.replace(temp_path, scrubbed_path)
+                    if not cache.alias_if_present(scrubbed_cache_path, dst_cache_path, max_dimension=768):
+                        cache.alias_if_present(img_path, dst_cache_path, max_dimension=768)
                 
                 return {
                     "id": rec.id,

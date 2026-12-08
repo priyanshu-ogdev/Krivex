@@ -970,3 +970,196 @@ async def test_s03_quality_pre_gates_blank_and_blur_without_vlm_and_matches_shar
     assert manifest.get_record(by_name["crisp_minimal.png"]).status == "quality_scored"
     assert manifest.get_record(by_name["sharp_grid.png"]).status == "quality_scored"
     manifest.close()
+
+
+def test_blur_faces_multiscale_tiles_wide_screen_and_iou_dedups(monkeypatch) -> None:
+    """Wide/tall screenshots must trigger tiled detection so small UI avatars blur cleanly without duplicate hits."""
+    import sys
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    from data_forge.utils.pii_faces import blur_faces
+
+    monkeypatch.setitem(
+        sys.modules,
+        "mediapipe",
+        SimpleNamespace(Image=lambda image_format, data: data, ImageFormat=SimpleNamespace(SRGB=1)),
+    )
+
+    @dataclass
+    class _BBox:
+        origin_x: int
+        origin_y: int
+        width: int
+        height: int
+
+    @dataclass
+    class _Det:
+        bounding_box: _BBox
+
+    class _TileAwareDetector:
+        def detect(self, arr):
+            h, w = arr.shape[:2]
+            # On global 1024x576 aspect scan (w > h), simulate BlazeFace missing small face;
+            # only square tile scans catch the painted right-panel face in world coords.
+            if w > h:
+                return SimpleNamespace(detections=[])
+            # Detect red-dominant painted face region inside the cropped tile
+            mask = (arr[:, :, 0] > 150) & (arr[:, :, 2] < 100)
+            ys, xs = mask.nonzero()
+            if len(xs) == 0:
+                return SimpleNamespace(detections=[])
+            return SimpleNamespace(
+                detections=[
+                    _Det(_BBox(int(xs.min()), int(ys.min()), int(xs.max() - xs.min()), int(ys.max() - ys.min()))),
+                    _Det(_BBox(int(xs.min()) + 4, int(ys.min()) + 4, int(xs.max() - xs.min()), int(ys.max() - ys.min()))),
+                ]
+            )
+
+    src = Image.new("RGB", (1920, 1080), (240, 244, 248))
+    draw = ImageDraw.Draw(src)
+    draw.rectangle([1380, 220, 1500, 340], fill=(180, 90, 70))
+
+    out_im, modified, dets = blur_faces(src, _TileAwareDetector(), blur_kernel_size=99)
+    assert modified is True
+    assert out_im is not src
+    assert len(dets) == 1
+
+
+@pytest.mark.asyncio
+async def test_s03_to_s03_5_to_s04_cache_reuse_clean_and_blurred(tmp_path: Path) -> None:
+    """Stage 3 -> 3.5 -> 4 must reuse _GLOBAL_IMAGE_CACHE payloads for both clean links and blurred faces."""
+    from types import SimpleNamespace
+    from data_forge.inference.client import ImagePayloadCache, get_global_image_cache
+    from data_forge.inference.structured_output import SafetyOutput
+    from data_forge.stages.s03_5_pii_scrub import PIIScrubStage
+    from data_forge.stages.s04_safety import SafetyStage
+
+    cfg = _make_config(tmp_path)
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+    cache = get_global_image_cache()
+    cache.clear()
+
+    raw_dir = tmp_path / "raw" / "seeclick_web"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("clean_ui.png", "face_ui.png"):
+        im = Image.new("RGB", (640, 640), (250, 250, 250))
+        ImageDraw.Draw(im).rectangle([40, 40, 600, 600], fill=(30, 70, 140))
+        im.save(raw_dir / name)
+
+    manifest.bulk_create_records(
+        [
+            {"source_file": "clean_ui.png", "image_path": "raw/seeclick_web/clean_ui.png", "content_hash_sha256": "a" * 64, "image_width": 640, "image_height": 640},
+            {"source_file": "face_ui.png", "image_path": "raw/seeclick_web/face_ui.png", "content_hash_sha256": "b" * 64, "image_width": 640, "image_height": 640},
+        ],
+        source_dataset="seeclick_web",
+        license_verified=True,
+    )
+    recs = manifest.query_by_status("fetched")
+    for r in recs:
+        manifest.update_record(r.id, "dedup", new_status="deduped")
+    ids = [r.id for r in recs]
+
+    with patch(
+        "data_forge.stages.s03_quality.Tier1Engine.score_quality",
+        new=AsyncMock(return_value=QualityOutput(aesthetic_score=0.85, issues=[], rationale="ok", is_complete_ui=True)),
+    ):
+        s3_res = await QualityStage().run(manifest, cfg, ids, engine=MagicMock())
+    assert s3_res.records_processed == 2
+
+    hit_flag = {"used": False}
+
+    def _blur_one(img, det, bk):
+        if not hit_flag["used"]:
+            hit_flag["used"] = True
+            return img.copy(), True, ["face_detected_at_100_100"]
+        return img, False, []
+
+    with (
+        patch("data_forge.stages.s03_5_pii_scrub.load_face_detector", return_value=SimpleNamespace(close=lambda: None)),
+        patch("data_forge.stages.s03_5_pii_scrub.blur_faces", side_effect=_blur_one),
+    ):
+        s35_res = await PIIScrubStage().run(manifest, cfg, ids, engine=None)
+    assert s35_res.records_processed == 2
+
+    with (
+        patch.object(ImagePayloadCache, "_encode_file", side_effect=AssertionError("Stage 4 decoded from disk on cached image!")),
+        patch(
+            "data_forge.stages.s04_safety.Tier1Engine.classify_safety",
+            side_effect=lambda p, had_privacy_blur=False: (
+                cache.get_or_encode(p, max_dimension=768),
+                SafetyOutput(tier="safe", confidence=0.98, rationale="safe", flags=[]),
+            )[1],
+        ),
+    ):
+        s4_res = await SafetyStage().run(manifest, cfg, ids, engine=MagicMock())
+    assert s4_res.records_processed == 2
+    manifest.close()
+
+
+@pytest.mark.asyncio
+async def test_s04_safety_nan_confidence_fails_closed_and_runner_closes_borderline(tmp_path: Path) -> None:
+    """NaN confidence fails closed to borderline, rescue matches benign promo borderline, and closure isolates leftovers."""
+    import importlib.util
+    import sys
+    from data_forge.inference.structured_output import SafetyOutput
+    from data_forge.stages.s04_safety import SafetyStage
+
+    cfg = _make_config(tmp_path)
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+    p = tmp_path / "scrubbed" / "crello" / "c1.png"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (512, 512), (230, 235, 240)).save(p)
+
+    manifest.bulk_create_records(
+        [
+            {"source_file": "c1.png", "image_path": "scrubbed/crello/c1.png", "content_hash_sha256": "1" * 64, "image_width": 512, "image_height": 512},
+            {"source_file": "c2.png", "image_path": "scrubbed/crello/c1.png", "content_hash_sha256": "2" * 64, "image_width": 512, "image_height": 512},
+            {"source_file": "c3.png", "image_path": "scrubbed/crello/c1.png", "content_hash_sha256": "3" * 64, "image_width": 512, "image_height": 512},
+        ],
+        source_dataset="crello",
+        license_verified=True,
+    )
+    recs = manifest.query_by_dataset("crello")
+    r_nan, r_paintball, r_real_border = recs
+    manifest.update_record(r_nan.id, "pii", new_status="pii_scrubbed", scrubbed_image_path="scrubbed/crello/c1.png", pii_scrubbed=True)
+
+    nan_out = SafetyOutput.model_construct(tier="safe", confidence=float("nan"), rationale="bad score", flags=[])
+    with patch("data_forge.stages.s04_safety.Tier1Engine.classify_safety", new=AsyncMock(return_value=nan_out)):
+        res = await SafetyStage().run(manifest, cfg, [r_nan.id], engine=MagicMock())
+    assert res.records_processed == 1
+    assert manifest.get_record(r_nan.id).safety_tier == "borderline"
+
+    manifest.update_record(
+        r_paintball.id,
+        "safety",
+        new_status="safety_classified",
+        safety_tier="borderline",
+        safety_output={"tier": "borderline", "confidence": 0.9, "rationale": "Paintball poster", "flags": ["violence"]},
+    )
+    manifest.update_record(
+        r_real_border.id,
+        "safety",
+        new_status="safety_classified",
+        safety_tier="borderline",
+        safety_output={"tier": "borderline", "confidence": 0.6, "rationale": "Unclear content", "flags": ["other"]},
+    )
+
+    runner_path = Path(__file__).resolve().parents[2] / "scripts" / "data-forge" / "run_ui_s3_to_s12.py"
+    rspec = importlib.util.spec_from_file_location("run_ui_s3_to_s12_mod", runner_path)
+    mod = importlib.util.module_from_spec(rspec)
+    assert rspec and rspec.loader
+    sys.modules[rspec.name] = mod
+    try:
+        rspec.loader.exec_module(mod)
+        rescued = mod._rescue_false_borderline_and_docs(manifest)
+        assert rescued["false_borderline_requeued"] == 1
+        assert manifest.get_record(r_paintball.id).status == "pii_scrubbed"
+
+        closed = mod._finalize_unreviewed_borderline(manifest)
+        assert closed == 2
+        assert manifest.get_record(r_nan.id).status == "excluded_pending_review"
+        assert manifest.get_record(r_nan.id).exclusion_reason == "borderline_unreviewed_no_escalation"
+        assert manifest.get_record(r_real_border.id).status == "excluded_pending_review"
+    finally:
+        sys.modules.pop(rspec.name, None)
+    manifest.close()

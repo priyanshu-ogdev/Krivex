@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -75,31 +76,44 @@ class SafetyStage(Stage):
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Safety inference failed after retries", "exclusion_reason": "inference_failed"}
 
             out_dict = safety_out.model_dump()
+            conf = safety_out.confidence
+            invalid_conf = (
+                conf is None
+                or not isinstance(conf, (int, float))
+                or math.isnan(float(conf))
+                or math.isinf(float(conf))
+            )
 
             if safety_out.tier == "unsafe":
                 return {"id": rec.id, "status": "excluded_unsafe", "reason": safety_out.rationale, "tier": "unsafe", "out": out_dict, "exclusion_reason": "unsafe_content"}
-            elif safety_out.tier == "borderline" or safety_out.confidence < conf_threshold:
+            elif safety_out.tier != "safe" or invalid_conf or float(conf) < conf_threshold:
                 return {"id": rec.id, "status": "safety_classified", "tier": "borderline", "out": out_dict}
             else:
                 return {"id": rec.id, "status": "safety_classified", "tier": "safe", "out": out_dict}
 
-        batch_concurrency = max(1, int(stage_cfg.get("batch_size", 128)))
+        batch_concurrency = max(1, int(stage_cfg.get("batch_size", 512)))
         flush_batch = min(max(batch_concurrency, 256), 1024)
-        sem = asyncio.Semaphore(batch_concurrency)
+        worker_count = min(batch_concurrency, len(records))
+        done_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max(64, batch_concurrency * 2))
+        rec_iter = iter(records)
 
-        async def _bounded_process(rec):
-            async with sem:
+        async def _worker() -> None:
+            while True:
+                rec = next(rec_iter, None)
+                if rec is None:
+                    return
                 try:
-                    return await _process(rec)
+                    res_item = await _process(rec)
                 except Exception as exc:
-                    return {
+                    res_item = {
                         "id": rec.id,
                         "status": "excluded_failed",
                         "reason": f"Safety unexpected error: {exc}",
                         "exclusion_reason": "inference_failed",
                     }
+                await done_queue.put(res_item)
 
-        tasks = [asyncio.create_task(_bounded_process(rec)) for rec in records]
+        workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
         updates: list[dict[str, Any]] = []
 
         def _flush_updates() -> None:
@@ -116,30 +130,33 @@ class SafetyStage(Stage):
                 total_failed=failed,
             )
 
-        for fut in asyncio.as_completed(tasks):
-            res = await fut
-            status = res["status"]
-            update_item: dict[str, Any] = {
-                "id": res["id"],
-                "new_status": status,
-                "safety_tier": res.get("tier"),
-                "safety_output": res.get("out"),
-            }
-            if status == "safety_classified":
-                processed += 1
-            else:
-                update_item["reason"] = res.get("reason")
-                update_item["exclusion_reason"] = res.get("exclusion_reason")
-                if status == "excluded_failed":
-                    failed += 1
+        try:
+            for _ in range(len(records)):
+                res = await done_queue.get()
+                status = res["status"]
+                update_item: dict[str, Any] = {
+                    "id": res["id"],
+                    "new_status": status,
+                    "safety_tier": res.get("tier"),
+                    "safety_output": res.get("out"),
+                }
+                if status == "safety_classified":
+                    processed += 1
                 else:
-                    excluded += 1
-            updates.append(update_item)
+                    update_item["reason"] = res.get("reason")
+                    update_item["exclusion_reason"] = res.get("exclusion_reason")
+                    if status == "excluded_failed":
+                        failed += 1
+                    else:
+                        excluded += 1
+                updates.append(update_item)
 
-            if len(updates) >= flush_batch:
-                _flush_updates()
+                if len(updates) >= flush_batch:
+                    _flush_updates()
 
-        _flush_updates()
+            _flush_updates()
+        finally:
+            await asyncio.gather(*workers, return_exceptions=True)
 
         result.records_processed = processed
         result.records_excluded = excluded

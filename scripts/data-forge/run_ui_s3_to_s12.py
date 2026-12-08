@@ -326,6 +326,12 @@ def _rescue_false_borderline_and_docs(manifest: Manifest) -> dict[str, int]:
             OR LOWER(COALESCE(safety_output_json, '')) LIKE '%"political_content"%'
             OR LOWER(COALESCE(safety_output_json, '')) LIKE '%blurred face%'
             OR LOWER(COALESCE(safety_output_json, '')) LIKE '%face is blurred%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%paintball%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%greeting card%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%romantic%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%bare shoulders%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%shirtless%'
+            OR LOWER(COALESCE(safety_output_json, '')) LIKE '%suggestive_content%'
           )
         """
     ).rowcount
@@ -335,6 +341,24 @@ def _rescue_false_borderline_and_docs(manifest: Manifest) -> dict[str, int]:
         "doclaynet_rescued": res_doc,
         "false_borderline_requeued": res_s4_border,
     }
+
+
+def _finalize_unreviewed_borderline(manifest: Manifest) -> int:
+    """Move unresolved Stage 4 borderline rows to excluded_pending_review when Tier-2 escalation is disabled."""
+    cur = manifest._conn.cursor()
+    moved = cur.execute(
+        """
+        UPDATE records
+        SET status = 'excluded_pending_review',
+            exclusion_reason = 'borderline_unreviewed_no_escalation',
+            updated_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+        WHERE status = 'safety_classified'
+          AND safety_tier = 'borderline'
+        """
+    ).rowcount
+    if moved:
+        manifest._conn.commit()
+    return moved
 
 
 async def _expand_local_windows_desktop(cfg: Any, manifest: Manifest, *, run_dedup: bool = True) -> dict[str, int]:
@@ -648,6 +672,10 @@ async def _async_main(args: argparse.Namespace) -> None:
                 p2_stages.append("s04_5_escalation")
             async with ModelEngine.vllm_session(cfg, "tier1"):
                 await orchestrator.execute_pipeline(stages_filter=p2_stages, resume=True)
+            if not use_escalation and not cfg.get_stage("s04_5_escalation").enabled:
+                b_closed = _finalize_unreviewed_borderline(manifest)
+                if b_closed:
+                    print("BORDERLINE_CLOSED:", json.dumps({"excluded_pending_review": b_closed}), flush=True)
             _print_phase2_summary(manifest)
             return
 
@@ -656,6 +684,10 @@ async def _async_main(args: argparse.Namespace) -> None:
             return
 
         if args.from_stage5:
+            if not use_escalation and not cfg.get_stage("s04_5_escalation").enabled:
+                b_closed = _finalize_unreviewed_borderline(manifest)
+                if b_closed:
+                    print("BORDERLINE_CLOSED:", json.dumps({"excluded_pending_review": b_closed}), flush=True)
             async with ModelEngine.vllm_session(cfg, "tier1"):
                 await orchestrator.execute_pipeline(stages_filter=UI_STAGE5_TO_6_STAGES, resume=True)
             await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
@@ -666,6 +698,10 @@ async def _async_main(args: argparse.Namespace) -> None:
         vlm_stages = list(UI_PHASE2_STAGES) + (["s04_5_escalation"] if use_escalation else []) + list(UI_STAGE5_TO_6_STAGES)
         async with ModelEngine.vllm_session(cfg, "tier1"):
             await orchestrator.execute_pipeline(stages_filter=vlm_stages, resume=True)
+            if not use_escalation and not cfg.get_stage("s04_5_escalation").enabled:
+                b_closed = _finalize_unreviewed_borderline(manifest)
+                if b_closed:
+                    print("BORDERLINE_CLOSED:", json.dumps({"excluded_pending_review": b_closed}), flush=True)
         await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
     finally:
         stop_mon.set()
