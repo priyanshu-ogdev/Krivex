@@ -476,13 +476,13 @@ _TASK_MAX_TOKENS: dict[str, int] = {
 
 _TASK_PART_SIZES: dict[str, int] = {
     "safety": 64,
-    "quality": 64,
-    "license": 64,
+    "quality": 40,
+    "license": 48,
     "caption": 48,
-    "structure": 32,
+    "structure": 24,
     "ocr": 32,
-    "audit_caption": 32,
-    "audit_structure": 32,
+    "audit_caption": 24,
+    "audit_structure": 24,
     "generic": 32,
 }
 
@@ -605,6 +605,9 @@ def _infer_prepared_part(prepared: tuple[list[InferenceRequest], list[str], list
 
     in_len = inputs["input_ids"].shape[1]
     decoded_list = PROCESSOR.batch_decode(gen_tokens[:, in_len:], skip_special_tokens=True)
+    del inputs, gen_tokens
+    if torch.cuda.is_available() and torch.cuda.memory_reserved() > 43 * (1024 ** 3):
+        torch.cuda.empty_cache()
     gpu_s = time.perf_counter() - t_gpu
     SERVER_METRICS["parts"] += 1.0
     SERVER_METRICS["prep_s"] += prep_s
@@ -1151,7 +1154,7 @@ def main():
             raise RuntimeError(f"Refusing silent mock fallback after model load failure: {e}") from e
 
     log.info(f"Starting server on {args.host}:{args.port} (Fast Mode: {FAST_MODE}, Max Batch: {MAX_BATCH_SIZE})...")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", timeout_keep_alive=120)
 
 
 if __name__ == "__main__":

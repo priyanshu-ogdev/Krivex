@@ -14,7 +14,7 @@ from typing import Any
 
 from data_forge.config import PipelineConfig
 from data_forge.data.schema_validator import SchemaValidator
-from data_forge.inference.client import ImagePayloadCache, get_global_image_cache
+from data_forge.inference.client import ImagePayloadCache, InferenceClient, get_global_image_cache
 from data_forge.inference.ocr import OCREngine
 from data_forge.inference.structured_output import CaptionOutput, OCROutput, StructureOutput
 from data_forge.inference.tier1 import Tier1Engine
@@ -143,16 +143,31 @@ class VLMUnifiedPassCoordinator:
             ctx.exclusion_reason = "image_missing"
             return ctx
 
-        # Pre-cache image payload once in worker thread (1 disk read, 1 base64 encode)
-        try:
-            ctx.image_payload = await asyncio.to_thread(
-                self.image_cache.get_or_encode, ctx.image_path
-            )
-        except Exception as e:
-            ctx.status = "excluded_failed"
-            ctx.failure_reason = f"Image read/encode failed: {e}"
-            ctx.exclusion_reason = "image_corrupt"
-            return ctx
+        # When talking to a local loopback server, pass file paths instead of 512px JPEG base64 so
+        # the server uses task-native resolution (640px/768px) and hits RAM_IMAGE_CACHE across calls.
+        tier1_client = getattr(self.tier1, "_client", None)
+        use_local_path = isinstance(tier1_client, InferenceClient) and tier1_client.is_local
+        if use_local_path:
+            try:
+                if ctx.image_path.stat().st_size <= 0:
+                    raise ValueError(f"Empty image file: {ctx.image_path}")
+            except Exception as e:
+                ctx.status = "excluded_failed"
+                ctx.failure_reason = f"Image verification failed: {e}"
+                ctx.exclusion_reason = "image_corrupt"
+                return ctx
+            ctx.image_payload = None
+        else:
+            # Remote server or test mock: pre-cache payload once in worker thread at >=768px
+            try:
+                ctx.image_payload = await asyncio.to_thread(
+                    self.image_cache.get_or_encode, ctx.image_path, max_dimension=768
+                )
+            except Exception as e:
+                ctx.status = "excluded_failed"
+                ctx.failure_reason = f"Image read/encode failed: {e}"
+                ctx.exclusion_reason = "image_corrupt"
+                return ctx
 
         ctx.source_caption = rec.source_caption
         if not ctx.source_caption:

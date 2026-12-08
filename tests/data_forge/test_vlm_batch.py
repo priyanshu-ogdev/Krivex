@@ -300,3 +300,48 @@ async def test_orchestrator_phase4_unified_pass(
     # Checkpoints were marked
     assert orch._is_stage_complete("s05_recaption", "chunk_0000_0", [rec.id]) is True
     assert orch._is_stage_complete("s06_structure", "chunk_0000_0", [rec.id]) is True
+
+
+@pytest.mark.asyncio
+async def test_vlm_coordinator_skips_base64_for_local_inference_client(
+    tmp_path: Path,
+    dummy_image: Path,
+    mock_tier1,
+    mock_ocr,
+):
+    """Local loopback InferenceClient must receive local file path rather than 512px JPEG base64."""
+    import httpx
+    from data_forge.inference.client import InferenceClient
+
+    config = PipelineConfig()
+    config.data_root = tmp_path
+
+    async_http = httpx.AsyncClient(base_url="http://127.0.0.1:8000/v1")
+    try:
+        mock_tier1._client = InferenceClient(async_http, model_id="Qwen/Qwen3.5-9B")
+        cache = ImagePayloadCache(max_size=10)
+        coordinator = VLMUnifiedPassCoordinator(
+            config=config,
+            tier1_engine=mock_tier1,
+            ocr_engine=mock_ocr,
+            image_cache=cache,
+        )
+        rec = ManifestRecord(
+            id="rec_local_001",
+            source_dataset="test_ui",
+            image_path=dummy_image.name,
+            safety_tier="safe",
+            status="safety_classified",
+        )
+        ctx = VLMRecordContext(record_id=rec.id, manifest_record=rec)
+        res_ctx = await coordinator.process_record(ctx, run_recaption=True, run_structure=True, run_ocr=True)
+
+        assert res_ctx.status == "structured"
+        assert res_ctx.image_payload is None
+        mock_tier1.generate_caption.assert_awaited_once_with(
+            res_ctx.image_path,
+            source_caption_hint=None,
+            image_payload=None,
+        )
+    finally:
+        await async_http.aclose()

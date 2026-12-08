@@ -79,7 +79,7 @@ class ModelEngine:
                     self._client = httpx.AsyncClient(
                         base_url=f"{base_url}/v1",
                         headers={"Authorization": f"Bearer {server_cfg.api_key}"},
-                        timeout=httpx.Timeout(1800.0, connect=30.0),
+                        timeout=httpx.Timeout(3600.0, connect=30.0),
                         limits=httpx.Limits(max_connections=1024, max_keepalive_connections=512, keepalive_expiry=120.0),
                     )
                     self._current_model = model_key
@@ -188,7 +188,7 @@ class ModelEngine:
         self._client = httpx.AsyncClient(
             base_url=f"{base_url}/v1",
             headers={"Authorization": f"Bearer {server_cfg.api_key}"},
-            timeout=httpx.Timeout(1800.0, connect=30.0),
+            timeout=httpx.Timeout(3600.0, connect=30.0),
             limits=httpx.Limits(max_connections=1024, max_keepalive_connections=512, keepalive_expiry=120.0),
         )
 

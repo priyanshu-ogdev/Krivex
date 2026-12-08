@@ -280,6 +280,11 @@ class InferenceClient:
         self._extra_body = dict(extra_body or {})
         self._semaphore = asyncio.Semaphore(max_concurrent)
 
+    @property
+    def is_local(self) -> bool:
+        """Whether this client talks to a loopback server that can read local image paths."""
+        return any(h in str(self._client.base_url) for h in ("127.0.0.1", "localhost"))
+
     async def _probe_multimodal_support(self, sample_image: Path | None) -> bool:
         if sample_image is None or not sample_image.is_file():
             return True
@@ -557,8 +562,7 @@ class InferenceClient:
                 # OPTIMIZATION: If client connects to local server (127.0.0.1 or localhost),
                 # pass local file path directly! This bypasses the multi-megabyte base64
                 # string encoding, JSON serialization, and socket transmission overhead.
-                is_local = any(h in str(self._client.base_url) for h in ("127.0.0.1", "localhost"))
-                if is_local:
+                if self.is_local:
                     content.append({
                         "type": "image_url",
                         "image_url": {
@@ -634,7 +638,7 @@ class InferenceClient:
                 log.warning(
                     "inference_retry",
                     attempt=attempt + 1,
-                    error=str(e),
+                    error=repr(e),
                     wait_s=wait,
                 )
                 await asyncio.sleep(wait)

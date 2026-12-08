@@ -632,6 +632,8 @@ def test_native_vlm_server_double_buffered_batch_preserves_order_and_part_sizes(
     try:
         spec.loader.exec_module(mod)
         assert mod._TASK_PART_SIZES["safety"] == 64
+        assert mod._TASK_PART_SIZES["quality"] == 40
+        assert mod._TASK_PART_SIZES["structure"] == 24
         assert mod._TASK_PART_SIZES["ocr"] == 32
         assert mod.MAX_RAM_IMAGES == 60_000
 
