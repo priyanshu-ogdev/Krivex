@@ -891,3 +891,82 @@ async def test_s03_domain_calibrated_floors_negated_issues_and_s04_blur_hint(tmp
     assert s4_res.records_processed == 1
     assert blur_flags == [True]
     manifest.close()
+
+
+@pytest.mark.asyncio
+async def test_s03_quality_pre_gates_blank_and_blur_without_vlm_and_matches_sharpness(tmp_path: Path) -> None:
+    """Stage 3 linear sharpness matches p95 reference, while blank and extreme-blur images reject pre-VLM."""
+    import numpy as np
+    from PIL import ImageFilter
+    from data_forge.stages.s03_quality import _inspect_image_metrics
+
+    cfg = _make_config(tmp_path)
+    manifest = Manifest(tmp_path / "manifests" / "manifest.db")
+
+    p_blank = tmp_path / "raw" / "pre_blank.png"
+    p_blank.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (640, 640), (252, 252, 252)).save(p_blank)
+
+    # Checkerboard blurred heavily so edges disappear everywhere
+    arr = np.zeros((640, 640, 3), dtype=np.uint8)
+    arr[::16, :] = 220
+    arr[:, ::16] = 220
+    im_sharp = Image.fromarray(arr)
+    p_sharp = tmp_path / "raw" / "sharp_grid.png"
+    im_sharp.save(p_sharp)
+
+    p_blur = tmp_path / "raw" / "extreme_blur.png"
+    im_sharp.filter(ImageFilter.GaussianBlur(radius=12)).save(p_blur)
+
+    p_minimal = tmp_path / "raw" / "crisp_minimal.png"
+    im_min = Image.new("RGB", (640, 640), (250, 250, 252))
+    ImageDraw.Draw(im_min).rectangle([180, 200, 460, 360], fill=(24, 56, 128))
+    im_min.save(p_minimal)
+
+    # Verify linear-time partition sharpness matches exact np.percentile p95 on <=768px image
+    _, _, _, sharp_val = _inspect_image_metrics(p_sharp)
+    y = np.asarray(im_sharp.convert("L"), dtype=np.float32)
+    lap = y[:-2, 1:-1] + y[2:, 1:-1] + y[1:-1, :-2] + y[1:-1, 2:] - 4.0 * y[1:-1, 1:-1]
+    ref_sharp = round(min(1.0, max(0.0, float(np.percentile(np.abs(lap), 95)) / 80.0)), 4)
+    assert abs(sharp_val - ref_sharp) <= 0.005
+
+    rows = [
+        ("seeclick_web", p_blank, "1" * 64),
+        ("seeclick_web", p_blur, "2" * 64),
+        ("figma_slides", p_minimal, "3" * 64),
+        ("seeclick_web", p_sharp, "4" * 64),
+    ]
+    for ds, path, h in rows:
+        manifest.bulk_create_records(
+            [{
+                "source_file": path.name,
+                "image_path": str(path.relative_to(tmp_path)),
+                "content_hash_sha256": h,
+                "image_width": 640,
+                "image_height": 640,
+            }],
+            source_dataset=ds,
+            license_verified=True,
+        )
+    all_recs = manifest.query_by_status("fetched")
+    for r in all_recs:
+        manifest.update_record(r.id, "dedup", new_status="deduped")
+    by_name = {r.source_file: r.id for r in all_recs}
+
+    vlm_calls: list[str] = []
+
+    async def _score(image_path: Path, source_dataset: str | None = None):
+        vlm_calls.append(image_path.name)
+        return QualityOutput(aesthetic_score=0.84, issues=[], rationale="Clean", is_complete_ui=True)
+
+    with patch("data_forge.stages.s03_quality.Tier1Engine.score_quality", side_effect=_score):
+        res = await QualityStage().run(manifest, cfg, [r.id for r in all_recs], engine=MagicMock())
+
+    assert res.records_processed == 2
+    assert res.records_excluded == 2
+    assert set(vlm_calls) == {"crisp_minimal.png", "sharp_grid.png"}
+    assert manifest.get_record(by_name["pre_blank.png"]).exclusion_reason == "defect_empty_content"
+    assert manifest.get_record(by_name["extreme_blur.png"]).exclusion_reason == "resolution_inadequate"
+    assert manifest.get_record(by_name["crisp_minimal.png"]).status == "quality_scored"
+    assert manifest.get_record(by_name["sharp_grid.png"]).status == "quality_scored"
+    manifest.close()

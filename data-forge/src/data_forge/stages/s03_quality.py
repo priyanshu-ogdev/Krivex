@@ -94,6 +94,8 @@ def _inspect_image_single_open(
     known_h: int = 0,
     skip_metrics: bool = False,
     populate_cache: bool = True,
+    pre_gate_blank: bool = False,
+    min_edge_sharpness: float = 0.0,
 ) -> tuple[bool, float, float, float, int, int, str | None]:
     """Single-open Linux/9p helper returning metrics, (w, h), and optional pre-check exclusion reason."""
     import numpy as np
@@ -128,8 +130,8 @@ def _inspect_image_single_open(
             small.close()
 
             rw, rh = rgb_full.size
-            if max(rw, rh) > 1024:
-                scale = 1024.0 / float(max(rw, rh))
+            if max(rw, rh) > 768:
+                scale = 768.0 / float(max(rw, rh))
                 sharp_im = rgb_full.resize((max(1, int(rw * scale)), max(1, int(rh * scale))), Image.Resampling.BILINEAR)
             else:
                 sharp_im = rgb_full
@@ -139,10 +141,23 @@ def _inspect_image_single_open(
 
             if y.shape[0] >= 4 and y.shape[1] >= 4:
                 lap = y[:-2, 1:-1] + y[2:, 1:-1] + y[1:-1, :-2] + y[1:-1, 2:] - 4.0 * y[1:-1, 1:-1]
-                lap_p95 = float(np.percentile(np.abs(lap), 95))
+                abs_lap = np.abs(lap).ravel()
+                n_pix = abs_lap.size
+                k95 = min(n_pix - 1, int(0.95 * (n_pix - 1)))
+                if min_edge_sharpness > 0.0:
+                    # Top-0.1% edge peak stays high for crisp flat-canvas mockups/slides while rejecting extreme blur.
+                    k_edge = max(0, n_pix - max(1, min(32, (n_pix // 1000) or 1)))
+                    part = np.partition(abs_lap, (k95, k_edge))
+                    lap_p95 = float(part[k95])
+                    edge_peak = float(part[k_edge])
+                else:
+                    lap_p95 = float(np.partition(abs_lap, k95)[k95])
+                    edge_peak = lap_p95
                 native_sharpness = round(min(1.0, max(0.0, lap_p95 / 80.0)), 4)
+                edge_sharpness = round(min(1.0, max(0.0, edge_peak / 160.0)), 4)
             else:
                 native_sharpness = 0.0
+                edge_sharpness = 0.0
 
             perim = np.vstack([
                 arr[:2, :, :].reshape(-1, 3),
@@ -152,6 +167,7 @@ def _inspect_image_single_open(
             ])
             med = np.median(perim, axis=0)
             perim_uniform = float(np.mean(np.max(np.abs(perim - med), axis=1) <= 12))
+            is_pre_blank = False
             if perim_uniform < 0.88:
                 is_excessive, bg_frac, bbox_area_frac = False, 0.0, 1.0
             else:
@@ -161,9 +177,17 @@ def _inspect_image_single_open(
                 ys, xs = np.where(dist > 10)
                 if len(xs) == 0 or (bg_frac >= 0.985 and arr_std < 15.0):
                     is_excessive, bbox_area_frac = False, 0.0
+                    if pre_gate_blank and bg_frac >= 0.985 and arr_std < 6.0:
+                        is_pre_blank = True
                 else:
                     bbox_area_frac = float(((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1)) / (128 * 128))
                     is_excessive = bg_frac >= 0.65 and 0.01 <= bbox_area_frac <= 0.36
+
+            if is_pre_blank:
+                return False, bg_frac, 0.0, native_sharpness, w, h, "pre_blank"
+            is_pre_blur = min_edge_sharpness > 0.0 and not is_excessive and edge_sharpness < min_edge_sharpness
+            if is_pre_blur:
+                return False, bg_frac, bbox_area_frac, native_sharpness, w, h, "pre_blur"
 
             if populate_cache and not is_excessive:
                 cache = get_global_image_cache()
@@ -220,6 +244,8 @@ class QualityStage(Stage):
         max_aspect_ratio = stage_cfg.get("max_aspect_ratio", 2.5)
         purge_legacy_era = stage_cfg.get("purge_legacy_era", False)
         require_complete_ui = stage_cfg.get("require_complete_ui", False)
+        pre_gate_blank = bool(stage_cfg.get("pre_gate_blank", False))
+        min_edge_sharpness = float(stage_cfg.get("min_edge_sharpness", 0.0))
 
         async def _process(rec):
             nonlocal supports_domain_hint
@@ -244,6 +270,8 @@ class QualityStage(Stage):
                     known_h=h,
                     skip_metrics=is_doclaynet_banned,
                     populate_cache=not is_doclaynet_banned,
+                    pre_gate_blank=pre_gate_blank,
+                    min_edge_sharpness=min_edge_sharpness,
                 )
             except Exception:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Image file not found", "exclusion_reason": "image_missing"}
@@ -256,6 +284,24 @@ class QualityStage(Stage):
                 return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Above max resolution: {w}x{h}", "exclusion_reason": "above_max_resolution", "w": w, "h": h}
             if pre_excl == "extreme_aspect_ratio":
                 return {"id": rec.id, "status": "excluded_low_quality", "reason": f"Extreme aspect ratio: {w}x{h} (>{ds_max_aspect}:1)", "exclusion_reason": "extreme_aspect_ratio", "w": w, "h": h}
+            if pre_excl == "pre_blank":
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": f"Pre-gate blank/near-empty image (bg_frac={bg_frac:.2f})",
+                    "exclusion_reason": "defect_empty_content",
+                    "w": w,
+                    "h": h,
+                }
+            if pre_excl == "pre_blur":
+                return {
+                    "id": rec.id,
+                    "status": "excluded_low_quality",
+                    "reason": f"Pre-gate extreme blur / missing sharp edges (native_sharpness={native_sharpness:.3f})",
+                    "exclusion_reason": "resolution_inadequate",
+                    "w": w,
+                    "h": h,
+                }
 
             if is_doclaynet_banned:
                 return {
@@ -475,22 +521,29 @@ class QualityStage(Stage):
                 }
 
         batch_concurrency = max(1, int(stage_cfg.get("batch_size", 512)))
-        sem = asyncio.Semaphore(batch_concurrency)
+        worker_count = min(batch_concurrency, len(records))
+        done_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max(64, batch_concurrency * 2))
+        rec_iter = iter(records)
 
-        async def _bounded_process(rec):
-            async with sem:
+        async def _worker() -> None:
+            while True:
+                rec = next(rec_iter, None)
+                if rec is None:
+                    return
                 try:
-                    return await _process(rec)
+                    res_item = await _process(rec)
                 except Exception as exc:
-                    return {
+                    res_item = {
                         "id": rec.id,
                         "status": "excluded_failed",
                         "reason": f"Quality unexpected error: {exc}",
                         "exclusion_reason": "inference_failed",
                     }
+                await done_queue.put(res_item)
+
+        workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
 
         FLUSH_BATCH = min(max(batch_concurrency, 128), 256)
-        tasks = [asyncio.create_task(_bounded_process(rec)) for rec in records]
         updates: list[dict[str, Any]] = []
 
         def _flush_updates() -> None:
@@ -507,34 +560,37 @@ class QualityStage(Stage):
                 total_failed=failed,
             )
 
-        for fut in asyncio.as_completed(tasks):
-            res = await fut
-            w, h = res.get("w"), res.get("h")
-            status = res["status"]
-            update_item: dict[str, Any] = {
-                "id": res["id"],
-                "new_status": status,
-                "aesthetic_score": res.get("score"),
-                "quality_output": res.get("out"),
-                "image_width": w,
-                "image_height": h,
-            }
-            if status == "quality_scored":
-                processed += 1
-                update_item["exclusion_reason"] = None
-            else:
-                update_item["reason"] = res.get("reason")
-                update_item["exclusion_reason"] = res.get("exclusion_reason")
-                if status == "excluded_failed":
-                    failed += 1
+        try:
+            for _ in range(len(records)):
+                res = await done_queue.get()
+                w, h = res.get("w"), res.get("h")
+                status = res["status"]
+                update_item: dict[str, Any] = {
+                    "id": res["id"],
+                    "new_status": status,
+                    "aesthetic_score": res.get("score"),
+                    "quality_output": res.get("out"),
+                    "image_width": w,
+                    "image_height": h,
+                }
+                if status == "quality_scored":
+                    processed += 1
+                    update_item["exclusion_reason"] = None
                 else:
-                    excluded += 1
-            updates.append(update_item)
+                    update_item["reason"] = res.get("reason")
+                    update_item["exclusion_reason"] = res.get("exclusion_reason")
+                    if status == "excluded_failed":
+                        failed += 1
+                    else:
+                        excluded += 1
+                updates.append(update_item)
 
-            if len(updates) >= FLUSH_BATCH:
-                _flush_updates()
+                if len(updates) >= FLUSH_BATCH:
+                    _flush_updates()
 
-        _flush_updates()
+            _flush_updates()
+        finally:
+            await asyncio.gather(*workers, return_exceptions=True)
 
         result.records_processed = processed
         result.records_excluded = excluded

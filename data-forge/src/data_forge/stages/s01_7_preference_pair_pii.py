@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import io
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import re
 import uuid
 from typing import Any, ClassVar
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from data_forge.config import PipelineConfig
@@ -83,6 +85,56 @@ def _redact_image(path: Path, regions: list[dict[str, Any]], patterns: dict[str,
     return True, matched
 
 
+def _inspect_pair_image_bytes(
+    raw: bytes,
+    *,
+    min_res: int,
+    min_std: float,
+    min_edge_sharpness: float,
+) -> str | None:
+    """Validate decoded DPO candidate image bytes against size, blankness, and extreme blur gates."""
+    try:
+        with Image.open(io.BytesIO(raw)) as raw_im:
+            exif_orient = raw_im.getexif().get(274, 1)
+            w, h = raw_im.size
+            if exif_orient in (5, 6, 7, 8):
+                w, h = h, w
+            if min_res > 0 and min(w, h) < min_res:
+                return f"below_min_resolution:{w}x{h}"
+            if min_std <= 0.0 and min_edge_sharpness <= 0.0:
+                raw_im.load()
+                return None
+
+            gray = raw_im.convert("L")
+            try:
+                gw, gh = gray.size
+                if max(gw, gh) > 512:
+                    scale = 512.0 / float(max(gw, gh))
+                    resized = gray.resize((max(1, int(gw * scale)), max(1, int(gh * scale))), Image.Resampling.BILINEAR)
+                    arr = np.asarray(resized, dtype=np.float32)
+                    resized.close()
+                else:
+                    arr = np.asarray(gray, dtype=np.float32)
+            finally:
+                gray.close()
+    except Exception:
+        return "corrupt_image"
+
+    if min_std > 0.0 and float(arr.std()) < min_std:
+        return "blank_or_uniform_image"
+
+    if min_edge_sharpness > 0.0 and arr.shape[0] >= 4 and arr.shape[1] >= 4:
+        lap = arr[:-2, 1:-1] + arr[2:, 1:-1] + arr[1:-1, :-2] + arr[1:-1, 2:] - 4.0 * arr[1:-1, 1:-1]
+        abs_lap = np.abs(lap).ravel()
+        n_pix = abs_lap.size
+        k_edge = max(0, n_pix - max(1, min(32, (n_pix // 1000) or 1)))
+        edge_peak = float(np.partition(abs_lap, k_edge)[k_edge])
+        if (edge_peak / 160.0) < min_edge_sharpness:
+            return "extreme_blur"
+
+    return None
+
+
 @register_stage("s01_7_preference_pair_pii")
 class PreferencePairPIIStage(Stage):
     name = "s01_7_preference_pair_pii"
@@ -132,7 +184,14 @@ class PreferencePairPIIStage(Stage):
                         ocr_cache[entry["sha"]] = entry["text_regions"]
                 except Exception:
                     continue
-        processed = failed = 0
+        processed = failed = excluded = 0
+        min_image_resolution = max(0, int(stage_cfg.get("min_image_resolution", 0)))
+        min_image_std = max(0.0, float(stage_cfg.get("min_image_std", 0.0)))
+        min_edge_sharpness = max(0.0, float(stage_cfg.get("min_edge_sharpness", 0.0)))
+        check_image_quality = (
+            min_image_resolution > 0 or min_image_std > 0.0 or min_edge_sharpness > 0.0
+        )
+        img_quality_cache: dict[str, str | None] = {}
 
         def _safe_path(directory: Path, name: str) -> Path | None:
             if (
@@ -170,6 +229,7 @@ class PreferencePairPIIStage(Stage):
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 if (
                     meta.get("text_pii_scrubbed") is True
+                    or bool(meta.get("quality_rejected"))
                     or bool(meta.get("safety_rejected"))
                     or meta.get("dedup_status") != "unique"
                     or meta.get("safety_tier") != "safe"
@@ -182,8 +242,38 @@ class PreferencePairPIIStage(Stage):
                 pb = _safe_path(meta_path.parent, meta.get("image_b"))
                 if pa is None or pb is None:
                     return "err", meta_path, meta, None, None, None, None, "Preference pair image path is missing or unsafe"
-                ha = hashlib.sha256(pa.read_bytes()).hexdigest()
-                hb = ha if pa == pb else hashlib.sha256(pb.read_bytes()).hexdigest()
+                raw_a = pa.read_bytes()
+                ha = hashlib.sha256(raw_a).hexdigest()
+                if check_image_quality:
+                    q_err_a = img_quality_cache.get(ha, "__MISS__")
+                    if q_err_a == "__MISS__":
+                        q_err_a = _inspect_pair_image_bytes(
+                            raw_a,
+                            min_res=min_image_resolution,
+                            min_std=min_image_std,
+                            min_edge_sharpness=min_edge_sharpness,
+                        )
+                        img_quality_cache[ha] = q_err_a
+                    if q_err_a is not None:
+                        return "reject", meta_path, meta, None, None, None, None, f"image_a:{q_err_a}"
+
+                if pa == pb:
+                    hb = ha
+                else:
+                    raw_b = pb.read_bytes()
+                    hb = hashlib.sha256(raw_b).hexdigest()
+                    if check_image_quality:
+                        q_err_b = img_quality_cache.get(hb, "__MISS__")
+                        if q_err_b == "__MISS__":
+                            q_err_b = _inspect_pair_image_bytes(
+                                raw_b,
+                                min_res=min_image_resolution,
+                                min_std=min_image_std,
+                                min_edge_sharpness=min_edge_sharpness,
+                            )
+                            img_quality_cache[hb] = q_err_b
+                        if q_err_b is not None:
+                            return "reject", meta_path, meta, None, None, None, None, f"image_b:{q_err_b}"
                 return "ok", meta_path, meta, pa, pb, ha, hb, None
             except Exception as err:
                 return "err", meta_path, None, None, None, None, None, str(err)
@@ -271,6 +361,17 @@ class PreferencePairPIIStage(Stage):
                 for status, m_path, meta, pa, pb, ha, hb, err in prep:
                     if status == "skip":
                         continue
+                    if status == "reject":
+                        excluded += 1
+                        if meta is not None:
+                            try:
+                                meta["quality_rejected"] = True
+                                meta["quality_rejection_reason"] = err
+                                meta["text_pii_scrubbed"] = False
+                                await loop.run_in_executor(executor, _write_meta_atomic, m_path, meta)
+                            except Exception:
+                                pass
+                        continue
                     if status == "err":
                         failed += 1
                         log.error("preference_pair_pii_failed", metadata=str(m_path), error=err)
@@ -348,6 +449,11 @@ class PreferencePairPIIStage(Stage):
                         failed += 1
 
         result.records_processed = processed
+        result.records_excluded = excluded
         result.records_failed = failed
-        result.metadata = {"text_pii_scrubbed": processed, "failed": failed}
+        result.metadata = {
+            "text_pii_scrubbed": processed,
+            "quality_rejected": excluded,
+            "failed": failed,
+        }
         return result

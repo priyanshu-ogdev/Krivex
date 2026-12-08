@@ -247,3 +247,128 @@ async def test_preference_sota_screener_firewall_zero_margin_semantic_and_s01_6_
     # Shared payload cache must now contain both keep images as compact JPEGs
     mime_a, _b64 = get_global_image_cache().get_or_encode(pa_keep, max_dimension=768)
     assert mime_a == "image/jpeg"
+
+
+@pytest.mark.asyncio
+async def test_s01_7_rejects_blank_corrupt_and_extreme_blur_without_ocr(tmp_path: Path) -> None:
+    """Calibrated s01_7 image quality gates exclude blank, corrupt, and blurry DPO pairs pre-OCR."""
+    from dataclasses import dataclass
+    from PIL import ImageFilter
+    from data_forge.config import ModelSpec
+    from data_forge.manifest import Manifest
+    from data_forge.stages.s01_7_preference_pair_pii import PreferencePairPIIStage
+
+    cfg = PipelineConfig()
+    data_root = tmp_path / "data_krivex"
+    cfg.data_root = data_root
+    cfg.resolved_paths = {
+        "preference_pairs": data_root / "preference_pairs",
+        "manifests": data_root / "manifests",
+        "logs": data_root / "logs",
+    }
+    cfg.resolved_paths["manifests"].mkdir(parents=True, exist_ok=True)
+    cfg.datasets = {
+        "hpdv2": DatasetSpec(
+            display_name="hpdv2",
+            source_type="huggingface",
+            category="dpo_preference_general",
+            expected_record_count=100,
+            fetch_config={"download_mode": "hpdv2_ranked_list"},
+        )
+    }
+    cfg.models["ocr"] = ModelSpec(model_id="mock-ocr")
+    cfg.stages = {
+        "s01_7_preference_pair_pii": {
+            "batch_size": 128,
+            "min_image_resolution": 256,
+            "min_image_std": 4.0,
+            "min_edge_sharpness": 0.04,
+        },
+        "s05_5_pii_text_redact": {
+            "redaction_token": "[REDACTED]",
+            "regex_patterns": {"email": r"[\w.+-]+@[\w-]+\.[\w.]+"},
+        },
+    }
+    pref_root = cfg.resolved_paths["preference_pairs"]
+
+    def _mk_sharp(path: Path, fill=(24, 90, 180)):
+        from PIL import ImageDraw
+        im = Image.new("RGB", (320, 320), (245, 245, 245))
+        draw = ImageDraw.Draw(im)
+        for offset in range(20, 280, 32):
+            draw.rectangle([offset, offset, offset + 40, offset + 40], fill=fill)
+        im.save(path, format="PNG")
+
+    def _write_custom_pair(pid: str, setup_fn):
+        p_dir = pref_root / "hpdv2"
+        p_dir.mkdir(parents=True, exist_ok=True)
+        pa = p_dir / f"{pid}_a.png"
+        pb = p_dir / f"{pid}_b.png"
+        setup_fn(pa, pb)
+        mp = p_dir / f"{pid}.json"
+        mp.write_text(
+            json.dumps({
+                "id": pid,
+                "source": "hpdv2",
+                "prompt": f"design dashboard {pid}",
+                "image_a": pa.name,
+                "image_b": pb.name,
+                "preferred": "a",
+                "dedup_status": "unique",
+                "safety_tier": "safe",
+                "pii_scrubbed": True,
+            }),
+            encoding="utf-8",
+        )
+        return mp
+
+    mp_blank = _write_custom_pair(
+        "p_blank",
+        lambda a, b: (Image.new("RGB", (320, 320), (255, 255, 255)).save(a), _mk_sharp(b)),
+    )
+    mp_corrupt = _write_custom_pair(
+        "p_corrupt",
+        lambda a, b: (a.write_bytes(b"not-a-valid-image"), _mk_sharp(b)),
+    )
+    mp_blur = _write_custom_pair(
+        "p_blur",
+        lambda a, b: (
+            _mk_sharp(a),
+            Image.open(a).filter(ImageFilter.GaussianBlur(radius=10)).save(b),
+        ),
+    )
+    mp_good = _write_custom_pair(
+        "p_good",
+        lambda a, b: (_mk_sharp(a, (30, 80, 190)), _mk_sharp(b, (180, 40, 90))),
+    )
+
+    @dataclass
+    class _FakeOCR:
+        text_regions: list
+
+        def model_dump(self):
+            return {"text_regions": self.text_regions}
+
+    ocr_seen: list[str] = []
+
+    async def _fake_ocr(paths, max_tokens: int | None = None):
+        ocr_seen.extend(p.name for p in paths)
+        return [_FakeOCR([]) for _ in paths]
+
+    manifest = Manifest(cfg.resolved_paths["manifests"] / "test_s17.db")
+    try:
+        with patch("data_forge.stages.s01_7_preference_pair_pii.OCREngine") as MockOCR:
+            MockOCR.return_value.batch_extract_text = _fake_ocr
+            res = await PreferencePairPIIStage().run(manifest, cfg, [], engine=object())
+    finally:
+        manifest.close()
+
+    assert res.records_processed == 1
+    assert res.records_excluded == 3
+    assert res.records_failed == 0
+    assert sorted(ocr_seen) == ["p_good_a.png", "p_good_b.png"]
+    assert json.loads(mp_blank.read_text())["quality_rejected"] is True
+    assert "blank_or_uniform_image" in json.loads(mp_blank.read_text())["quality_rejection_reason"]
+    assert "corrupt_image" in json.loads(mp_corrupt.read_text())["quality_rejection_reason"]
+    assert "extreme_blur" in json.loads(mp_blur.read_text())["quality_rejection_reason"]
+    assert json.loads(mp_good.read_text())["text_pii_scrubbed"] is True
