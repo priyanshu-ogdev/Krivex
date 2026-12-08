@@ -13,6 +13,11 @@ from PIL import ImageFilter
 from typing import Any
 
 
+from data_forge.logging_setup import get_logger
+
+log = get_logger("utils.pii_faces")
+
+
 def load_face_detector(min_confidence: float = 0.72) -> Any | None:
     """Return a MediaPipe FaceDetection or FaceDetector instance, or None if unavailable.
 
@@ -34,8 +39,8 @@ def load_face_detector(min_confidence: float = 0.72) -> Any | None:
             base_options = mp_python.BaseOptions(model_asset_path=str(model_path))
             options = vision.FaceDetectorOptions(base_options=base_options, min_detection_confidence=min_confidence)
             return vision.FaceDetector.create_from_options(options)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("mediapipe_tasks_face_detector_failed", error=str(exc))
 
     # 2. Legacy MediaPipe solutions API
     try:
