@@ -26,6 +26,40 @@ from data_forge.utils.path_safety import resolve_data_path
 log = get_logger("inference.vlm_batch")
 
 
+def _build_ocr_layout_hint(
+    base_hint: str | None,
+    structure_res: StructureOutput | None,
+    ocr_res: Any | None,
+) -> str | None:
+    """Fuse extracted layout_type and OCR visible labels into a concise recaption grounding hint."""
+    parts: list[str] = []
+    if base_hint:
+        parts.append(base_hint)
+    if structure_res is not None:
+        ltype = getattr(structure_res, "layout_type", None)
+        elems = getattr(structure_res, "elements", None) or []
+        if ltype and ltype != "freeform":
+            parts.append(f"Layout pattern: {ltype} (~{len(elems)} primary blocks)")
+    if ocr_res is not None:
+        regions = getattr(ocr_res, "text_regions", None) or []
+        seen_txt: set[str] = set()
+        snippets: list[str] = []
+        for reg in regions:
+            txt = (getattr(reg, "text", None) or "").strip()
+            if not txt or len(txt) > 48:
+                continue
+            low = txt.lower()
+            if low in seen_txt:
+                continue
+            seen_txt.add(low)
+            snippets.append(txt)
+            if len(snippets) >= 10:
+                break
+        if snippets:
+            parts.append("Visible OCR labels: " + " | ".join(snippets))
+    return "; ".join(parts) if parts else None
+
+
 @dataclass
 class VLMRecordContext:
     """In-memory data structure for a record passing through VLM processing stages.
@@ -175,14 +209,15 @@ class VLMUnifiedPassCoordinator:
         ctx.source_caption = resolve_caption_hint(ds, rec.source_caption)
 
         # Build concurrent tasks
-        async def _caption_task() -> CaptionOutput | None:
+        async def _caption_task(hint_override: str | None = None) -> CaptionOutput | None:
             if not run_recaption:
                 return None
+            eff_hint = ctx.source_caption if hint_override is None else hint_override
             for attempt in range(3):
                 try:
                     res = await self.tier1.generate_caption(
                         ctx.image_path,  # type: ignore[arg-type]
-                        source_caption_hint=ctx.source_caption,
+                        source_caption_hint=eff_hint,
                         image_payload=ctx.image_payload,
                     )
                     if res is not None:
@@ -241,13 +276,22 @@ class VLMUnifiedPassCoordinator:
                     await asyncio.sleep(0.3 * (attempt + 1))
             return None
 
-        # Execute VLM queries concurrently so vLLM groups them in continuous batch
-        # and achieves prefix cache hits on identical vision tokens.
-        caption_res, structure_res, ocr_res = await asyncio.gather(
-            _caption_task(),
-            _structure_task(),
-            _ocr_task(),
-        )
+        ground_with_ocr = bool(self.config.get_stage("s05_recaption").get("ground_with_ocr", False))
+        if ground_with_ocr and run_recaption and (run_ocr or run_structure):
+            structure_res, ocr_res = await asyncio.gather(
+                _structure_task(),
+                _ocr_task(),
+            )
+            grounded_hint = _build_ocr_layout_hint(ctx.source_caption, structure_res, ocr_res)
+            caption_res = await _caption_task(grounded_hint)
+        else:
+            # Execute VLM queries concurrently so vLLM groups them in continuous batch
+            # and achieves prefix cache hits on identical vision tokens.
+            caption_res, structure_res, ocr_res = await asyncio.gather(
+                _caption_task(),
+                _structure_task(),
+                _ocr_task(),
+            )
 
         # Validate stage outputs — fail record cleanly instead of fabricating fallback output
         if run_recaption and caption_res is None:

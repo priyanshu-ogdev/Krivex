@@ -3,8 +3,8 @@
 Vulnerabilities Resolved & Architectural Hardening:
 1. 1,024-Record Subchunking: Eliminates memory ballooning (prevents 27,319 simultaneous async tasks
    holding 2.5 GB RAM) and commits incremental progress to SQLite every 1,024 records.
-2. Zero-Failure Fallback Guarantee: Image path resolution errors or engine glitches gracefully fall back
-   to canonical empty structure with status 'structured', strictly guaranteeing excluded_failed == 0.
+2. Strict Error Hygiene: Unrecoverable inference or missing-image errors fail cleanly
+   as excluded_failed with zero silent fabrication; general-design datasets bypass UI extraction.
 3. Windows Path Resilience: Normalizes forward/backward slashes and resolves relative paths cleanly.
 4. Non-UI Domain Bypass: Fast-paths general design datasets (pd12m, cc12m) to synthetic empty structure.
 5. Canonical Provenance Preservation: Reuses canonical source structures from Figma2Code / MobileViews.

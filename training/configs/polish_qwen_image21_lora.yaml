@@ -10,9 +10,9 @@
 #   lr_warmup_steps: 0 -> 200  (protection against gradient spikes on randomly-initialized LoRA weights)
 #   max_train_steps: Dual Operational Profiles:
 #     - Fast Smoke/Test Profile: 1,500 steps (24,000 exposures = ~1.0 epoch on 25,096 balanced pairs; ~25m on A6000)
-#     - Production SFT Convergence Profile: 3,500 steps (56,000 exposures = 2.23 epochs on 25,096 balanced pairs; ~1.2h on A6000)
+#     - Production SFT Convergence Profile: 4,200 steps (~67,200 exposures = ~1.9 epochs on ~35k balanced exposures; ~1.4h on RTX 6000 Ada)
 #       Grounded in Rectified Flow DiT literature (Esser et al. ICML 2024; Liu et al. ICML 2024 DoRA):
-#       optimal convergence window for 7B MMDiT straight-line velocity field adaptation is 1.5–2.5 epochs.
+#       optimal convergence window for MMDiT straight-line velocity field adaptation is 1.5–2.5 epochs.
 #   lora_alpha: 32 -> 32  (alpha = rank/2 = 32 is correct for MMDiT; kept intentionally — NOT alpha=rank)
 #   validation: held-out rows are materialized as typed split files; the native
 #               trainer does not implement val_fraction/val_every.
@@ -38,20 +38,22 @@ use_aspect_ratio_buckets: true
 # - 1024,1024 (1:1 Square)
 # - 768,1344 (9:16 Mobile Portrait, ratio 0.571 ~ Rico 0.5625; reduces distortion from 18.5% down to 1.5%)
 # - 1344,768 (16:9 Desktop Web Banner, ratio 1.750 ~ Figma2Code 1.778; reduces distortion from 15.6% down to 1.5%)
+# - 672,1536 (9:20.6 Mobile Portrait, ratio 0.4375 ~ AndroidControl 1080x2400 / 1440x3120; eliminates vertical crop/squash)
+# - 640,1600 (1:2.5 Tall Web / Figma Vertical UI, ratio 0.40 ~ Figma2Code vertical scrolling designs)
 # - 896,1152 (3:4/4:5 Editorial Document, ratio 0.778 ~ DocLayNet A4/US Letter 0.773; reduces distortion down to 0.6%)
 # - 1152,896 (4:3 Tablet Landscape, ratio 1.286)
-# - 832,1248 (2:3 Marketing Card Portrait, ratio 0.667 ~ Crello / PKU Poster)
+# - 832,1248 (2:3 Marketing Card Portrait, ratio 0.667 ~ Crello)
 # - 1248,832 (3:2 Marketing Card Landscape, ratio 1.500)
-aspect_ratio_buckets: "1024,1024;768,1344;1344,768;832,1248;1248,832;896,1152;1152,896"
+aspect_ratio_buckets: "1024,1024;768,1344;1344,768;672,1536;640,1600;832,1248;1248,832;896,1152;1152,896"
 random_flip: false
 train_batch_size: 4
 gradient_accumulation_steps: 4
 gradient_checkpointing: true
 learning_rate: 1.0e-4
 lr_scheduler: "cosine"
-# 200 steps for fast 1.5k-step smoke test. Scale to 300-400 steps (--lr_warmup_steps 350) for 3.5k production run.
+# 200 steps for fast 1.5k-step smoke test. Scale to 350 steps (--lr_warmup_steps 350 --max_train_steps 4200) for full ~35k production pool.
 lr_warmup_steps: 200
-# Default set to Fast Smoke/Test profile (1500 steps, ~1 epoch). For production training runs pass `--max_train_steps 3500`.
+# Default set to Fast Smoke/Test profile (1500 steps, ~1 epoch). For full production DoRA pass `--max_train_steps 4200 --lr_warmup_steps 350`.
 max_train_steps: 1500
 mixed_precision: "bf16"
 seed: 0

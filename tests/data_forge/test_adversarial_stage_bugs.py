@@ -882,6 +882,7 @@ async def test_dora_pillar_balance_figma_ar_android_tags_and_exif_dims(tmp_path:
     assert prod_cfg.datasets["os_atlas_desktop_windows"].fetch_config["sample_size"] == 11769
     for st_name in ("s05_recaption", "s05_ocr_enrichment", "s06_structure"):
         assert prod_cfg.get_stage(st_name).get("batch_size") == 320
+    assert prod_cfg.get_stage("s05_recaption").get("ground_with_ocr") is True
     assert prod_cfg.get_stage("s04_5_escalation").enabled is False
     assert prod_cfg.get_stage("s11_registry_watcher").enabled is False
     assert prod_cfg.get_stage("s10_audit").get("ensemble_escalation") is False
@@ -978,6 +979,136 @@ async def test_dora_pillar_balance_figma_ar_android_tags_and_exif_dims(tmp_path:
         assert manifest.get_record(f_48.id).status == "excluded_low_quality"
         assert manifest.get_record(a_ph.id).status == "deduped"
         assert manifest.get_record(a_inc.id).status == "excluded_low_quality"
+    finally:
+        sys.modules.pop(rspec.name, None)
+
+
+@pytest.mark.asyncio
+async def test_s08_figma_ar_parity_ocr_grounded_caption_and_windows_expand(tmp_path: Path, manifest, config, data_root: Path) -> None:
+    """Verify Stage 8 allows figma2code AR<=4.0, OCR-grounded Stage 5 captions, and incremental Windows desktop scan."""
+    import importlib.util
+    import sys
+    from unittest.mock import AsyncMock, MagicMock
+    from PIL import Image, ImageDraw
+    import torch
+    from data_forge.config import StageConfig
+    from data_forge.inference.structured_output import CaptionOutput, OCROutput, StructureOutput, TextRegion, UIElement
+    from data_forge.inference.vlm_batch import VLMRecordContext, VLMUnifiedPassCoordinator
+    from data_forge.manifest import ManifestRecord
+    from data_forge.stages.s08_encoding import EncodingStage
+
+    # 1. Stage 8 must encode figma2code at AR=3.8 while rejecting seeclick_web at AR=3.8
+    fig_dir = data_root / "scrubbed" / "figma2code"
+    see_dir = data_root / "scrubbed" / "seeclick_web"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    see_dir.mkdir(parents=True, exist_ok=True)
+    p_fig = fig_dir / "fig_tall.png"
+    p_see = see_dir / "see_tall.png"
+    im_fig = Image.new("RGB", (600, 2280), (245, 247, 250))
+    ImageDraw.Draw(im_fig).rectangle((40, 40, 560, 2240), fill=(30, 80, 180))
+    im_fig.save(p_fig)
+    im_fig.save(p_see)
+
+    r_fig = manifest.create_record(source_dataset="figma2code", image_path="scrubbed/figma2code/fig_tall.png", image_width=600, image_height=2280)
+    r_see = manifest.create_record(source_dataset="seeclick_web", image_path="scrubbed/seeclick_web/see_tall.png", image_width=600, image_height=2280)
+    manifest.update_record(
+        r_fig.id,
+        "route",
+        new_status="routed",
+        scrubbed_image_path="scrubbed/figma2code/fig_tall.png",
+        domain="ui_first",
+        structure_output={"layout_type": "landing", "elements": [{"type": "container", "bbox": [0.05, 0.05, 0.95, 0.95]}]},
+    )
+    manifest.update_record(
+        r_see.id,
+        "route",
+        new_status="routed",
+        scrubbed_image_path="scrubbed/seeclick_web/see_tall.png",
+        domain="ui_first",
+        structure_output={"layout_type": "landing", "elements": [{"type": "container", "bbox": [0.05, 0.05, 0.95, 0.95]}]},
+    )
+
+    class _DummyLatentDist:
+        def __init__(self, shape):
+            self._t = torch.zeros((shape[0], 16, max(1, shape[2] // 8), max(1, shape[3] // 8)), dtype=torch.float32)
+
+        def mode(self):
+            return self._t
+
+    class _DummyVAE:
+        config = type("Cfg", (), {"scaling_factor": 0.3611, "shift_factor": 0.1159})()
+
+        def encode(self, x):
+            return type("Out", (), {"latent_dist": _DummyLatentDist(x.shape)})()
+
+    eng = MagicMock()
+    eng.get_encoder.return_value = _DummyVAE()
+    config.stages["s08_encoding"] = StageConfig(params={"max_aspect_ratio": 2.5, "max_encoding_resolution": 1024, "vae_batch_size": 4})
+
+    res8 = await EncodingStage().run(manifest, config, [r_fig.id, r_see.id], engine=eng)
+    assert res8.records_processed == 1
+    assert manifest.get_record(r_fig.id).status == "encoded"
+    assert manifest.get_record(r_see.id).exclusion_reason == "extreme_aspect_ratio"
+
+    # 2. OCR-grounded Stage 5 caption receives layout pattern + OCR labels when ground_with_ocr=True
+    config.stages["s05_recaption"] = StageConfig(params={"ground_with_ocr": True, "batch_size": 320})
+    t1 = MagicMock()
+    t1.extract_structure = AsyncMock(return_value=StructureOutput(
+        elements=[UIElement(type="button", label="Deploy", bbox=[0.1, 0.1, 0.4, 0.2])],
+        layout_type="dashboard",
+        hierarchy_depth=1,
+    ))
+    t1.generate_caption = AsyncMock(return_value=CaptionOutput(
+        caption="A dashboard interface featuring a Deploy button.",
+        ui_elements_mentioned=["button"],
+        confidence=0.96,
+    ))
+    ocr_mock = MagicMock()
+    ocr_mock.extract_text = AsyncMock(return_value=OCROutput(
+        text_regions=[TextRegion(text="Deploy Cluster", bbox=[0.1, 0.1, 0.4, 0.2], role="button_label")],
+        confidence=0.97,
+    ))
+    coord = VLMUnifiedPassCoordinator(config=config, tier1_engine=t1, ocr_engine=ocr_mock)
+    ctx = VLMRecordContext(
+        record_id="g1",
+        manifest_record=ManifestRecord(id="g1", source_dataset="ui2app", scrubbed_image_path="scrubbed/figma2code/fig_tall.png", safety_tier="safe"),
+    )
+    out_ctx = await coord.process_record(ctx, run_recaption=True, run_structure=True, run_ocr=True)
+    assert out_ctx.status == "structured"
+    hint_passed = t1.generate_caption.await_args.kwargs["source_caption_hint"]
+    assert "Layout pattern: dashboard" in hint_passed
+    assert "Deploy Cluster" in hint_passed
+
+    # 3. Incremental unpacked Windows expansion avoids duplicates and skips HF download when local PNGs exist
+    from data_forge.config import DatasetSpec
+    win_dir = data_root / "raw" / "os_atlas_desktop_windows" / "windows"
+    win_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(win_dir / "win_old.png")
+    Image.new("RGB", (64, 64), (80, 90, 100)).save(win_dir / "win_new.png")
+    old_rec = manifest.create_record(source_dataset="os_atlas_desktop_windows", source_file="win_old.png", image_path="raw/os_atlas_desktop_windows/windows/win_old.png")
+    manifest.update_record(old_rec.id, "d", new_status="deduped")
+
+    config.datasets["os_atlas_desktop_windows"] = DatasetSpec(
+        display_name="Win",
+        source_type="huggingface",
+        repo_id="OS-Copilot/OS-Atlas-data",
+        revision="e3a4c90c5f6129c25efdaa0671b08a11f7cb8f3f",
+        category="desktop_ui",
+        enabled=True,
+        training_eligible=True,
+        license_status="verified",
+        fetch_config={"sample_size": 100},
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    runner_path = repo_root / "scripts" / "data-forge" / "run_ui_s3_to_s12.py"
+    rspec = importlib.util.spec_from_file_location("run_ui_s3_to_s12_win_test", runner_path)
+    assert rspec is not None and rspec.loader is not None
+    rmod = importlib.util.module_from_spec(rspec)
+    sys.modules[rspec.name] = rmod
+    try:
+        rspec.loader.exec_module(rmod)
+        exp_out = await rmod._expand_local_windows_desktop(config, manifest, run_dedup=False)
+        assert exp_out == {"scanned": 2, "inserted": 1, "deduped": 0}
     finally:
         sys.modules.pop(rspec.name, None)
 

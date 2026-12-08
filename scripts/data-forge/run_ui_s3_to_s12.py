@@ -147,6 +147,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Reset figma2code rows with AR<=4.0 (excluded as extreme_aspect_ratio) and complete android_control placeholder/overlay screens back to deduped.",
     )
+    parser.add_argument(
+        "--expand-windows-desktop",
+        action="store_true",
+        help="Scan unpacked os_atlas_desktop_windows files up to configured sample_size, insert net-new rows, and run Stage 2 CLIP dedup.",
+    )
     return parser.parse_args()
 
 
@@ -236,6 +241,71 @@ def _rescue_curated_ui_exclusions(manifest: Manifest) -> dict[str, int]:
     return {"figma2code_rescued": res_figma, "android_control_rescued": res_android}
 
 
+async def _expand_local_windows_desktop(cfg: Any, manifest: Manifest, *, run_dedup: bool = True) -> dict[str, int]:
+    """Ingest net-new unpacked os_atlas_desktop_windows files up to sample_size and dedup them via CLIP."""
+    from data_forge.data.fetcher import DatasetFetcher
+    from data_forge.stages.s02_dedup import DedupStage
+
+    ds_key = "os_atlas_desktop_windows"
+    spec = cfg.datasets.get(ds_key)
+    if spec is None or not spec.enabled:
+        return {"scanned": 0, "inserted": 0, "deduped": 0}
+
+    dest = cfg.data_root / "raw" / ds_key
+    fetcher = DatasetFetcher(cfg)
+    if dest.is_dir() and any(dest.rglob("*.png")):
+        scanned = fetcher._scan_downloaded_files(ds_key, dest, spec=spec)
+    else:
+        scanned = await fetcher.fetch_dataset(ds_key, spec)
+
+    cur = manifest._conn.cursor()
+    existing_files = {
+        r[0] for r in cur.execute("SELECT source_file FROM records WHERE source_dataset=? AND source_file IS NOT NULL", (ds_key,)).fetchall()
+    }
+    existing_hashes = {
+        r[0] for r in cur.execute("SELECT content_hash_sha256 FROM records WHERE source_dataset=? AND content_hash_sha256 IS NOT NULL", (ds_key,)).fetchall()
+    }
+    net_new: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    for rec in scanned:
+        sf = rec.get("source_file")
+        sha = rec.get("content_hash_sha256")
+        if sf and sf in existing_files:
+            continue
+        if sha and (sha in existing_hashes or sha in seen_hashes):
+            continue
+        if sha:
+            seen_hashes.add(sha)
+        net_new.append(rec)
+
+    if not net_new:
+        return {"scanned": len(scanned), "inserted": 0, "deduped": 0}
+
+    manifest.bulk_create_records(net_new, source_dataset=ds_key, license_verified=True)
+    rev = spec.immutable_revision() or spec.revision
+    lic_json = json.dumps({
+        "verified": True,
+        "confidence": 1.0,
+        "source_revision": rev,
+        "provenance_url": spec.provenance_url,
+        "license_url": spec.license_url,
+        "rationale": f"Verified permissive dataset matching immutable datasets.yaml revision {rev}",
+    })
+    cur.execute(
+        "UPDATE records SET license_output_json=? WHERE source_dataset=? AND license_output_json IS NULL",
+        (lic_json, ds_key),
+    )
+    manifest._conn.commit()
+
+    new_ids = [r[0] for r in cur.execute("SELECT id FROM records WHERE source_dataset=? AND status='fetched' ORDER BY id", (ds_key,)).fetchall()]
+    deduped_cnt = 0
+    if run_dedup and new_ids:
+        async with ModelEngine.clip_session(cfg) as clip_eng:
+            s2_res = await DedupStage().run(manifest, cfg, new_ids, engine=clip_eng)
+            deduped_cnt = int((s2_res.metadata or {}).get("surviving_records", 0))
+    return {"scanned": len(scanned), "inserted": len(new_ids), "deduped": deduped_cnt}
+
+
 def _print_phase2_summary(manifest: Manifest) -> None:
     rows = manifest._conn.execute(
         """
@@ -270,6 +340,9 @@ async def _async_main(args: argparse.Namespace) -> None:
         if args.rescue_curated_ui:
             curated_summary = _rescue_curated_ui_exclusions(manifest)
             print("RESCUE_CURATED_UI_SUMMARY:", json.dumps(curated_summary), flush=True)
+        if args.expand_windows_desktop:
+            win_summary = await _expand_local_windows_desktop(cfg, manifest, run_dedup=True)
+            print("EXPAND_WINDOWS_SUMMARY:", json.dumps(win_summary), flush=True)
 
         if not args.skip_prebudget:
             caps: dict[str, int] = {}

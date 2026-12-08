@@ -49,6 +49,9 @@ except ImportError:
 log = get_logger("stages.s08")
 
 
+_VERTICAL_WEB_UI_DATASETS = frozenset({"figma2code"})
+
+
 @register_stage("s08_encoding")
 class EncodingStage(Stage):
     name = "s08_encoding"
@@ -101,6 +104,7 @@ class EncodingStage(Stage):
             "encoder": vars(encoder_spec) if encoder_spec is not None else None,
             "max_encoding_resolution": max_enc_size,
             "max_aspect_ratio": max_aspect_ratio,
+            "vertical_web_ui_max_aspect_ratio": 4.0,
             "canny_low_threshold": canny_low,
             "canny_high_threshold": canny_high,
             "canny_pre_pad": True,
@@ -325,12 +329,17 @@ class EncodingStage(Stage):
                     }
 
                 w, h = image.size
-                if max(w, h) / max(min(w, h), 1) > max_aspect_ratio:
+                ds_max_aspect = (
+                    max(max_aspect_ratio, 4.0)
+                    if getattr(rec, "source_dataset", None) in _VERTICAL_WEB_UI_DATASETS
+                    else max_aspect_ratio
+                )
+                if max(w, h) / max(min(w, h), 1) > ds_max_aspect:
                     return {
                         "type": "done",
                         "id": rec.id,
                         "status": "excluded_low_quality",
-                        "reason": f"Extreme aspect ratio: {w}x{h} (>{max_aspect_ratio}:1)",
+                        "reason": f"Extreme aspect ratio: {w}x{h} (>{ds_max_aspect}:1)",
                         "exclusion_reason": "extreme_aspect_ratio",
                     }
 
