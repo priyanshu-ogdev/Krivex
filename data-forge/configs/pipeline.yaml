@@ -80,7 +80,7 @@ stages:
     max_aspect_ratio: 2.5
     purge_legacy_era: true
     require_complete_ui: true
-    batch_size: 512
+    batch_size: 320
   s03_5_pii_scrub:
     enabled: true
     face_detection_confidence: 0.72
@@ -88,7 +88,7 @@ stages:
   s04_safety:
     enabled: true
     confidence_threshold: 0.8
-    batch_size: 512
+    batch_size: 320
   s04_5_escalation:
     enabled: true
     batch_size: 128

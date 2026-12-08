@@ -784,6 +784,72 @@ async def test_s05_5_redacts_secrets_with_surface_fill_and_prunes_nested_bad_box
     assert ocr_clean.total_text_regions == 1
 
 
+def test_native_vlm_inode_cache_json_stopper_and_phase2_rescue(tmp_path, manifest, monkeypatch):
+    """Hardlinked images share one RAM cache entry, JSON stopper halts on root close brace, and rescue skips banned doclaynet."""
+    import importlib.util
+    import os
+    import sys
+    import torch
+
+    repo_root = Path(__file__).resolve().parents[2]
+    srv_path = repo_root / "scripts" / "native_vlm_server.py"
+    spec = importlib.util.spec_from_file_location("native_vlm_server_opt_test", srv_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        mod.RAM_IMAGE_CACHE.clear()
+        mod.RAM_CACHE_HITS = 0
+        mod.RAM_CACHE_MISSES = 0
+        monkeypatch.setattr(mod, "MIN_FREE_RAM_BYTES", 0)
+
+        raw_img = tmp_path / "raw_ui.png"
+        scrub_img = tmp_path / "scrub_ui.png"
+        Image.new("RGB", (64, 64), (10, 40, 80)).save(raw_img)
+        os.link(raw_img, scrub_img)
+        assert mod._ram_cache_key_for_path(str(raw_img)) == mod._ram_cache_key_for_path(str(scrub_img))
+        assert mod.get_or_load_ram_image(str(raw_img)) is not None
+        assert mod.get_or_load_ram_image(str(scrub_img)) is not None
+        assert mod.RAM_CACHE_MISSES == 1
+        assert mod.RAM_CACHE_HITS == 1
+
+        # Verify JSON early stopper handles braces inside strings cleanly
+        id_to_piece = {1: ' "ok}"', 2: "}", 3: ' "x"'}
+        fake_tok = type(
+            "FakeTok",
+            (),
+            {"decode": staticmethod(lambda ids, skip_special_tokens=True: id_to_piece.get(ids[0], ""))},
+        )()
+        crit = mod._build_json_stopping_criteria(['{"tier": ', '{"aesthetic_score": 0.9, "note": '], fake_tok, {99})
+        assert crit(torch.tensor([[1], [1]]), None) is False  # inside string / unclosed root
+        assert crit(torch.tensor([[3], [2]]), None) is False  # row 0 still open, row 1 closed
+        assert crit(torch.tensor([[2], [99]]), None) is True  # both closed!
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    runner_path = repo_root / "scripts" / "data-forge" / "run_ui_s3_to_s12.py"
+    rspec = importlib.util.spec_from_file_location("run_ui_s3_to_s12_test", runner_path)
+    assert rspec is not None and rspec.loader is not None
+    rmod = importlib.util.module_from_spec(rspec)
+    sys.modules[rspec.name] = rmod
+    try:
+        rspec.loader.exec_module(rmod)
+        r_fin = manifest.create_record(source_dataset="doclaynet", image_path="fin.png", source_caption="financial_reports")
+        r_sci = manifest.create_record(source_dataset="doclaynet", image_path="sci.png", source_caption="scientific_articles")
+        r_cre = manifest.create_record(source_dataset="crello", image_path="cre.png")
+        manifest.update_record(r_fin.id, "t", new_status="excluded_low_quality", exclusion_reason="defect_non_design_content")
+        manifest.update_record(r_sci.id, "t", new_status="excluded_low_quality", exclusion_reason="defect_non_design_content")
+        manifest.update_record(r_cre.id, "t", new_status="excluded_low_quality", exclusion_reason="legacy_design_era")
+        out = rmod._rescue_false_phase2_exclusions(manifest)
+        assert out == {"doclaynet_rescued": 1, "crello_rescued": 1}
+        assert manifest.get_record(r_fin.id).status == "deduped"
+        assert manifest.get_record(r_sci.id).status == "excluded_low_quality"
+        assert manifest.get_record(r_cre.id).status == "deduped"
+    finally:
+        sys.modules.pop(rspec.name, None)
+
+
 
 
 

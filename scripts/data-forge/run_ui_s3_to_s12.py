@@ -29,6 +29,13 @@ from data_forge.logging_setup import setup_logging
 from data_forge.manifest import Manifest
 from data_forge.orchestrator import Orchestrator
 
+UI_PHASE2_STAGES = [
+    "s03_quality",
+    "s03_5_pii_scrub",
+    "s04_safety",
+    "s04_5_escalation",
+]
+
 UI_VLM_STAGES = [
     "s03_quality",
     "s03_5_pii_scrub",
@@ -106,9 +113,78 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-prebudget",
         action="store_true",
-        help="Skip pre-budgeting step and execute Stages 3..12 directly.",
+        help="Skip pre-budgeting step and execute stages directly.",
+    )
+    parser.add_argument(
+        "--phase2-only",
+        action="store_true",
+        help="Execute only Phase 2 + Stage 4.5 escalation (s03..s04_5) and halt cleanly before Stage 5.",
+    )
+    parser.add_argument(
+        "--skip-escalation",
+        action="store_true",
+        help="When paired with --phase2-only, stop right after s04_safety before running s04_5_escalation.",
+    )
+    parser.add_argument(
+        "--rescue-false-excl",
+        action="store_true",
+        help="Reset non-banned doclaynet/crello rows falsely marked defect_non_design_content/legacy_design_era back to deduped before running.",
     )
     return parser.parse_args()
+
+
+def _rescue_false_phase2_exclusions(manifest: Manifest) -> dict[str, int]:
+    """Restore clean doclaynet (non-banned categories) & crello records mis-rejected before domain calibration."""
+    cur = manifest._conn.cursor()
+    res_doc = cur.execute(
+        """
+        UPDATE records
+        SET status = 'deduped',
+            exclusion_reason = NULL,
+            aesthetic_score = NULL,
+            quality_output_json = NULL,
+            safety_tier = NULL,
+            safety_output_json = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+        WHERE source_dataset = 'doclaynet'
+          AND status = 'excluded_low_quality'
+          AND exclusion_reason IN ('defect_non_design_content', 'legacy_design_era')
+          AND LOWER(COALESCE(source_caption, '')) NOT IN ('scientific_articles', 'patents', 'laws_and_regulations')
+        """
+    ).rowcount
+    res_crello = cur.execute(
+        """
+        UPDATE records
+        SET status = 'deduped',
+            exclusion_reason = NULL,
+            aesthetic_score = NULL,
+            quality_output_json = NULL,
+            safety_tier = NULL,
+            safety_output_json = NULL,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+        WHERE source_dataset = 'crello'
+          AND status = 'excluded_low_quality'
+          AND exclusion_reason IN ('defect_non_design_content', 'legacy_design_era')
+        """
+    ).rowcount
+    manifest._conn.commit()
+    return {"doclaynet_rescued": res_doc, "crello_rescued": res_crello}
+
+
+def _print_phase2_summary(manifest: Manifest) -> None:
+    rows = manifest._conn.execute(
+        """
+        SELECT source_dataset, status, COUNT(*)
+        FROM records
+        WHERE status IN ('deduped', 'quality_scored', 'pii_scrubbed', 'safety_classified', 'excluded_low_quality', 'excluded_unsafe', 'excluded_pending_review')
+        GROUP BY source_dataset, status
+        ORDER BY source_dataset, COUNT(*) DESC
+        """
+    ).fetchall()
+    summary: dict[str, dict[str, int]] = {}
+    for ds, st, cnt in rows:
+        summary.setdefault(ds, {})[st] = cnt
+    print("PHASE2_SUMMARY:", json.dumps(summary, sort_keys=True), flush=True)
 
 
 async def _async_main(args: argparse.Namespace) -> None:
@@ -123,6 +199,10 @@ async def _async_main(args: argparse.Namespace) -> None:
     mon_t = _start_telemetry_thread(stop_mon)
     t0 = time.monotonic()
     try:
+        if args.rescue_false_excl:
+            rescue_summary = _rescue_false_phase2_exclusions(manifest)
+            print("RESCUE_SUMMARY:", json.dumps(rescue_summary), flush=True)
+
         if not args.skip_prebudget:
             caps: dict[str, int] = {}
             if args.doclaynet_cap > 0:
@@ -136,6 +216,13 @@ async def _async_main(args: argparse.Namespace) -> None:
                 print("PREBUDGET_SUMMARY:", json.dumps(prebudget_summary), flush=True)
 
         orchestrator = Orchestrator(cfg, manifest)
+        if args.phase2_only:
+            p2_stages = [s for s in UI_PHASE2_STAGES if not (args.skip_escalation and s == "s04_5_escalation")]
+            async with ModelEngine.vllm_session(cfg, "tier1"):
+                await orchestrator.execute_pipeline(stages_filter=p2_stages, resume=True)
+            _print_phase2_summary(manifest)
+            return
+
         # Keep Tier-1 VLM resident through Stage 5.5 (so Stage 4.5 attaches cleanly without 27B reload),
         # then release VRAM completely before Stage 8 VAE encoding and Stage 10 audit.
         async with ModelEngine.vllm_session(cfg, "tier1"):

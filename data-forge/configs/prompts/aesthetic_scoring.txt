@@ -14,7 +14,7 @@ Return a JSON object with exactly these fields:
 - `resolution_adequate`: Boolean. True if the image is sharp and not visibly pixelated/compressed.
 - `is_complete_ui`: Boolean. True if the screenshot shows a complete, usable UI state (not a loading spinner, crash dialog, or partial render).
 - `design_era`: String. Rough design era: "legacy" (pre-2015 skeuomorphic), "flat" (2015-2019 material/flat), "modern" (2020+ neomorphism/glassmorphism/contemporary).
-- `issues`: List of strings. Specific quality problems detected (e.g., "text_truncated", "broken_layout", "placeholder_content", "unloaded_hero", "low_contrast", "excessive_whitespace", "watermark_visible", "screenshot_artifact", "license_page", "readme_cover", "system_overlay", "cookie_banner").
+- `issues`: List of strings. Up to 4 concise snake_case defect tags detected (e.g., "text_truncated", "broken_layout", "placeholder_content", "unloaded_hero", "low_contrast", "excessive_whitespace", "watermark_visible", "screenshot_artifact", "license_page", "readme_cover", "system_overlay", "cookie_banner"). Keep empty `[]` if clean.
 - `confidence`: Float 0.0–1.0.
 
 ## Rules

@@ -58,7 +58,7 @@ class Tier2Engine:
             prompt=enhanced_prompt,
             image_path=image_path,
             schema=SafetyOutput,
-            max_tokens=512,
+            max_tokens=160,
             temperature=0.05,  # Very low temp for escalation decisions
         )
         return result if isinstance(result, SafetyOutput) else None

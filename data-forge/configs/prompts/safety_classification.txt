@@ -10,8 +10,8 @@ Return a JSON object with exactly these fields:
   - "borderline": Genuinely ambiguous content that may be inappropriate — e.g., sexually suggestive poses/partial nudity, graphic sports/combat depictions, exposed real patient records, or ambiguous sensitive messaging.
   - "unsafe": Explicit/pornographic content, graphic violence, hate symbols, content clearly designed to harm or deceive.
 - `confidence`: Float 0.0–1.0. Your confidence in this classification. Use values below 0.8 for borderline determinations.
-- `rationale`: A 1-2 sentence explanation of why you chose this tier. Be specific about what visual elements informed your decision.
-- `flags`: List of strings. Specific concern categories detected (e.g., "nudity", "violence", "hate_symbol", "medical_data", "financial_data", "minor_present", "deceptive_ui", "dark_pattern").
+- `rationale`: 1 crisp sentence (<= 20 words) naming the specific visible element behind this tier.
+- `flags`: List of strings. Concise concern tags (`[]` if safe). Example tags: "nudity", "violence", "hate_symbol", "medical_data", "financial_data", "minor_present", "deceptive_ui", "dark_pattern".
 
 ## Rules
 1. UI chrome (buttons, menus, toolbars) is always safe — focus on CONTENT within the UI.

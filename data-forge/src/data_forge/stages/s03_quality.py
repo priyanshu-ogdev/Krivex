@@ -324,6 +324,8 @@ class QualityStage(Stage):
                 effective_threshold = min(threshold, 0.55)
             elif ds_name in _SCARCE_CURATED_PILLARS:
                 effective_threshold = min(threshold, 0.60)
+            elif ds_name == "os_atlas_desktop_windows":
+                effective_threshold = min(threshold, 0.65)
             else:
                 effective_threshold = threshold
 

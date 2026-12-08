@@ -338,7 +338,7 @@ def build_structured_response(prompt: str, pil_image: Image.Image | None) -> str
 # ==============================================================================
 # BOUNDED SYSTEM RAM LRU IMAGE CACHE (OOM-SAFE)
 # ==============================================================================
-RAM_IMAGE_CACHE: OrderedDict[str, Image.Image] = OrderedDict()
+RAM_IMAGE_CACHE: OrderedDict[Any, Image.Image] = OrderedDict()
 RAM_CACHE_LOCK = threading.Lock()
 MAX_RAM_IMAGES: int = 60_000
 MIN_FREE_RAM_BYTES: int = 24 * (1024 ** 3)
@@ -354,6 +354,17 @@ _PREP_POOL = ThreadPoolExecutor(max_workers=16)
 _ASYNC_PREP_POOL = ThreadPoolExecutor(max_workers=1)
 
 
+def _ram_cache_key_for_path(norm_p: str) -> Any:
+    """Use physical (st_dev, st_ino, st_mtime_ns, st_size) on NTFS/POSIX so hardlinked raw/scrubbed paths share one entry."""
+    try:
+        st = os.stat(norm_p)
+        if st.st_ino:
+            return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        pass
+    return norm_p
+
+
 def get_or_load_ram_image(path_str: str) -> Image.Image | None:
     """In-memory LRU image loader bounded by entry count and >=24 GB free RAM headroom.
 
@@ -362,16 +373,16 @@ def get_or_load_ram_image(path_str: str) -> Image.Image | None:
     """
     global RAM_CACHE_HITS, RAM_CACHE_MISSES
     norm_p = os.path.normpath(path_str)
+    if not os.path.isfile(norm_p):
+        return None
+    cache_key = _ram_cache_key_for_path(norm_p)
     with RAM_CACHE_LOCK:
-        cached = RAM_IMAGE_CACHE.get(norm_p)
+        cached = RAM_IMAGE_CACHE.get(cache_key)
         if cached is not None:
-            RAM_IMAGE_CACHE.move_to_end(norm_p)
+            RAM_IMAGE_CACHE.move_to_end(cache_key)
             RAM_CACHE_HITS += 1
             return cached
         RAM_CACHE_MISSES += 1
-
-    if not os.path.isfile(norm_p):
-        return None
 
     try:
         with Image.open(norm_p) as raw_img:
@@ -396,7 +407,7 @@ def get_or_load_ram_image(path_str: str) -> Image.Image | None:
                         except Exception:
                             pass
                 else:
-                    RAM_IMAGE_CACHE[norm_p] = img
+                    RAM_IMAGE_CACHE[cache_key] = img
             return img
     except Exception as e:
         log.warning(f"Failed to load image from path {norm_p}: {e}")
@@ -514,8 +525,8 @@ _TASK_TARGET_RES: dict[str, float] = {
 }
 
 _TASK_MAX_TOKENS: dict[str, int] = {
-    "safety": 160,
-    "quality": 160,
+    "safety": 120,
+    "quality": 112,
     "license": 512,
     "caption": 512,
     "audit_caption": 512,
@@ -524,6 +535,75 @@ _TASK_MAX_TOKENS: dict[str, int] = {
     "ocr": 2048,
     "generic": 512,
 }
+
+_EARLY_JSON_STOP_TASKS: frozenset[str] = frozenset({"safety", "quality", "license"})
+_TOKEN_PIECE_CACHE: dict[int, str] = {}
+
+
+def _advance_json_fsm(depth: int, in_str: bool, esc: bool, text: str) -> tuple[int, bool, bool, bool]:
+    """Advance brace depth FSM across text chunk; returns (depth, in_str, esc, closed_root)."""
+    for ch in text:
+        if esc:
+            esc = False
+            continue
+        if in_str:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth <= 0:
+                return 0, False, False, True
+    return depth, in_str, esc, False
+
+
+def _build_json_stopping_criteria(prefixes: list[str], tokenizer: Any, eos_ids: set[int]) -> Any:
+    """Create a HuggingFace StoppingCriteria halting when every batch row closes its root JSON object."""
+    from transformers import StoppingCriteria
+
+    class _JsonObjectStoppingCriteria(StoppingCriteria):
+        def __init__(self) -> None:
+            self._tok = tokenizer
+            self._eos_ids = eos_ids
+            self._states: list[list[Any]] = []
+            for pref in prefixes:
+                d, instr, esc, closed = _advance_json_fsm(0, False, False, pref)
+                self._states.append([d, instr, esc, closed])
+
+        def _piece(self, tid: int) -> str:
+            cached = _TOKEN_PIECE_CACHE.get(tid)
+            if cached is not None:
+                return cached
+            piece = self._tok.decode([tid], skip_special_tokens=True) if self._tok is not None else ""
+            if len(_TOKEN_PIECE_CACHE) < 200_000:
+                _TOKEN_PIECE_CACHE[tid] = piece
+            return piece
+
+        def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+            last_toks = input_ids[:, -1].tolist()
+            all_done = True
+            for i, tid in enumerate(last_toks):
+                st = self._states[i]
+                if st[3]:
+                    continue
+                if tid in self._eos_ids:
+                    st[3] = True
+                    continue
+                piece = self._piece(int(tid))
+                if piece:
+                    d, instr, esc, closed = _advance_json_fsm(st[0], st[1], st[2], piece)
+                    st[0], st[1], st[2], st[3] = d, instr, esc, closed
+                if not st[3]:
+                    all_done = False
+            return all_done
+
+    return _JsonObjectStoppingCriteria()
 
 _TASK_PART_SIZES: dict[str, int] = {
     "safety": 64,
@@ -645,8 +725,30 @@ def _infer_prepared_part(prepared: tuple[list[InferenceRequest], list[str], list
     gen_kwargs: dict[str, Any] = {
         "max_new_tokens": max_tok,
         "temperature": None,
+        "top_p": None,
+        "top_k": None,
         "do_sample": False,
+        "use_cache": True,
     }
+    if item_tasks and all(t in _EARLY_JSON_STOP_TASKS for t in item_tasks):
+        try:
+            from transformers import StoppingCriteriaList
+
+            tok = getattr(PROCESSOR, "tokenizer", PROCESSOR)
+            eos_ids: set[int] = set()
+            if tok is not None:
+                raw_eos = getattr(tok, "eos_token_id", None)
+                if isinstance(raw_eos, int):
+                    eos_ids.add(raw_eos)
+                elif isinstance(raw_eos, (list, tuple, set)):
+                    eos_ids.update(int(x) for x in raw_eos if x is not None)
+                if hasattr(tok, "pad_token_id") and tok.pad_token_id is not None:
+                    eos_ids.add(int(tok.pad_token_id))
+            gen_kwargs["stopping_criteria"] = StoppingCriteriaList(
+                [_build_json_stopping_criteria(prefixes, tok, eos_ids)]
+            )
+        except Exception:
+            pass
 
     with torch.inference_mode():
         gen_tokens = MODEL.generate(
