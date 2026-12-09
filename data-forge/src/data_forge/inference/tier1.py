@@ -141,8 +141,10 @@ class Tier1Engine:
         }
         if temperature is not None:
             kwargs["temperature"] = temperature
+        merged_extra: dict[str, Any] = {"repetition_penalty": 1.03}
         if extra_body is not None:
-            kwargs["extra_body"] = extra_body
+            merged_extra.update(extra_body)
+        kwargs["extra_body"] = merged_extra
         result = await self._client.complete(**kwargs)
         return result if isinstance(result, CaptionOutput) else None
 
@@ -166,8 +168,10 @@ class Tier1Engine:
         }
         if temperature is not None:
             kwargs["temperature"] = temperature
+        merged_extra: dict[str, Any] = {"repetition_penalty": 1.03}
         if extra_body is not None:
-            kwargs["extra_body"] = extra_body
+            merged_extra.update(extra_body)
+        kwargs["extra_body"] = merged_extra
         result = await self._client.complete(**kwargs)
         return result if isinstance(result, StructureOutput) else None
 

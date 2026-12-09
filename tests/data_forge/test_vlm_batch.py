@@ -747,3 +747,76 @@ async def test_phase4_shared_semaphore_and_engine_vllm_flags(tmp_path: Path, mon
     assert cmd[ec_idx + 1] == "65536"
     assert captured["env"]["VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS"] == "300"
     assert "VLLM_ENGINE_ITERATION_TIMEOUT_S" not in captured["env"]
+
+
+@pytest.mark.asyncio
+async def test_structure_output_dedup_depth_sync_and_tier1_default_rep_penalty(tmp_path: Path) -> None:
+    """StructureOutput deduplicates cloned subtrees, syncs hierarchy_depth, and Tier1Engine sets light rep penalty."""
+    import json
+    import httpx
+    from data_forge.config import ModelSpec
+    from data_forge.inference.engine import ModelEngine
+    from data_forge.inference.tier1 import Tier1Engine
+
+    modal = {
+        "type": "modal",
+        "bbox": [0.0, 0.38, 1.0, 0.96],
+        "label": "Quality dialog",
+        "children": [
+            {"type": "button", "bbox": [0.1, 0.8, 0.9, 0.9], "label": "OK"},
+        ],
+    }
+    parsed = StructureOutput.model_validate({
+        "elements": [
+            {"type": "container", "bbox": [0.0, 0.0, 1.0, 1.0], "children": []},
+            modal,
+            modal,
+            modal,
+        ],
+        "layout_type": "modal",
+        "hierarchy_depth": 5,
+        "background_style": "solid_dark",
+    })
+    assert len(parsed.elements) == 1
+    assert parsed.elements[0].type == "modal"
+    assert parsed.hierarchy_depth == 2
+
+    img_p = tmp_path / "ui.png"
+    Image.new("RGB", (64, 64), color="navy").save(img_p)
+    seen_penalties: list[float | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "response_format" in body:
+            seen_penalties.append(body.get("repetition_penalty"))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps({
+                                "elements": [modal],
+                                "layout_type": "modal",
+                                "hierarchy_depth": 2,
+                                "background_style": "solid_dark",
+                            })
+                        }
+                    }
+                ]
+            },
+        )
+
+    cfg = PipelineConfig()
+    cfg.data_root = tmp_path
+    cfg.models = {"tier1": ModelSpec(model_id="test-rep-penalty-model")}
+    eng = ModelEngine()
+    eng._client = httpx.AsyncClient(base_url="http://127.0.0.1:8000", transport=httpx.MockTransport(handler))
+    try:
+        t1 = Tier1Engine(eng, cfg)
+        await t1.extract_structure(img_p)
+        await t1.extract_structure(img_p, extra_body={"repetition_penalty": 1.08})
+    finally:
+        await eng._client.aclose()
+
+    assert seen_penalties == [1.03, 1.08]

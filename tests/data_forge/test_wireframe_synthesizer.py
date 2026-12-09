@@ -467,3 +467,35 @@ class TestS12ExportWithSynthesizedWireframe:
             # Nested depth-2 button renders with light-theme accent_color (#0F172A = (15, 23, 42)),
             # not as an opaque white modal dialog box (#FFFFFF)
             assert img.getpixel((int(0.38 * 800), int(0.70 * 600))) == (15, 23, 42)
+
+    def test_deduplicates_cloned_subtrees_and_drops_full_canvas_leaf_wrapper(self):
+        """Repeated cloned sibling subtrees and [0,0,1,1] childless wrappers must not consume wireframe node budget."""
+        modal = {
+            "type": "modal",
+            "bbox": [0.0, 0.38, 1.0, 0.96],
+            "label": "Quality dialog",
+            "children": [
+                {"type": "button", "bbox": [0.10, 0.80, 0.90, 0.90], "label": "Confirm"},
+            ],
+        }
+        structure = {
+            "layout_type": "modal",
+            "hierarchy_depth": 1,
+            "elements": [
+                {"type": "container", "bbox": [0.0, 0.0, 1.0, 1.0], "children": []},
+                {"type": "status_bar", "bbox": [0.0, 0.0, 1.0, 0.07], "label": "Status bar"},
+                modal,
+                dict(modal),
+                dict(modal),
+            ],
+        }
+        layout = structure_to_layout_ir(structure, None, canvas_w=1080, canvas_h=1920)
+        modal_nodes = [n for n in layout.nodes if n.type == "modal"]
+        button_nodes = [n for n in layout.nodes if n.type == "button"]
+        wrapper_containers = [
+            n for n in layout.nodes
+            if n.id != "root" and n.type == "container" and n.bbox.x2 - n.bbox.x1 >= 0.95 and n.bbox.y2 - n.bbox.y1 >= 0.95
+        ]
+        assert len(modal_nodes) == 1
+        assert len(button_nodes) == 1
+        assert len(wrapper_containers) == 0

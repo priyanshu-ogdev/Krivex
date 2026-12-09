@@ -310,9 +310,23 @@ def structure_to_layout_ir(
                 "area": (bb[2] - bb[0]) * (bb[3] - bb[1]),
             })
 
-    # Step 2: Recursively flatten structure tree with depth-aware z-indexing
+    # Step 2: Recursively flatten structure tree with depth-aware z-indexing,
+    # deduplicating identical repeated sibling subtrees before the 64-node cap.
     flat_nodes: list[dict[str, Any]] = []
     node_counter = 0
+
+    def _raw_subtree_sig(raw_el: dict[str, Any]) -> tuple[Any, ...]:
+        raw_t = str(raw_el.get("type", "container")).strip().lower()
+        bb_t = _sanitize_bbox(raw_el.get("bbox"))
+        bb_key = tuple(round(c, 3) for c in bb_t) if bb_t else ()
+        lbl_t = str(raw_el.get("label") or "").strip().lower()
+        ch_t = raw_el.get("children") or []
+        return (
+            raw_t,
+            bb_key,
+            lbl_t,
+            tuple(_raw_subtree_sig(c) for c in ch_t if isinstance(c, dict)),
+        )
 
     def _traverse(raw_el: dict[str, Any], parent_id: str | None, depth: int):
         nonlocal node_counter
@@ -350,10 +364,38 @@ def structure_to_layout_ir(
             "matched_texts": [],
         })
 
+        seen_child_sigs: set[tuple[Any, ...]] = set()
         for child in children:
+            if not isinstance(child, dict):
+                continue
+            sig = _raw_subtree_sig(child)
+            if sig in seen_child_sigs:
+                continue
+            seen_child_sigs.add(sig)
             _traverse(child, node_id, depth + 1)
 
+    deduped_root_els: list[dict[str, Any]] = []
+    seen_root_sigs: set[tuple[Any, ...]] = set()
     for el in elements:
+        if not isinstance(el, dict):
+            continue
+        sig = _raw_subtree_sig(el)
+        if sig in seen_root_sigs:
+            continue
+        seen_root_sigs.add(sig)
+        deduped_root_els.append(el)
+
+    if len(deduped_root_els) > 1:
+        non_wrappers = []
+        for el in deduped_root_els:
+            bb_w = _sanitize_bbox(el.get("bbox"))
+            has_ch = bool(el.get("children"))
+            if has_ch or not bb_w or (bb_w[2] - bb_w[0]) < 0.95 or (bb_w[3] - bb_w[1]) < 0.95:
+                non_wrappers.append(el)
+        if non_wrappers:
+            deduped_root_els = non_wrappers
+
+    for el in deduped_root_els:
         _traverse(el, "root", depth=0)
 
     # Fallback: if no structural elements were extracted (e.g. freeform poster or dense document),

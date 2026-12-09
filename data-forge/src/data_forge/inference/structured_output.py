@@ -325,18 +325,44 @@ class StructureOutput(BaseModel):
 
     @model_validator(mode="after")
     def _prune_post_sanitize_zero_area(self) -> StructureOutput:
-        def _prune(nodes: list[UIElement]) -> list[UIElement]:
+        def _subtree_sig(node: UIElement) -> tuple[Any, ...]:
+            return (
+                node.type,
+                tuple(round(c, 3) for c in node.bbox),
+                (node.label or "").strip().lower(),
+                tuple(_subtree_sig(c) for c in node.children),
+            )
+
+        def _prune(nodes: list[UIElement], depth: int = 0) -> list[UIElement]:
             kept: list[UIElement] = []
+            seen_sigs: set[tuple[Any, ...]] = set()
             for el in nodes:
                 if el.children:
-                    el.children = _prune(el.children)
+                    el.children = _prune(el.children, depth + 1)
                 x1, y1, x2, y2 = el.bbox
                 if (abs(x2 - x1) <= 0.001 or abs(y2 - y1) <= 0.001) and not el.children:
                     continue
+                sig = _subtree_sig(el)
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
                 kept.append(el)
+            if depth == 0 and len(kept) > 1:
+                non_wrappers = [
+                    el for el in kept
+                    if el.children or (el.bbox[2] - el.bbox[0]) < 0.95 or (el.bbox[3] - el.bbox[1]) < 0.95
+                ]
+                if non_wrappers:
+                    kept = non_wrappers
             return kept
 
+        def _tree_depth(nodes: list[UIElement]) -> int:
+            if not nodes:
+                return 0
+            return 1 + max((_tree_depth(el.children) for el in nodes), default=0)
+
         self.elements = _prune(self.elements)
+        self.hierarchy_depth = _tree_depth(self.elements)
         return self
 
 
