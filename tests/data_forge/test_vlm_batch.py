@@ -521,3 +521,50 @@ async def test_vlm_coordinator_multi_res_tiers_pii_safe_hint_and_refusal_retry(t
     assert seen_caption_calls[1]["payload"] is not None
     assert seen_struct_payloads[0] != seen_caption_calls[1]["payload"]
     assert seen_ocr_payloads[0] != seen_caption_calls[1]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_vlm_coordinator_streams_incremental_flushes_without_duplicates(
+    tmp_path: Path,
+    dummy_image: Path,
+    mock_tier1,
+    mock_ocr,
+):
+    """process_subchunk must invoke on_flush at flush_every boundaries and flush trailing items once."""
+    config = PipelineConfig()
+    config.data_root = tmp_path
+    coord = VLMUnifiedPassCoordinator(
+        config=config,
+        tier1_engine=mock_tier1,
+        ocr_engine=mock_ocr,
+        image_cache=ImagePayloadCache(max_size=16),
+    )
+    recs = [
+        ManifestRecord(
+            id=f"rec_stream_{i}",
+            source_dataset="test_ui",
+            image_path=dummy_image.name,
+            safety_tier="safe",
+            status="safety_classified",
+        )
+        for i in range(5)
+    ]
+    flush_batches: list[list[str]] = []
+
+    def _on_flush(batch: list[VLMRecordContext]) -> None:
+        flush_batches.append([c.record_id for c in batch])
+
+    out = await coord.process_subchunk(
+        recs,
+        run_recaption=True,
+        run_structure=True,
+        run_ocr=True,
+        concurrency=3,
+        on_flush=_on_flush,
+        flush_every=2,
+    )
+    assert [len(b) for b in flush_batches] == [2, 2, 1]
+    flushed_ids = [rid for b in flush_batches for rid in b]
+    assert set(flushed_ids) == {f"rec_stream_{i}" for i in range(5)}
+    assert len(flushed_ids) == 5
+    assert [c.record_id for c in out] == [f"rec_stream_{i}" for i in range(5)]

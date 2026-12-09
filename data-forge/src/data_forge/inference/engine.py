@@ -120,6 +120,7 @@ class ModelEngine:
                 "--enable-chunked-prefill",  # SOTA: prevents OOM during long multimodal vision prefill
                 "--enable-prefix-caching",   # SOTA: caches system prompts & vision prefixes across pipeline stages
                 "--max-num-seqs", str(server_cfg.max_num_seqs),
+                "--max-num-batched-tokens", "8192",
                 "--enforce-eager",
                 "--disable-log-requests",  # SOTA: removes stdout/disk IO bottleneck
                 "--disable-uvicorn-access-log",  # SOTA: eliminates high-concurrency access log spam
@@ -128,7 +129,11 @@ class ModelEngine:
             ]
 
             if "vision" in getattr(model_spec, "capabilities", []):
-                cmd.extend(["--limit-mm-per-prompt", json.dumps({"image": 1})])
+                cmd.extend([
+                    "--limit-mm-per-prompt", json.dumps({"image": 1}),
+                    "--encoder-cache-size", "131072",
+                    "--mm-processor-cache-gb", "2",
+                ])
 
             if model_spec.quantization:
                 cmd.extend(["--quantization", model_spec.quantization])
@@ -168,7 +173,7 @@ class ModelEngine:
             if not os.path.exists("/dev/dxg"):
                 env.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
             env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-            env.setdefault("OMP_NUM_THREADS", "8")
+            env.setdefault("OMP_NUM_THREADS", "1")
             self._vllm_process = subprocess.Popen(
                 cmd,
                 stdout=self._vllm_log_handle,

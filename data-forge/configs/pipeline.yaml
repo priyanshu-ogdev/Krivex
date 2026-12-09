@@ -116,17 +116,17 @@ stages:
     share_tier1_engine: true
   s05_recaption:
     enabled: true
-    batch_size: 320
+    batch_size: 192
     max_caption_tokens: 512
     ocr_enrichment: true
     ground_with_ocr: true
   s05_ocr_enrichment:
     enabled: true
-    batch_size: 320
+    batch_size: 192
     max_ocr_tokens: 3072
   s06_structure:
     enabled: true
-    batch_size: 320
+    batch_size: 192
     max_retries_on_schema_fail: 1
     max_structure_tokens: 3072
   s05_5_pii_text_redact:

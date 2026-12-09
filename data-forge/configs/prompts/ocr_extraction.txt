@@ -21,3 +21,4 @@ Return a JSON object with exactly these fields:
 4. Group text that belongs together (e.g., a multi-line paragraph) into a single region.
 5. Bounding boxes must be normalized to [0, 1].
 6. If there is NO visible text in the image, return an empty list for text_regions: [], total_text_regions: 0, and confidence: 1.0. Do NOT invent text or quote these prompt instructions.
+7. Output compact, minified single-line JSON without indentation, line breaks, or extra whitespace.

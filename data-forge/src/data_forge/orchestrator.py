@@ -551,14 +551,21 @@ class Orchestrator:
                     ocr_inst,
                 )
 
+            supports_streaming_flush = False
+            if coordinator is not None:
+                from data_forge.inference.client import accepts_explicit_kwarg
+
+                supports_streaming_flush = accepts_explicit_kwarg(coordinator.process_subchunk, "on_flush")
+            phase4_slice = 4096 if supports_streaming_flush else 1024
+
             for i, record_ids in track(enumerate(chunks), total=len(chunks), description="Phase 4: Extract"):
                 chunk_id = f"chunk_{i:04d}"
                 active_ids = self._filter_active(record_ids)
                 if not active_ids:
                     continue
                 log.info("chunk_starting", chunk=chunk_id, phase="4_tier1_extract", records=len(active_ids))
-                for idx in range(0, len(active_ids), 1024):
-                    subchunk_ids = active_ids[idx : idx + 1024]
+                for idx in range(0, len(active_ids), phase4_slice):
+                    subchunk_ids = active_ids[idx : idx + phase4_slice]
                     subchunk_tag = f"{chunk_id}_{idx}"
 
                     # If not using coordinator, run sequentially via _run_stage
@@ -616,22 +623,57 @@ class Orchestrator:
                         continue
 
                     start_t = time.monotonic()
-                    contexts = await coordinator.process_subchunk(
-                        safe_records,
-                        run_recaption=run_rec,
-                        run_structure=run_struct,
-                        run_ocr=run_ocr_unified,
-                    )
+                    flushed_ids: set[str] = set()
+                    if supports_streaming_flush:
+                        def _flush_phase4_batch(
+                            done_batch: list[Any],
+                            *,
+                            _flushed: set[str] = flushed_ids,
+                            _run_rec: bool = run_rec,
+                            _run_struct: bool = run_struct,
+                            _run_ocr: bool = run_ocr_unified,
+                        ) -> None:
+                            batch_updates = coordinator.to_manifest_updates(
+                                done_batch,
+                                run_recaption=_run_rec,
+                                run_structure=_run_struct,
+                                run_ocr=_run_ocr,
+                            )
+                            if batch_updates:
+                                self.manifest.bulk_update_records(batch_updates, stage="vlm_unified_phase4")
+                                _flushed.update(c.record_id for c in done_batch)
+
+                        contexts = await coordinator.process_subchunk(
+                            safe_records,
+                            run_recaption=run_rec,
+                            run_structure=run_struct,
+                            run_ocr=run_ocr_unified,
+                            on_flush=_flush_phase4_batch,
+                            flush_every=128,
+                        )
+                    else:
+                        contexts = await coordinator.process_subchunk(
+                            safe_records,
+                            run_recaption=run_rec,
+                            run_structure=run_struct,
+                            run_ocr=run_ocr_unified,
+                        )
                     duration = time.monotonic() - start_t
 
-                    updates = coordinator.to_manifest_updates(
-                        contexts,
-                        run_recaption=run_rec,
-                        run_structure=run_struct,
-                        run_ocr=run_ocr_unified,
+                    remaining_contexts = (
+                        [c for c in contexts if c.record_id not in flushed_ids]
+                        if flushed_ids
+                        else contexts
                     )
-                    if updates:
-                        self.manifest.bulk_update_records(updates, stage="vlm_unified_phase4")
+                    if remaining_contexts:
+                        updates = coordinator.to_manifest_updates(
+                            remaining_contexts,
+                            run_recaption=run_rec,
+                            run_structure=run_struct,
+                            run_ocr=run_ocr_unified,
+                        )
+                        if updates:
+                            self.manifest.bulk_update_records(updates, stage="vlm_unified_phase4")
 
                     success_count = sum(1 for c in contexts if c.status not in ("excluded_failed", "excluded"))
                     failed_count = sum(1 for c in contexts if c.status == "excluded_failed")

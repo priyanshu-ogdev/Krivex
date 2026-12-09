@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -428,8 +429,11 @@ class VLMUnifiedPassCoordinator:
         run_structure: bool = True,
         run_ocr: bool = True,
         concurrency: int | None = None,
+        *,
+        on_flush: Callable[[list[VLMRecordContext]], None] | None = None,
+        flush_every: int = 128,
     ) -> list[VLMRecordContext]:
-        """Process a subchunk of records with bounded concurrency."""
+        """Process a subchunk of records with bounded concurrency and optional incremental flushing."""
         if concurrency is None:
             concurrency = (
                 self.config.get_stage("s05_recaption").get("batch_size")
@@ -444,25 +448,45 @@ class VLMUnifiedPassCoordinator:
             )
             for r in records
         ]
+        if not contexts:
+            return []
 
         results: list[VLMRecordContext | None] = [None] * len(contexts)
         idx_iter = iter(range(len(contexts)))
         worker_count = min(max(1, int(concurrency)), len(contexts))
+        done_queue: asyncio.Queue[tuple[int, VLMRecordContext]] = asyncio.Queue()
 
         async def _worker() -> None:
             while True:
                 idx = next(idx_iter, None)
                 if idx is None:
                     return
-                results[idx] = await self.process_record(
+                res_ctx = await self.process_record(
                     contexts[idx],
                     run_recaption=run_recaption,
                     run_structure=run_structure,
                     run_ocr=run_ocr,
                 )
+                await done_queue.put((idx, res_ctx))
 
-        if worker_count:
-            await asyncio.gather(*(_worker() for _ in range(worker_count)))
+        workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+        pending_flush: list[VLMRecordContext] = []
+        flush_thresh = max(1, int(flush_every))
+        try:
+            for _ in range(len(contexts)):
+                idx, res_ctx = await done_queue.get()
+                results[idx] = res_ctx
+                if on_flush is not None:
+                    pending_flush.append(res_ctx)
+                    if len(pending_flush) >= flush_thresh:
+                        on_flush(list(pending_flush))
+                        pending_flush.clear()
+            if on_flush is not None and pending_flush:
+                on_flush(list(pending_flush))
+                pending_flush.clear()
+        finally:
+            await asyncio.gather(*workers, return_exceptions=True)
+
         return [c for c in results if c is not None]
 
     @staticmethod
