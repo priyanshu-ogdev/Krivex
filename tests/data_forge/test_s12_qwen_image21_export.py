@@ -279,7 +279,7 @@ class TestQwenImage21Export:
                     source_dataset=ds,
                     source_file=f"{ds}_{grp_idx}.png",
                     image_path=target_rel,
-                    source_group_id=f"{ds}_grp_{grp_idx}",
+                    source_group_id=f"shared_grp_{grp_idx}",
                 )
                 manifest.update_record(
                     rec.id,
@@ -322,6 +322,7 @@ class TestQwenImage21Export:
         assert len(val_rows) == len(heldout_recs)
         assert not any(row["record_id"].endswith("_rep1") for row in val_rows)
         assert all((model_dir / row["qwen_image_latent"]).is_file() for row in manifest_rows)
+        assert all(row["source_group"].startswith(f"{row['source_dataset']}:") for row in manifest_rows)
         # Train records from test_ui use resample_weight=3
         ui_a_train = [r for r in train_recs if r.source_dataset == "test_ui"]
         assert len([r for r in train_rows if r["source_dataset"] == "test_ui"]) == len(ui_a_train) * 3

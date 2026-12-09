@@ -511,6 +511,7 @@ class ModelDataExportStage(Stage):
             entry = {
                 "record_id": rec.id,
                 "source_record_id": rec.source_record_id,
+                "source_group": source_split_identity(rec),
                 "source_group_id": rec.source_group_id,
                 "condition_image": str(condition_dest.relative_to(model_dir)).replace("\\", "/"),
                 "target_image": str(target_dest.relative_to(model_dir)).replace("\\", "/"),

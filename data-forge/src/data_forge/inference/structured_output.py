@@ -28,8 +28,11 @@ def sanitize_bbox(v: Any) -> list[float]:
         coords.append(1.0 if len(coords) >= 2 else 0.0)
     coords = coords[:4]
     max_val = max(coords)
+    min_val = min(coords)
     if max_val > 1.0:
-        if max_val <= 1000.0:
+        if min_val < 0.0 or max_val <= 2.0:
+            coords = [max(0.0, min(1.0, c)) for c in coords]
+        elif max_val <= 1000.0:
             coords = [c / 1000.0 for c in coords]
         else:
             coords = [c / max_val for c in coords]
@@ -319,6 +322,22 @@ class StructureOutput(BaseModel):
         if "grad" in v_clean:
             return "gradient"
         return "solid_light"
+
+    @model_validator(mode="after")
+    def _prune_post_sanitize_zero_area(self) -> StructureOutput:
+        def _prune(nodes: list[UIElement]) -> list[UIElement]:
+            kept: list[UIElement] = []
+            for el in nodes:
+                if el.children:
+                    el.children = _prune(el.children)
+                x1, y1, x2, y2 = el.bbox
+                if (abs(x2 - x1) <= 0.001 or abs(y2 - y1) <= 0.001) and not el.children:
+                    continue
+                kept.append(el)
+            return kept
+
+        self.elements = _prune(self.elements)
+        return self
 
 
 # ── Safety Output ───────────────────────────────────────────────────────

@@ -120,11 +120,30 @@ class TestStructureConverter:
         assert _sanitize_bbox([0.5, 0.5, 0.5, 0.5]) is None
         assert _sanitize_bbox([0.2, 0.3, 0.2, 0.8]) is None
 
-        # Out-of-bounds clamped
+        # Out-of-bounds clamped cleanly without /1000 shrinkage on slight >1.0 overshoot
         bbox_oob = _sanitize_bbox([-0.1, -0.2, 1.5, 1.2])
-        assert bbox_oob is not None
-        assert bbox_oob[0] >= 0.0 and bbox_oob[1] >= 0.0
-        assert bbox_oob[2] <= 1.0 and bbox_oob[3] <= 1.0
+        assert bbox_oob == (0.0, 0.0, 1.0, 1.0)
+        assert _sanitize_bbox([0.1, 0.92, 0.9, 1.04]) == (0.1, 0.92, 0.9, 1.0)
+
+    def test_structure_converter_omits_redacted_pii_markers(self):
+        """Wireframe LayoutIR must not render literal Stage 5.5 '[REDACTED]' tokens."""
+        structure = {
+            "layout_type": "form",
+            "hierarchy_depth": 1,
+            "elements": [
+                {"type": "button", "bbox": [0.2, 0.6, 0.8, 0.75], "label": "Contact [REDACTED]"},
+            ],
+        }
+        ocr = {
+            "text_regions": [
+                {"text": "[REDACTED]", "bbox": [0.1, 0.2, 0.5, 0.26], "role": "body"},
+                {"text": "Sign Up", "bbox": [0.25, 0.62, 0.75, 0.72], "role": "button_label"},
+            ]
+        }
+        layout = structure_to_layout_ir(structure, ocr, canvas_w=1024, canvas_h=1024)
+        all_texts = [n.text for n in layout.nodes if n.text]
+        assert not any("[REDACTED]" in t for t in all_texts)
+        assert any("Sign Up" in t for t in all_texts)
 
     def test_taxonomy_normalization(self):
         """Verify fine-grained VLM types map into canonical renderable archetypes."""

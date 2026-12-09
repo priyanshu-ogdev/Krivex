@@ -187,13 +187,23 @@ _TEXT_BEARING_FALLBACK_TYPES = frozenset({
 })
 
 
+def _strip_redaction_markers(text: str) -> str:
+    """Remove Stage 5.5 '[REDACTED]' tokens so masked PII is not drawn verbatim onto wireframes."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"\[REDACTED\]", "", text, flags=re.IGNORECASE)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
 def _clean_vlm_label(label: str | None, node_type: str) -> str | None:
     """Sanitize descriptive VLM labels when OCR verbatim text is unavailable."""
     if node_type not in _TEXT_BEARING_FALLBACK_TYPES:
         return None
     if not label or not label.strip():
         return None
-    text = label.strip()
+    text = _strip_redaction_markers(label.strip())
+    if not text:
+        return None
 
     # Strip leading article + generic color/component adjectives before falling back
     stripped = re.sub(
@@ -240,11 +250,15 @@ def _sanitize_bbox(raw_bbox: Any) -> tuple[float, float, float, float] | None:
     except (ValueError, TypeError):
         return None
 
-    # Handle coordinates normalized to 0-1000 scale
+    # Handle coordinates normalized to 0-1000 scale without collapsing slight [0..1] overshoot
     max_val = max(coords)
+    min_val = min(coords)
     if max_val > 1.0:
-        divisor = 1000.0 if max_val <= 1000.0 else max_val
-        coords = [c / divisor for c in coords]
+        if min_val < 0.0 or max_val <= 2.0:
+            coords = [max(0.0, min(1.0, c)) for c in coords]
+        else:
+            divisor = 1000.0 if max_val <= 1000.0 else max_val
+            coords = [c / divisor for c in coords]
 
     x1, y1, x2, y2 = coords
     # Swap inverted coordinates
@@ -285,7 +299,7 @@ def structure_to_layout_ir(
     ocr_regions: list[dict[str, Any]] = []
     for r in (ocr_dict.get("text_regions", []) if isinstance(ocr_dict, dict) else []):
         r_dict = r if isinstance(r, dict) else (r.model_dump() if hasattr(r, "model_dump") else {})
-        t = str(r_dict.get("text", "")).strip()
+        t = _strip_redaction_markers(str(r_dict.get("text", "")).strip())
         bb = _sanitize_bbox(r_dict.get("bbox"))
         if t and bb:
             ocr_regions.append({

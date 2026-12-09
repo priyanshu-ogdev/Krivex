@@ -143,6 +143,26 @@ class TestRobustJSONParsing:
         assert len(out.elements) == 1
         assert out.elements[0].label == "Valid Button"
 
+    def test_sanitize_bbox_clamps_normalized_overshoot_instead_of_dividing_by_1000(self):
+        from data_forge.inference.structured_output import sanitize_bbox
+
+        # Slight overshoot on normalized [0..1] coords must clamp to [0, 1], not shrink x1/1000 into (0, 0)
+        assert sanitize_bbox([0.1, 0.95, 0.9, 1.04]) == [0.1, 0.95, 0.9, 1.0]
+        assert sanitize_bbox([-0.02, 0.2, 0.8, 1.05]) == [0.0, 0.2, 0.8, 1.0]
+        # True 0..1000 VLM scale still divides by 1000 cleanly
+        assert sanitize_bbox([100, 200, 800, 900]) == [0.1, 0.2, 0.8, 0.9]
+        # Post-clamp zero-height edge box [0.1, 1.0, 0.9, 1.04] -> [0.1, 1.0, 0.9, 1.0] must be pruned
+        out = StructureOutput.model_validate({
+            "elements": [
+                {"type": "text_label", "bbox": [0.1, 1.0, 0.9, 1.04], "label": "Edge Footer"},
+                {"type": "button", "bbox": [0.1, 0.92, 0.9, 1.03], "label": "Submit"},
+            ],
+            "layout_type": "form",
+            "hierarchy_depth": 1,
+        })
+        assert len(out.elements) == 1
+        assert out.elements[0].bbox == [0.1, 0.92, 0.9, 1.0]
+
     def test_caption_prompt_echo_filtering(self):
         data = {
             "caption": "You are a UI recaptioning model: A modern blue dashboard for settings and account management.",
