@@ -313,7 +313,7 @@ def blur_faces(
     detections: list[str] = []
     for x1, y1, x2, y2 in merged_boxes:
         _apply_feathered_face_blur(img, x1, y1, x2, y2, blur_kernel_size)
-        detections.append(f"face_detected_at_{x1}_{y1}")
+        detections.append(f"face_detected_at_{x1}_{y1}_{x2}_{y2}")
 
     return img, True, detections
 

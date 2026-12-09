@@ -543,6 +543,30 @@ class ModelDataExportStage(Stage):
             if qwen_latent_entry is not None and qwen_latent_sha is not None:
                 entry["qwen_image_latent"] = qwen_latent_entry
                 entry["qwen_latent_sha256"] = qwen_latent_sha
+            if getattr(rec, "pii_detections", None):
+                entry["pii_detections"] = list(rec.pii_detections)
+            ocr_out = getattr(rec, "ocr_output", None)
+            if isinstance(ocr_out, dict):
+                raw_regions = ocr_out.get("text_regions")
+                if isinstance(raw_regions, list) and raw_regions:
+                    texts = [
+                        str(r.get("text") or "").strip()
+                        for r in raw_regions
+                        if isinstance(r, dict) and str(r.get("text") or "").strip()
+                    ]
+                    if texts:
+                        entry["expected_texts"] = texts
+            struct_out = getattr(rec, "structure_output", None)
+            if isinstance(struct_out, dict):
+                raw_elems = struct_out.get("elements")
+                if isinstance(raw_elems, list) and raw_elems:
+                    boxes = [
+                        {"bbox": el["bbox"], "type": str(el.get("type") or "element")}
+                        for el in raw_elems
+                        if isinstance(el, dict) and isinstance(el.get("bbox"), list) and len(el["bbox"]) == 4
+                    ]
+                    if boxes:
+                        entry["expected_regions"] = boxes
             entries.append(entry)
 
         manifest_path = model_dir / "manifest.jsonl"
