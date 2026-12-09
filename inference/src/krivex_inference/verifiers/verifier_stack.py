@@ -153,9 +153,9 @@ class VerifierStack:
             "status": "incomplete" if missing else ("fail" if failed else "pass"),
             "calibration": "project_target_not_published_universal_threshold",
             "references": {
-                "clip_alignment": "CLIPScore, arXiv:2104.08718",
-                "perceptual_similarity": "LPIPS, arXiv:1801.03924",
-                "human_evaluation": "TASTE, arXiv:2605.20731",
+                "clip_alignment": "CLIPScore, EMNLP 2021 (DOI:10.18653/v1/2021.emnlp-main.595)",
+                "perceptual_similarity": "LPIPS, IEEE/CVF CVPR 2018 (DOI:10.1109/CVPR.2018.00068)",
+                "human_evaluation": "TASTE Human Preference Design Benchmark",
             },
         }
 

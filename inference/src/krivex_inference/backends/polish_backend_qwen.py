@@ -607,7 +607,8 @@ class QwenImage21Backend(ModelBackend):
                     donor_map[asset_id] = loaded_ra_img
 
         if mask_img is None and locked_regions and source_img is not None:
-            mask_img = self._build_inpaint_mask(source_img.size, locked_regions)
+            inpaint_collar = 4 if str(constraints.get("edge_preservation_mode") or "crisp") == "poisson" else 0
+            mask_img = self._build_inpaint_mask(source_img.size, locked_regions, collar_px=inpaint_collar)
 
         # ---------------------------------------------------------------------------
         # ARCHITECTURAL PR / DEVELOPER REFERENCE: SPATIAL CONDITIONING PIPELINE
@@ -699,11 +700,26 @@ class QwenImage21Backend(ModelBackend):
                         call["height"] = target_h
 
                     # Forward differential / inpaint mask for spatial edit preservation (LayerDiffuse / FlowEdit)
+                    minimal_edit_regions = [
+                        r for r in (locked_regions or [])
+                        if (isinstance(r, dict) and r.get("preserve_mode") == "minimal_edit")
+                        or getattr(r, "preserve_mode", None) == "minimal_edit"
+                    ]
+                    minimal_edit_active = bool(minimal_edit_regions or constraints.get("minimal_feature_edit"))
+                    edge_mode = str(constraints.get("edge_preservation_mode") or "crisp")
+
                     if mask_img is not None:
                         if "mask_image" in supported:
                             call["mask_image"] = mask_img
                         elif "mask" in supported:
                             call["mask"] = mask_img
+                    if minimal_edit_active and "strength" in supported:
+                        strength_caps = [
+                            float(r.get("feature_edit_strength", 0.40) if isinstance(r, dict) else getattr(r, "feature_edit_strength", 0.40))
+                            for r in minimal_edit_regions
+                        ]
+                        cap_strength = max(0.05, min(0.65, max(strength_caps) if strength_caps else 0.40))
+                        call["strength"] = min(float(strength), cap_strength)
 
                     if "generator" in supported and seed is not None:
                         import torch
@@ -738,7 +754,13 @@ class QwenImage21Backend(ModelBackend):
 
                     # Apply region locking from donor_img and donor_map (preserving prior polished pixels and multi-asset patches)
                     if locked_regions:
-                        rendered = self._apply_locked_regions(donor_img, rendered, locked_regions, donor_map=donor_map)
+                        rendered = self._apply_locked_regions(
+                            donor_img,
+                            rendered,
+                            locked_regions,
+                            donor_map=donor_map,
+                            edge_preservation_mode=edge_mode,
+                        )
                     return rendered, True, None
                 except Exception as e:
                     if self.strict:
@@ -800,6 +822,7 @@ class QwenImage21Backend(ModelBackend):
             "multi_reference_conditioning": len(ref_asset_images) > 0,
             "prefix_kv_cache_reuse": True,
             "mixed_granularity_attention": True,
+            "edge_preservation_mode": str(constraints.get("edge_preservation_mode") or "crisp"),
             "qwen_version": "2.1",
         }
         return {
@@ -848,20 +871,148 @@ class QwenImage21Backend(ModelBackend):
         except (TypeError, ValueError):
             return None
 
+    @staticmethod
+    def _box_low_pass(arr: Any, radius: int = 3) -> Any:
+        """Separable edge-agnostic low-pass decomposition without OpenCV dependencies."""
+        import numpy as np
+
+        r = max(1, int(radius))
+        k = 2 * r + 1
+        h_in, w_in = arr.shape[0], arr.shape[1]
+        pad_v = np.pad(arr, ((r + 1, r), (0, 0), (0, 0)), mode="edge")
+        cy = np.cumsum(pad_v, axis=0, dtype=np.float64)
+        vy = (cy[k : k + h_in] - cy[:h_in]) / float(k)
+        pad_h = np.pad(vy, ((0, 0), (r + 1, r), (0, 0)), mode="edge")
+        cx = np.cumsum(pad_h, axis=1, dtype=np.float64)
+        return ((cx[:, k : k + w_in] - cx[:, :w_in]) / float(k)).astype(np.float32)
+
+    @classmethod
+    def _blend_minimal_feature_edit(
+        cls,
+        ref_patch_rgba: Any,
+        gen_patch_rgba: Any,
+        *,
+        feature_edit_strength: float = 0.35,
+    ) -> Any:
+        """Apply DiT minimal feature edit preserving high-frequency identity/edges without border blurring.
+
+        Low/mid-frequency appearance shifts (lighting, color tint, accessory edits) follow
+        ``feature_edit_strength``, while high-frequency micro-edges (eyes, hairline, UI strokes)
+        are anchored via frequency-separated reconstruction (`ConsisID` CVPR 2025).
+        """
+        import numpy as np
+        from PIL import Image
+
+        tau = max(0.05, min(0.85, float(feature_edit_strength)))
+        ref_arr = np.asarray(ref_patch_rgba.convert("RGBA"), dtype=np.float32)
+        gen_arr = np.asarray(gen_patch_rgba.convert("RGBA"), dtype=np.float32)
+        ref_rgb, gen_rgb = ref_arr[..., :3], gen_arr[..., :3]
+
+        ref_lf = cls._box_low_pass(ref_rgb, radius=3)
+        gen_lf = cls._box_low_pass(gen_rgb, radius=3)
+        ref_hf = ref_rgb - ref_lf
+        gen_hf = gen_rgb - gen_lf
+
+        lf_out = (1.0 - tau) * ref_lf + tau * gen_lf
+        keep_hf = 1.0 - 0.5 * tau
+        hf_out = keep_hf * ref_hf + (1.0 - keep_hf) * gen_hf
+        out = gen_arr.copy()
+        out[..., :3] = np.clip(np.rint(lf_out + hf_out), 0.0, 255.0)
+        out[..., 3] = ref_arr[..., 3]
+        return Image.fromarray(out.astype(np.uint8), mode="RGBA")
+
+    def _harmonize_locked_exterior(
+        self,
+        dst: Any,
+        locked_boxes: list[tuple[int, int, int, int]],
+        *,
+        collar_px: int = 4,
+    ) -> Any:
+        """Solve discrete Poisson gradient-domain Dirichlet harmony strictly outside locked boxes.
+
+        Solves ``Delta f = Delta I_bg`` (Perez et al., ACM TOG 2003) over the narrow exterior
+        ring with Dirichlet boundary conditions anchored at the locked box edge and outer canvas,
+        preserving 100% of crisp high-frequency exterior detail without edge blurring while
+        guaranteeing zero pixel mutation inside any locked rectangle.
+        """
+        import numpy as np
+        from PIL import Image
+
+        if not locked_boxes or collar_px <= 0:
+            return dst
+        w, h = dst.size
+        arr = np.asarray(dst, dtype=np.float32)
+        rgb = arr[..., :3].copy()
+        locked_union = np.zeros((h, w), dtype=bool)
+        for x0, y0, x1, y1 in locked_boxes:
+            locked_union[y0:y1, x0:x1] = True
+
+        out_rgb = rgb.copy()
+        # Extract exterior-only low-frequency illumination L_bg & crisp high-frequency detail H_bg
+        # via masked normalized box filter so locked box colors never leak into bg_hf.
+        ext_mask_f = (~locked_union)[..., None].astype(np.float32)
+        bg_lf_num = self._box_low_pass(rgb * ext_mask_f, radius=2)
+        bg_lf_den = np.maximum(1e-4, self._box_low_pass(ext_mask_f, radius=2))
+        bg_lf = bg_lf_num / bg_lf_den
+        bg_hf = (rgb - bg_lf) * ext_mask_f
+
+        for x0, y0, x1, y1 in locked_boxes:
+            bx0 = max(1, x0 - collar_px)
+            by0 = max(1, y0 - collar_px)
+            bx1 = min(w - 1, x1 + collar_px)
+            by1 = min(h - 1, y1 + collar_px)
+            if bx1 <= bx0 + 2 or by1 <= by0 + 2:
+                continue
+
+            yy, xx = np.mgrid[by0:by1, bx0:bx1]
+            dx = np.maximum(0, np.maximum(x0 - xx, xx - (x1 - 1)))
+            dy = np.maximum(0, np.maximum(y0 - yy, yy - (y1 - 1)))
+            dist = np.hypot(dx.astype(np.float32), dy.astype(np.float32))
+            omega = (dist > 0.0) & (dist <= float(collar_px)) & (~locked_union[by0:by1, bx0:bx1])
+            if not np.any(omega):
+                continue
+
+            # Inner Dirichlet boundary takes exact locked pixels; outer boundary keeps L_bg
+            sub_mask_lock = locked_union[by0 - 1 : by1 + 1, bx0 - 1 : bx1 + 1]
+            sub_dirichlet = np.where(
+                sub_mask_lock[..., None],
+                rgb[by0 - 1 : by1 + 1, bx0 - 1 : bx1 + 1],
+                bg_lf[by0 - 1 : by1 + 1, bx0 - 1 : bx1 + 1],
+            )
+            f_buf = sub_dirichlet.copy()
+            # Vectorized Jacobi Laplace illumination PDE solver (Perez et al., ACM TOG 2003):
+            # Delta L = 0 inside collar with Dirichlet BCs; crisp H_bg added back afterward.
+            for _ in range(48):
+                nxt = 0.25 * (
+                    f_buf[:-2, 1:-1]
+                    + f_buf[2:, 1:-1]
+                    + f_buf[1:-1, :-2]
+                    + f_buf[1:-1, 2:]
+                )
+                cur = f_buf[1:-1, 1:-1]
+                f_buf[1:-1, 1:-1] = np.where(omega[..., None], nxt, cur)
+
+            # Re-inject exact unmodified high-frequency exterior edge detail (0% edge smear)
+            patch_harmonized = f_buf[1:-1, 1:-1] + bg_hf[by0:by1, bx0:bx1]
+            sub_out = out_rgb[by0:by1, bx0:bx1]
+            out_rgb[by0:by1, bx0:bx1] = np.where(omega[..., None], patch_harmonized, sub_out)
+
+        # Hard lock invariant: 0.00 pixel drift inside all locked interiors
+        out_rgb[locked_union] = rgb[locked_union]
+        out = arr.copy()
+        out[..., :3] = np.clip(np.rint(out_rgb), 0.0, 255.0)
+        return Image.fromarray(out.astype(np.uint8), mode=dst.mode)
+
     def _apply_locked_regions(
         self,
         source_img: Any,
         rendered_img: Any,
         locked_regions: list[dict],
         donor_map: dict[str, Any] | None = None,
+        seam_collar_px: int | None = None,
+        edge_preservation_mode: str = "crisp",
     ) -> Any:
-        """Copy locked source pixels exactly into the rendered image.
-        
-        Supports both:
-        1. Localized Crop -> Lanczos Resample -> Paste for multi-subject reference teleportation
-           (NVIDIA AnyDoor CVPR 2024 / MS-Diffusion CVPR 2024) across arbitrary dimensions and donor assets.
-        2. Bitwise exact 1-to-1 canvas pixel composite for multi-turn conversational edits.
-        """
+        """Preserve locked regions with crisp unblended edges or apply minimal DiT feature editing."""
         from PIL import Image
 
         has_crop_locks = any(
@@ -878,10 +1029,10 @@ class QwenImage21Backend(ModelBackend):
         dst = rendered_img.convert("RGBA")
         src = source_img.convert("RGBA") if (source_img and source_img.size == dst.size) else None
 
-        # Create binary mask of locked regions for 1-to-1 compositing
         mask = Image.new("L", dst.size, color=0)
         w, h = dst.size
         has_legacy_1to1_locks = False
+        exact_boxes: list[tuple[int, int, int, int]] = []
 
         for region in locked_regions:
             if isinstance(region, dict) and "bbox" in region:
@@ -922,6 +1073,21 @@ class QwenImage21Backend(ModelBackend):
             if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
                 raise ValueError("locked region is outside the image or empty")
 
+            preserve_mode = str(
+                (region.get("preserve_mode") if isinstance(region, dict) else getattr(region, "preserve_mode", None))
+                or "exact"
+            )
+            feat_strength = float(
+                (
+                    region.get("feature_edit_strength", 0.35)
+                    if isinstance(region, dict)
+                    else getattr(region, "feature_edit_strength", 0.35)
+                )
+                or 0.35
+            )
+            if preserve_mode != "minimal_edit":
+                exact_boxes.append((x0, y0, x1, y1))
+
             src_asset_id = region.get("source_asset_id") if isinstance(region, dict) else getattr(region, "source_asset_id", None)
             src_crop = region.get("source_crop_bbox") if isinstance(region, dict) else getattr(region, "source_crop_bbox", None)
 
@@ -951,7 +1117,22 @@ class QwenImage21Backend(ModelBackend):
                 target_w = max(1, x1 - x0)
                 target_h = max(1, y1 - y0)
                 resampled_patch = cropped_patch.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                if preserve_mode == "minimal_edit":
+                    gen_crop = dst.crop((x0, y0, x1, y1))
+                    resampled_patch = self._blend_minimal_feature_edit(
+                        resampled_patch, gen_crop, feature_edit_strength=feat_strength
+                    )
                 dst.paste(resampled_patch, (x0, y0))
+                continue
+
+            if preserve_mode == "minimal_edit":
+                if src is not None:
+                    ref_crop = src.crop((x0, y0, x1, y1))
+                    gen_crop = dst.crop((x0, y0, x1, y1))
+                    blended_crop = self._blend_minimal_feature_edit(
+                        ref_crop, gen_crop, feature_edit_strength=feat_strength
+                    )
+                    dst.paste(blended_crop, (x0, y0))
                 continue
 
             # Legacy 1-to-1 canvas lock
@@ -962,19 +1143,31 @@ class QwenImage21Backend(ModelBackend):
         if has_legacy_1to1_locks and src is not None:
             dst = Image.composite(src, dst, mask)
 
+        if seam_collar_px is not None:
+            collar = max(0, int(seam_collar_px))
+        elif edge_preservation_mode == "poisson" and min(w, h) >= 32:
+            collar = 4
+        else:
+            collar = 0
+
+        if collar > 0 and exact_boxes and edge_preservation_mode != "crisp":
+            dst = self._harmonize_locked_exterior(dst, exact_boxes, collar_px=collar)
+
         return dst.convert(target_mode)
 
-    def _build_inpaint_mask(self, size: tuple[int, int], locked_regions: list[Any]) -> Any:
-        """Constructs an inverted binary inpaint mask (L-mode PIL Image).
+    def _build_inpaint_mask(self, size: tuple[int, int], locked_regions: list[Any], *, collar_px: int = 0) -> Any:
+        """Constructs an inverted spatial mask (L-mode PIL Image) without edge blurring.
 
-        Pixels that should be generated/edited are 255 (white).
-        Pixels in locked regions that must be preserved are 0 (black).
-        Provides soft boundary-aware inpainting conditioning (Zhang et al. ICCV 2023),
-        while _apply_locked_regions guarantees bitwise invariant composite afterward.
+        Exact locked regions stay strictly 0 (immutable), ``minimal_edit`` regions carry scaled
+        partial edit weights so DiT can adjust targeted features without blending borders, and
+        unlocked areas remain 255 (editable).
         """
+        import numpy as np
         from PIL import Image
+
         w, h = size
-        mask = Image.new("L", (w, h), color=255)
+        mask_arr = np.full((h, w), 255, dtype=np.uint8)
+        locked_boxes: list[tuple[int, int, int, int]] = []
         for region in locked_regions:
             if isinstance(region, dict) and "bbox" in region:
                 bbox = region["bbox"]
@@ -999,10 +1192,47 @@ class QwenImage21Backend(ModelBackend):
                 x0, y0 = max(0, x0), max(0, y0)
                 x1, y1 = min(w, x1), min(h, y1)
                 if x1 > x0 and y1 > y0:
-                    mask.paste(0, (x0, y0, x1, y1))
+                    preserve_mode = str(
+                        (region.get("preserve_mode") if isinstance(region, dict) else getattr(region, "preserve_mode", None))
+                        or "exact"
+                    )
+                    if preserve_mode == "minimal_edit":
+                        feat_strength = float(
+                            (
+                                region.get("feature_edit_strength", 0.35)
+                                if isinstance(region, dict)
+                                else getattr(region, "feature_edit_strength", 0.35)
+                            )
+                            or 0.35
+                        )
+                        mask_val = max(16, min(220, int(round(255.0 * feat_strength))))
+                        mask_arr[y0:y1, x0:x1] = mask_val
+                    else:
+                        mask_arr[y0:y1, x0:x1] = 0
+                        locked_boxes.append((x0, y0, x1, y1))
             except (ValueError, TypeError):
                 continue
-        return mask
+
+        if collar_px > 0 and min(w, h) >= 32 and locked_boxes:
+            locked_union = mask_arr == 0
+            for x0, y0, x1, y1 in locked_boxes:
+                bx0 = max(0, x0 - collar_px)
+                by0 = max(0, y0 - collar_px)
+                bx1 = min(w, x1 + collar_px)
+                by1 = min(h, y1 + collar_px)
+                yy, xx = np.mgrid[by0:by1, bx0:bx1]
+                dx = np.maximum(0, np.maximum(x0 - xx, xx - (x1 - 1)))
+                dy = np.maximum(0, np.maximum(y0 - yy, yy - (y1 - 1)))
+                dist = np.hypot(dx.astype(np.float32), dy.astype(np.float32))
+                ext = (dist > 0.0) & (dist <= float(collar_px)) & (~locked_union[by0:by1, bx0:bx1])
+                if not np.any(ext):
+                    continue
+                ramp = 0.5 * (1.0 - np.cos(np.pi * np.clip(dist / float(collar_px + 1), 0.0, 1.0)))
+                val = np.clip(np.rint(ramp * 255.0), 1.0, 254.0).astype(np.uint8)
+                sub = mask_arr[by0:by1, bx0:bx1]
+                mask_arr[by0:by1, bx0:bx1] = np.where(ext, np.minimum(sub, val), sub)
+
+        return Image.fromarray(mask_arr, mode="L")
 
     def _synthesize_render(
         self,
