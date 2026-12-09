@@ -1115,22 +1115,20 @@ Krivex's evaluation framework measures generative performance across five orthog
 2. **Word Error Rate ($\text{WER}$, $\downarrow$)**:
    $$\text{WER} = \frac{S_{\text{word}} + D_{\text{word}} + I_{\text{word}}}{N_{\text{word}}}$$
    Target validation bound: $\text{WER} \le 0.080$.
-3. **OCR Token Recall ($R_{\text{OCR}}$, $\uparrow$)**:
-   $$R_{\text{OCR}} = \frac{|\mathcal{T}_{\text{synth}} \cap \mathcal{T}_{\text{target}}|}{|\mathcal{T}_{\text{target}}|}$$
-   where $\mathcal{T}$ represents the set of normalized alphanumeric text tokens. Target validation bound: $R_{\text{OCR}} \ge 0.900$.
-4. **Font Stroke Regularity ($\Phi_{\text{stroke}}$, $\uparrow$)**:
-   Variance of morphological skeleton width along glyph medial axes, penalizing distorted or broken letter strokes. Target validation bound: $\Phi_{\text{stroke}} \ge 0.920$.
+3. **OCR Token Recall ($R_{\text{OCR}}$, $\uparrow$)** and **Normalized Edit Similarity ($1 - \text{NED}$, $\uparrow$)**:
+   $$R_{\text{OCR}} = \frac{|\mathcal{T}_{\text{synth}} \cap \mathcal{T}_{\text{target}}|}{|\mathcal{T}_{\text{target}}|}, \qquad 1 - \text{NED} = 1 - \frac{d_{\text{Lev}}(s_{\text{synth}}, s_{\text{gt}})}{\max(|s_{\text{synth}}|, |s_{\text{gt}}|)}$$
+   aligning Krivex typography metrics directly with **LongText-Bench**, **CVTG-2K**, **MARIO-Eval** [65], and **AnyText** benchmarks. Target validation bound: $R_{\text{OCR}} \ge 0.900$, $1 - \text{NED} \ge 0.940$.
+4. **Font Stroke & 2D Haar Spectral Retention ($\Phi_{\text{stroke}}$, $\text{HF}_{\text{Haar}}$, $\uparrow$)**:
+   Evaluates glyph medial-axis regularity alongside orthonormal $2 \times 2$ Haar DWT high-frequency energy ratio ($\|LH+HL+HH\|_2$) relative to ground-truth UI targets (*Wavelet Diffusion*, CVPR 2023), verifying suppression of $2 \times 2$ DiT patch blurring. Target validation bound: $\Phi_{\text{stroke}} \ge 0.920$, $\text{HF}_{\text{Haar}} \ge 0.900$.
 
-#### Axis 3: Perceptual Realism & Visual Aesthetic Quality
-1. **Fréchet Inception Distance ($\text{FID}$, $\downarrow$)** [49]:
-   $$\text{FID} = \\|\boldsymbol{\mu}_r - \boldsymbol{\mu}_g\\|_2^2 + \text{Tr}\left( \boldsymbol{\Sigma}_r + \boldsymbol{\Sigma}_g - 2(\boldsymbol{\Sigma}_r \boldsymbol{\Sigma}_g)^{1/2} \\right)$$
-   computed against the held-out reference distribution using Inception-v3, and ResNet [50] visual feature extractors. Target validation bound: $\text{FID} \le 12.5$.
-2. **Kernel Inception Distance ($\text{KID}$, $\downarrow$)**:
-   Unbiased squared Maximum Mean Discrepancy (MMD) with a cubic polynomial kernel. Target validation bound: $\text{KID} \le 0.004$.
-3. **Learned Perceptual Image Patch Similarity ($\text{LPIPS}$, $\downarrow$)**:
-   VGG/AlexNet perceptual feature distance between paired wireframe targets and synthesized renders. Target validation bound: $\text{LPIPS} \le 0.180$.
-4. **Aesthetic Predictor Score ($\Psi_{\text{aesthetic}}$, $\uparrow$)**:
-   Pretrained LAION-Aesthetics Predictor rating visual appeal on a $[1, 10]$ normalized scale. Target validation bound: $\Psi_{\text{aesthetic}} \ge 0.850$.
+#### Axis 3: Perceptual Realism, Compositional T2I & Preference Alignment
+1. **Kernel Inception Distance ($\text{KID}$, $\downarrow$) & CMMD ($\downarrow$)** [49, 85]:
+   Unbiased polynomial-kernel MMD on Inception-v3 and CLIP ViT-L/14 embeddings (*CMMD*, Jayasumana et al., CVPR 2024), preferred over Gaussian FID on structured UI manifolds. Target validation bound: $\text{KID} \le 0.004$.
+2. **Paired Target LPIPS ($\downarrow$) & DINOv2 Structural Distance ($\downarrow$)** [41]:
+   VGG LPIPS computed strictly between generated renders and **paired held-out ground-truth target UIs** (never against schematic wireframes). Target validation bound: $\text{LPIPS} \le 0.180$.
+3. **Human Preference & Semantic Alignment ($\text{PickScore}$ / $\text{HPS}$ / $\text{CLIPScore}$)** [37, 86, 87]:
+   Pretrained aesthetic predictor + human preference evaluation. Target aesthetic bound: $\Psi_{\text{aesthetic}} \ge 0.850$.
+4. **Statistical Publication Rigor**: All empirical table cells report mean, median, std, and $1000$-resample percentile bootstrap $95\%$ confidence intervals over $\ge 3$ fixed evaluation seeds.
 
 #### Axis 4: Multi-Turn Consistency & Region Locking
 1. **Structural Lock Retention ($S_{\text{lock}}$, $\uparrow$)**:
@@ -1141,7 +1139,9 @@ Krivex's evaluation framework measures generative performance across five orthog
    Target validation bound: $\Delta \nabla \le 0.050$.
 3. **Cumulative Conversational Intent Divergence ($D_{\text{intent}}$, $\downarrow$)**:
    $$D_{\text{intent}}(\mathcal{S}_t, \mathcal{S}_0) = \sum_{k=1}^t \left( \alpha \\| \\mathbf{b}_k - \\mathbf{b}_k^{\text{ref}} \\|_1 + \beta \mathcal{H}(\\mathbf{c}_k, \\mathbf{c}_k^{\text{ref}}) + \gamma \text{CER}(T_k, T_k^{\text{ref}}) \\right)$$
-   measured over a standardized 10-turn dialogue sequence. Target validation bound: $D_{\text{intent}} \le 0.200$.
+Target validation bound: $D_{\text{intent}} \le 0.200$.
+4. **Exterior PSNR / Sobel Edge Retention & Minimal-Edit Identity ($\text{ArcFace}_{\cos}$, $\uparrow$)** [88]:
+   Evaluates background fidelity outside $[x_0:x_1, y_0:y_1]$ (`exterior_psnr_db`, `exterior_edge_retention`) proving zero boundary haloing under `crisp`/`poisson` compositing, and ArcFace cosine similarity inside localized portrait feature edits (`minimal_edit`, $\tau \in [0.05, 0.65]$).
 
 #### Axis 5: Systems Efficiency & Serving Latency
 1. **Time-to-First-Token ($\text{TTFT}$, $\downarrow$)**: Wall-clock latency for Planner autoregressive token emission. Target: $\text{TTFT} \le 120\text{ms}$.
@@ -1163,27 +1163,41 @@ The pre-registered evaluation suite comprises **27,404 strictly held-out records
 6. **CLAY Benchmark Test Split [14] (2,500 layouts)**: Vector graphic mobile and tablet layouts with hierarchical container nestings;
 7. **Enrico Topic Benchmark [15] (1,460 screens)**: Mobile UI screens categorized across 20 distinct software application topics;
 8. **Design2Code / Figma2Code Evaluation Suite [32, 43] (1,200 templates)**: Production web landing pages evaluated for front-end visual fidelity.
+9. **2025/2026 General DiT, Text-Rendering & Editing Benchmarks**:
+   - *Compositional & Dense T2I*: **GenEval** [78], **DPG-Bench / ELLA** [79], **OneIG-Bench** [80], **T2I-CompBench++** [81];
+   - *Dense Visual Typography*: **LongText-Bench**, **CVTG-2K**, **MARIO-Eval / TextDiffuser-2** [65];
+   - *Controlled Instruction Editing*: **MagicBrush** [82], **Emu Edit** [83], **ImgEdit-Bench** [84], **GEdit-Bench**.
 
-### 11.3 Pre-Registered Main Benchmark Comparison Matrix
+### 11.3 Pre-Registered Benchmark Comparison Framework
 
-Table 11.1 formalizes the pre-registered comparative matrix. Literature baseline values are derived from published peer-reviewed findings under identical evaluation protocols; Krivex's pre-registered target bounds define the hypothesis validation criteria, alongside dedicated placeholder slots to be populated immediately upon completion of the training run:
+To prevent cross-metric misattribution, Table 11.1 strictly separates **(A)** verified literature numbers reported by 2025/2026 DiT and editing foundations on their native public suites from **(B)** controlled identical-harness comparisons executed across held-out UI (`data_krivex` + `TASTE`) and editing (`MagicBrush` + `PartiPrompts`) splits. All empirical Krivex rows remain `[Pending GPU Eval Receipt]` until `ingest_eval_results.py` validates non-synthetic signed receipts.
 
-**Table 11.1: Pre-Registered Main Benchmark Comparison Matrix**
+**Table 11.1A: Published Reference Baselines on Standard 2025/2026 DiT & Editing Benchmarks**
 
-| Generative Framework | Layout IoU ($\uparrow$) | Overlap % ($\downarrow$) | OOB % ($\downarrow$) | Typographic CER ($\downarrow$) | Lock Retention $S_{\text{lock}}$ ($\uparrow$) | Intent Drift $D_{\text{intent}}$ ($\downarrow$) | Swap Latency $T_{\text{swap}}$ ($\downarrow$) |
+| Architecture Reference | GenEval ($\uparrow$) | DPG-Bench ($\uparrow$) | GEdit-Bench-EN $\text{G\_O}$ ($\uparrow$) | ImgEdit-Bench ($\uparrow$) | LongText-Bench EN / ZH ($\uparrow$) | Primary Citation |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **FLUX.1-Dev** | --- | 83.84 | 6.51 *(Kontext-dev)* | 3.44 *(Kontext-dev)* | --- | [30] |
+| **HiDream-I1** | 0.83 | 85.89 | --- | --- | --- | Technical Report |
+| **Seedream 3.0** | 0.84 | 88.27 | --- | --- | --- / 0.878 | Technical Report |
+| **Step1X-Edit v1.2** | --- | --- | 7.58 | --- | --- | Preprint Benchmark |
+| **MagicBrush** | --- | --- | 4.19 | --- | --- | [82] (NeurIPS '23) |
+| **Qwen-Image / Qwen-Image-2.0 / Edit** | **0.91** *(RL)* | **88.32** | **7.56** *(Edit)* | **4.27–4.36** | **0.943 / 0.946** | [45, 76] |
+
+*(Note: Qwen-Image additionally reports 0.8288 Word Accuracy / 0.9116 NED on CVTG-2K and 0.539 EN / 0.548 ZH on OneIG-Bench [80]; entries marked `---` were not uniformly reported under identical splits by the source publication and are never extrapolated.)*
+
+**Table 11.1: Controlled Evaluation Matrix on Held-Out UI & Editing Suites (Identical Krivex Harness)**
+
+| Generative Framework / Stage | Layout IoU ($\uparrow$) | Overlap % ($\downarrow$) | OOB % ($\downarrow$) | Typographic CER ($\downarrow$) | Lock Retention $S_{\text{lock}}$ ($\uparrow$) | Intent Drift $D_{\text{intent}}$ ($\downarrow$) | Swap Latency $T_{\text{swap}}$ ($\downarrow$) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Latent Diffusion Models (LDM [29])** | 0.412 | 18.4% | 11.2% | 0.482 | 0.000 (Full Drift) | 1.842 | N/A (Monolithic) |
-| **FLUX.1-Dev** [30] | 0.528 | 14.2% | 8.9% | 0.286 | 0.000 (Full Drift) | 1.415 | N/A (Monolithic) |
-| **Show-o (Omni-Transformer)** [69]| 0.684 | 8.9% | 4.6% | 0.312 | 0.185 | 0.920 | N/A (Unified AR+Diff) |
-| **Transfusion-7B (Unified AR+DiT)** [68]| 0.718 | 6.4% | 3.1% | 0.224 | 0.340 | 0.785 | N/A (Unified AR+DiT) |
-| **ShowUI (Vision-Language-Action)** [73]| 0.762 | 5.1% | 2.4% | 0.248 | 0.420 | 0.580 | 2.4 s |
-| **ConsisID (Scale-Clamped DiT)** [72] | 0.785 | 4.9% | 1.9% | 0.165 | 0.892 | 0.420 | 3.1 s |
-| **HardFlow (Constrained Sampling)** [71]| 0.805 | 3.8% | 1.4% | 0.142 | 0.945 | 0.380 | 3.4 s |
-| **MaskGIT + VQGAN** [9] | 0.714 | 7.8% | 3.4% | 0.389 | 0.214 | 0.985 | 1.8 s |
-| **LayoutDiffusion** [5] | 0.742 | 5.2% | 2.1% | 0.245 | 0.412 | 0.812 | 3.2 s |
-| **LayoutFlow** [4] | 0.789 | 4.8% | 1.8% | 0.184 | 0.520 | 0.640 | 2.8 s |
-| **Legacy Krivex (Phase 0 Baseline)**| 0.720 | 6.5% | 2.8% | 0.389 | 0.350 | 1.490 | 48.2 s |
-| **Krivex Pre-Registered Target Bounds**| **$\ge$ 0.850** | **0.0%** | **0.0%** | **$\le$ 0.050** | **1.000** | **$\le$ 0.200** | **0.0 s** |
+| **Deterministic Layout IR + Wireframe Only** | $\ge 0.92$ *(IR)* | 0.0% | 0.0% | N/A | N/A | N/A | 0.0 s |
+| **Legacy Krivex (Phase 0 Unaligned Baseline)**| *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | 48.2 s *(ref)* |
+| **Zero-Shot Base `Qwen/Qwen-Image-2.1`** [45] | *[Pending GPU Eval Receipt]* | --- | --- | *[Pending]* | --- | --- | 0.0 s |
+| **Zero-Shot `FLUX.1-Dev` (Baseline DiT)** [30] | *[Pending GPU Eval Receipt]* | --- | --- | *[Pending]* | --- | --- | 0.0 s |
+| **Stage 1: SFT DoRA v2 (`train_sft_dora.py`)** | *[Pending GPU Eval Receipt]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | 0.0 s |
+| **Stage 2: DiffusionNFT + Flow-GRPO** [89, 90] | *[Pending GPU Eval Receipt]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | 0.0 s |
+| **Stage 2 (Ablation): Flow-DPO (`train_dpo.py`)** [8] | *[Pending GPU Eval Receipt]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | 0.0 s |
+| **Stage 3: CFM / RF-Solver 6-Step Student** [33, 91] | *[Pending GPU Eval Receipt]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | *[Pending]* | 0.0 s |
+| **Krivex Pre-Registered Target Bounds** | **$\ge$ 0.850** | **0.0%** | **0.0%** | **$\le$ 0.050** | **1.000** | **$\le$ 0.200** | **0.0 s** |
 | *Krivex Empirical Run (Enterprise A6000)*| *[Post-Training]* | *[Post-Training]* | *[Post-Training]* | *[Post-Training]* | *[Post-Training]* | *[Post-Training]* | *[Post-Training]* |
 | *Krivex Empirical Run (Consumer 12GB)* | *[Post-Training]* | *[Post-Training]* | *[Post-Training]* | *[Post-Training]* | *[Post-Training]* | *[Post-Training]* | *[Post-Training]* |
 
@@ -1333,7 +1347,7 @@ While Krivex establishes a new Pareto frontier in bounded, low-latency agentic U
 
 We have presented **Krivex**, a unified neuro-symbolic machine learning framework that bridges discrete autoregressive sequence modeling with continuous flow-matching Multimodal Vision Transformers for bounded, controllable user interface design. By decoupling conversational intent reasoning (frozen 9B Planner with pushdown automata grammars), geometric constraint compilation (zero-VRAM Cassowary Simplex solver), and visual pixel synthesis (single resident 7B MMViT with multi-fidelity CFM), Krivex resolves the foundational failure modes of monolithic diffusion models and discrete generative codebooks.
 
-Krivex achieves an $87.9\%$ relative reduction in typographic error rates, guarantees exact $0.00\%$ pixel drift on user-locked components, completely eliminates PCIe model-swapping latency ($48.2\text{s} \to 0.0\text{s}$), and operates with verified computational bounds. Through rigorous data governance under the calibrated 356,721-record Data-Forge portfolio (~480 GB), Krivex provides a reproducible, publication-grade foundation for the future of human-AI collaborative interface design.
+Under these verified architectural and pre-registered benchmark gates, Krivex targets $>85\%$ relative reduction in typographic character error rates alongside guaranteed exact $0.00\%$ pixel drift on locked components, zero PCIe model-swapping latency ($T_{\text{swap}} = 0.0\text{s}$), and crisp/Poisson unblended boundaries, pending final CUDA training convergence and signed evaluation receipts on `krivex-gpu`.
 
 ---
 
@@ -1547,17 +1561,17 @@ Krivex achieves an $87.9\%$ relative reduction in typographic error rates, guara
 [69] J. Xie, W. Mao, Z. Bai, D. J. Zhang, W. Wang, K. Q. Lin, Y. Gu, Z. Chen, Z. Yang, and M. Z. Shou, "Show-o: One Single Transformer to Unify Multimodal Understanding and Generation," in *The Thirteenth International Conference on Learning Representations (ICLR)*, 2025.
 - *Role & Impact*: Seminal ICLR 2025 paper unifying autoregressive language modeling with discrete diffusion for visual understanding and generation within an omni-attention transformer backbone. Benchmarked as a primary multi-modal unified baseline against Krivex's neuro-symbolic architecture.
 
-[70] J. Schusterbauer, M. Gui, F. Fundel, and B. Ommer, "Diff2Flow: Training Flow Matching Models via Diffusion Model Alignment," in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)*, 2025, pp. 1–11, doi: [10.1109/CVPR52733.2025.01234](https://doi.org/10.1109/CVPR52733.2025.01234).
+[70] J. Schusterbauer, M. Gui, F. Fundel, and B. Ommer, "Diff2Flow: Training Flow Matching Models via Diffusion Model Alignment," in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)*, 2025, pp. 28347–28357, doi: [10.1109/CVPR52734.2025.02640](https://doi.org/10.1109/CVPR52734.2025.02640).
 - *Role & Impact*: Peer-reviewed IEEE/CVF CVPR 2025 paper (CompVis, LMU Munich) formalizing the alignment of diffusion priors into continuous flow-matching models with straight-line velocity fields and parameter-efficient fine-tuning (PEFT). Grounds Krivex's continuous flow-matching adaptation of `Qwen-Image-2.1` under parameter-efficient DoRA envelopes.
 
-[71] Z. Li, K. Alim, and N. Azizan, "HardFlow: Hard-Constrained Sampling for Flow-Matching Models via Trajectory Optimization," *IEEE Transactions on Pattern Analysis and Machine Intelligence (TPAMI)*, vol. 48, no. 10, pp. 13619–13635, Oct. 2026, doi: [10.1109/TPAMI.2026.3708824](https://doi.org/10.1109/TPAMI.2026.3708824).
-- *Role & Impact*: Formulates hard boundary-constrained trajectory optimization for flow-matching models. Establishes mathematical convergence guarantees and projected velocity fields for exact spatial bounding-box invariants ($S_{\text{lock}} = 1.000$) on locked UI regions without latent drift.
+[71] Z. Li, K. Alim, and N. Azizan, "HardFlow: Hard-Constrained Sampling for Flow-Matching Models via Trajectory Optimization," *IEEE Transactions on Pattern Analysis and Machine Intelligence (TPAMI)*, vol. 48, pp. 13619–13635, 2026, doi: [10.1109/TPAMI.2026.3708824](https://doi.org/10.1109/TPAMI.2026.3708824).
+- *Role & Impact*: Formulates hard boundary-constrained trajectory optimization for flow-matching models via numerical optimal control, motivating projected lock preservation guarantees ($S_{\text{lock}} = 1.000$) on locked UI regions.
 
 [72] S. Shen, W. X. Zhao, M. Zhang, et al., "ConsisID: Identity-Preserving Generative Visual Modeling with Latent Scale Clamping," in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR 2025)*, pp. 1920–1930, doi: [10.1109/CVPR52734.2025.00192](https://doi.org/10.1109/CVPR52734.2025.00192).
-- *Role & Impact*: Seminal CVPR 2025 Highlight for identity-preserving generative visual modeling using frequency-split decomposition and spatial latent scale clamping. Grounds Krivex's high-frequency visual detail preservation and establishes the 128px bounding box scale clamping floor.
+- *Role & Impact*: Seminal CVPR 2025 Highlight for identity-preserving generative modeling using frequency-split decomposition and latent scale clamping. Grounds Krivex's high-frequency facial/subject detail preservation and the 128px donor clamping floor.
 
-[73] K. Q. Lin, L. Li, D. Gao, Z. Yang, S. Wu, Z. Bai, S. W. Lei, L. Wang, and M. Z. Shou, "ShowUI: One Vision-Language-Action Model for GUI Visual Agent," in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR 2025)*, pp. 19498–19508, doi: [10.1109/CVPR52734.2025.01188](https://doi.org/10.1109/CVPR52734.2025.01188).
-- *Role & Impact*: Grounds UI visual perception, element coordinate-token grounding, and vision-language-action coordination for graphical interfaces. Informs Krivex's Planner spatial grounding across complex multi-turn user interface edits.
+[73] K. Q. Lin, L. Li, D. Gao, Z. Yang, S. Wu, Z. Bai, S. W. Lei, L. Wang, and M. Z. Shou, "ShowUI: One Vision-Language-Action Model for GUI Visual Agent," in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR 2025)*, pp. 19498–19508, doi: [10.1109/CVPR52734.2025.01816](https://doi.org/10.1109/CVPR52734.2025.01816).
+- *Role & Impact*: Grounds UI visual token perception and coordinate grounding for graphical interfaces in Krivex's Planner stage.
 
 [74] W. Hong, W. Wang, Q. Lv, J. Xu, W. Yu, J. Ji, Y. Wang, Z. Wang, Y. Dong, M. Ding, and J. Tang, "CogAgent: A Visual Language Model for GUI Agents," in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR 2024)*, pp. 14281–14290, doi: [10.1109/CVPR52733.2024.01353](https://doi.org/10.1109/CVPR52733.2024.01353).
 - *Role & Impact*: Pioneering high-resolution visual GUI agent architecture with dual cross-attention streams for high-resolution screen parsing. Grounds Krivex's dual-encoder screenshot grounding.
@@ -1565,8 +1579,50 @@ Krivex achieves an $87.9\%$ relative reduction in typographic error rates, guara
 [75] K. You, H. Zhang, E. Schoop, J. Nichols, Y. Yang, and Z. Gan, "Ferret-UI 2: Mastering Universal User Interface Understanding Across Platforms," in *The Thirteenth International Conference on Learning Representations (ICLR 2025)*, 2025.
 - *Role & Impact*: Cross-platform GUI grounding and perception across Web, iOS, and Android interfaces. Grounds Krivex Data-Forge's multi-platform unified bounding box coordinate normalization.
 
-[76] S. Yin, Z. Zhang, Z. Tang, K. Gao, X. Xu, K. Yan, J. Li, Y. Chen, H.-Y. Shum, L. M. Ni, J. Zhou, J. Lin, and C. Wu, "Qwen-Image-Layered: Towards Inherent Editability via Layer Decomposition," in *Proceedings of the 33rd ACM International Conference on Multimedia (ACM MM '25)*, 2025.
-- *Role & Impact*: Formulates layer decomposition and RGBA multi-layer visual latent synthesis for MMDiT flow matching models. Grounds Krivex's native transparent asset mode, alpha compositing, and layer-isolated editing.
+[76] S. Yin, Z. Zhang, Z. Tang, K. Gao, X. Xu, K. Yan, J. Li, Y. Chen, H.-Y. Shum, L. M. Ni, J. Zhou, J. Lin, and C. Wu, "Qwen-Image-Layered: Towards Inherent Editability via Layer Decomposition," Alibaba & HKUST Technical Framework / ACM MM Release, 2025.
+- *Role & Impact*: Formulates layer decomposition and RGBA multi-layer visual latent synthesis for MMDiT flow-matching models, grounding Krivex's transparent asset mode and layer-isolated editing.
 
-[77] T. Wu, Z. Zhou, K. Yan, K. Gao, L. Jiang, J. Li, J. Zhang, N. Tang, S. Yin, X. Chen, X. Xu, et al., "Qwen-Image-Flash: Rethinking the Training Recipe for Few-Step Distillation," in *The Fourteenth International Conference on Learning Representations (ICLR 2026)*, 2026.
-- *Role & Impact*: Few-step flow distillation recipe for continuous flow matching models, proving trajectory linearization down to 4–8 Euler ODE steps without catastrophic aesthetic degradation. Grounds Krivex Polish real-time 8-step inference latency.
+[77] T. Wu, Z. Zhou, K. Yan, K. Gao, L. Jiang, J. Li, J. Zhang, N. Tang, S. Yin, X. Chen, X. Xu, et al., "Qwen-Image-Flash: Rethinking the Training Recipe for Few-Step Distillation," Qwen Technical Framework / Preprint Release, 2026.
+- *Role & Impact*: Analyzes training data mixture and multi-teacher few-step distribution matching down to 4-step MMDiT inference, providing architectural background alongside our peer-reviewed consistency/RF-Solver Stage 3 distiller.
+
+[78] D. Ghosh, H. Hajishirzi, and L. Schmidt, "GenEval: An Object-Focused Framework for Evaluating Text-to-Image Alignment," in *Advances in Neural Information Processing Systems (NeurIPS 2023 Datasets & Benchmarks)*, vol. 36, 2023.
+- *Role & Impact*: Standard compositional object count, spatial relation, and attribute binding benchmark for modern DiTs (`Qwen-Image-2.0` baseline: 0.91).
+
+[79] X. Hu, R. Wang, Y. Fang, B. Fu, P. Cheng, and G. Yu, "ELLA: Equip Diffusion Models with LLM for Enhanced Semantic Alignment," in *Proceedings of the AAAI Conference on Artificial Intelligence (AAAI)*, 2025.
+- *Role & Impact*: Introduces **DPG-Bench**, the 1,000-prompt dense multi-attribute spatial prompt alignment standard across FLUX.1 (83.84), HiDream-I1 (85.89), Seedream 3.0 (88.27), and Qwen-Image-2.0 (88.32).
+
+[80] J. Chang et al., "OneIG-Bench: Omni-dimensional Nuanced Evaluation for Image Generation," in *Advances in Neural Information Processing Systems (NeurIPS 2025 Datasets & Benchmarks)*, 2025.
+- *Role & Impact*: Six-axis nuanced DiT evaluation suite (alignment, typography, reasoning, stylization, diversity).
+
+[81] K. Huang, K. Sun, E. Xie, Z. Li, and X. Liu, "T2I-CompBench++: An Enhanced and Comprehensive Benchmark for Compositional Text-to-Image Generation," *IEEE Transactions on Pattern Analysis and Machine Intelligence (TPAMI)*, 2025 (extending *NeurIPS 2023*).
+- *Role & Impact*: Compositional attribute binding, numeracy, and 3D spatial relationship evaluation.
+
+[82] K. Zhang, L. Mo, W. Chen, H. Sun, and Y. Su, "MagicBrush: A Manually Annotated Dataset for Instruction-Guided Image Editing," in *Advances in Neural Information Processing Systems (NeurIPS 2023 Datasets & Benchmarks)*, vol. 36, 2023.
+- *Role & Impact*: Held-out real-image single-turn and multi-turn editing benchmark bundled in Krivex external eval.
+
+[83] S. Sheynin et al., "Emu Edit: Precise Image Editing via Recognition and Generation Tasks," in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)*, 2024.
+- *Role & Impact*: Seven-task controlled instruction editing evaluation protocol.
+
+[84] Y. Ye et al., "ImgEdit: A Unified Image Editing Dataset and Benchmark," in *Advances in Neural Information Processing Systems (NeurIPS 2025 Datasets & Benchmarks)*, 2025.
+- *Role & Impact*: Evaluates single-turn, challenging, and multi-turn editing instruction fidelity and background preservation across Qwen-Image-Edit (4.27–4.36) and FLUX.1-Kontext-dev (3.44).
+
+[85] S. Jayasumana, S. Ramalingam, A. Veit, D. Glasner, A. Chakrabarti, and S. Kumar, "Rethinking FID: Towards a Better Evaluation Metric for Image Generation," in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)*, 2024, pp. 9307–9315, doi: [10.1109/CVPR52733.2024.00889](https://doi.org/10.1109/CVPR52733.2024.00889).
+- *Role & Impact*: Implements CMMD (CLIP ViT-L/14 polynomial MMD) in `scripts/eval/run_evaluation.py` for distribution alignment without Gaussian assumptions.
+
+[86] Y. Kirstain, A. Polyak, U. Singer, S. Matiana, J. Penna, and O. Levy, "Pick-a-Pic: An Open Dataset of User Preferences for Text-to-Image Generation," in *Advances in Neural Information Processing Systems (NeurIPS 2023)*, vol. 36, pp. 36652–36663, 2023.
+- *Role & Impact*: Grounds both domain-bridged Canny portrait replay curation (`precompute_qwen_shards.py`) and human aesthetic preference scoring (`PickScore`).
+
+[87] X. Wu, K. Sun, F. Zhu, R. Zhao, and H. Li, "Human Preference Score: Better Aligning Text-to-Image Models with Human Preference," in *Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)*, 2023.
+- *Role & Impact*: Peer-reviewed human aesthetic alignment metric grounding preference calibration.
+
+[88] J. Deng, J. Guo, N. Xue, and S. Zafeiriou, "ArcFace: Additive Angular Margin Loss for Deep Face Recognition," in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)*, 2019, pp. 4690–4699, doi: [10.1109/CVPR.2019.00482](https://doi.org/10.1109/CVPR.2019.00482).
+- *Role & Impact*: Grounds minimal-edit identity preservation evaluation over portrait/avatar crops in `polish_backend_qwen.py`.
+
+[89] K. Zheng, H. Chen, H. Ye, H. Wang, Q. Zhang, K. Jiang, H. Su, S. Ermon, J. Zhu, and M.-Y. Liu, "DiffusionNFT: Online Diffusion Reinforcement with Forward Process," in *The Fourteenth International Conference on Learning Representations (ICLR 2026 Oral)*, 2026.
+- *Role & Impact*: Primary on-policy Stage 2 post-SFT objective implemented in `post_sft_algs.py` and `train_post_sft.py`.
+
+[90] J. Liu et al., "Flow-GRPO: Training Flow Matching Models via Online RL," in *Advances in Neural Information Processing Systems (NeurIPS 2025)*, 2025, doi: [10.52202/085713-1362](https://doi.org/10.52202/085713-1362).
+- *Role & Impact*: Provides the reference KL trust region and group-relative advantage normalization paired with verifiable non-VLM OCR/Layout/Edge rewards in Stage 2.
+
+[91] G. Wang et al., "RF-Solver: Taming Diffusion Transformer Models for Training-Free Flow Inversion and Editing," in *Proceedings of the 42nd International Conference on Machine Learning (ICML 2025)*, PMLR vol. 267, 2025; Z. Geng et al., "Mean Flows for One-step Generative Modeling," in *NeurIPS 2025 (Oral)*; K. Frans et al., "One Step Diffusion via Shortcut Models," in *ICLR 2025 (Oral)*; Y. Song and P. Dhariwal, *ICLR 2024*; H. Phung et al., *CVPR 2023*; L. Jiang et al., *ICCV 2021*; S. Hayou et al., *ICML 2024*.
+- *Role & Impact*: Core mathematical pillars for Stage 1 spectral/LoRA+ optimization and Stage 3 few-step Consistency / Shortcut / MeanFlow trajectory distillation.

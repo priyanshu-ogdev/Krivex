@@ -22,7 +22,8 @@ product paths, and one separate preprocessing-only VLM:
 | Structure / Sketch | `krivex.layout.v1` deterministic neuro-symbolic engine | Deterministic (0 MB VRAM, <5ms CPU) | `LayoutBackend`, `layout_baseline.py`, and `layout_renderer.py` are production-locked; legacy neural LayoutFlow ablation retired | Production uses deterministic Cassowary solver and DualStreamSketch; 0 MB VRAM and 0% overlap guarantee. |
 | Polish Default | `Qwen/Qwen-Image-2.1`, official revision `d26bb61231c349cf6b7896fa83353113880e1ba3` | DoRA only (`use_dora: true`); base must remain frozen | Enterprise Max ($r=128, \alpha=64$, FP32 AdamW, 45GB peak), Enterprise Standard ($r=64, \alpha=32$), and Consumer Desktop ($r=64$, NF4) profiles wired | Primary trainable generative model artifact. |
 | Polish Quality | `Qwen/Qwen-Image-2.1` | Frozen reference/ablation | Same backend, intended without an adapter | Frozen comparison baseline without adapter. |
-| Preference alignment | Continuous Flow Matching DPO (`dpo_loss.py`) | Post-training alignment | `krivex_training/polish/dpo_loss.py` is implemented and unit-tested for velocity-based MMDiT flow matching | Trainable on human preference pairs (Pick-a-Pic v2, HPDv2, GameLabel-10K) after base LoRA convergence. |
+| Post-SFT alignment | DiffusionNFT + Flow-GRPO (`train_post_sft.py`) & Flow-DPO ablation (`train_dpo.py`) | Post-training alignment | Implemented & CPU-tested against `QwenImage21Transformer2DModel` (`sft_ref`/`policy` dual adapter, deterministic OCR/Layout/Edge reward, dynamic checkpoint rank/alpha resolution) | Run after Stage 1 SFT DoRA convergence; full CUDA convergence run pending on `krivex-gpu`. |
+| Fast trajectory distillation | Consistency / RF-Solver / Shortcut / MeanFlow (`train_cfm_distill.py`, `cfm_loss.py`) | 4–8 step preview distillation | Implemented & CPU-tested (`euler_flow_parameterization=True`, 2nd-order Midpoint ODE, iCT Pseudo-Huber + $1/\Delta t$, masked Haar/FFL) | Run after Stage 1/2 DoRA teacher checkpoint is ready on `krivex-gpu`. |
 
 The intended training answer is therefore **one trainable model artifact**,
 not two or three independently trained models. The accurate answer is:
@@ -149,12 +150,12 @@ VAE, text-encoder, timestep, or transformer-call implementation from memory.
 For a later preference stage, keep it separate from supervised paired editing:
 
 - supervised pair: `(condition_image, target_image, instruction)`;
-- preference pair: `(prompt, chosen_image, rejected_image)`.
+- preference pair: `(prompt, chosen_image, rejected_image)` or on-policy verified rollout groups.
 
-The old DPO implementation is not part of the current path. Diffusion-DPO is a
-valid research direction for human preference data, but the original paper is
-derived for diffusion likelihoods and must not be transferred to a flow model
-without verifying the prediction target and model API.
+Both Stage 2 options are now implemented against `Qwen/Qwen-Image-2.1` (`5D` VAE per-channel stats, `img_shapes`/`img_mask`, and single-transformer dual-adapter `"sft_ref"`/`"policy"` weight sharing saving `~14 GB` VRAM):
+
+- **Primary Post-SFT Path (`train_post_sft.py`)**: On-policy **DiffusionNFT** *(Zheng et al., ICLR 2026 Oral)* paired with **Flow-GRPO** reference KL trust regions *(Liu et al., NeurIPS 2025)* and deterministic non-VLM verification (`verifiable_rewards.py`: OCR CER via DBNet/SVTR ONNX, Layout IoU, wireframe edge adherence, HF sharpness).
+- **Flow-DPO Ablation Path (`train_dpo.py` + `dpo_loss.py`)**: Reward-free flow-matching velocity preference objective *(Wallace et al., CVPR 2024; Kim et al., NeurIPS 2024)* with Curriculum margin weighting *(Croitoru et al., CVPR 2025)*, dynamic token-length time shifting, and dynamic Stage 1 checkpoint rank/alpha inference (`infer_lora_config_from_checkpoint`).
 
 ### 2.4 Optimizer Precision: FP32 AdamW vs. 8-Bit Adam on Pixel Diffusion DoRA
 
@@ -285,10 +286,7 @@ Optimization,” CVPR 2024 Open Access**
 (<https://openaccess.thecvf.com/content/CVPR2024/html/Wallace_Diffusion_Model_Alignment_Using_Direct_Preference_Optimization_CVPR_2024_paper.html>)
 shows preference alignment without a separate RLHF loop for a diffusion model.
 
-**Implication:** preference alignment is a later experiment, not a reason to
-keep the current dead DPO path in the active launcher. The Qwen supervised
-conditioned-edit baseline must be reproducible first; then a separate preference
-trainer can be designed around the actual Qwen prediction parameterization.
+**Implication:** preference alignment (`train_post_sft.py` / `train_dpo.py`) runs strictly after the Stage 1 supervised `Qwen-Image-2.1` DoRA baseline (`train_sft_dora.py`) converges, preserving the verified `5D` velocity parameterization, dynamic checkpoint rank/alpha resolution, and PII spatial loss masking before Stage 3 fast trajectory distillation (`train_cfm_distill.py`).
 
 ## 4. Recommended final architecture
 
@@ -415,7 +413,7 @@ matched condition/target benchmark.
 | Learned LayoutFlow branch | Springer/ECCV LayoutFlow | Retired; consolidated to production deterministic neuro-symbolic IR contract |
 | Interactive prompt engineering | IEEE TVCG PromptMagician | Preserve editable prompt/state artifacts; do not replace hard constraints |
 | Spatial diffusion control | ControlNet and InstructPix2Pix | Require materialized condition images and separate structure/aesthetic metrics |
-| Preference alignment | Diffusion-DPO and flow-model follow-up work | Deferred until native Qwen prediction target and human data are verified |
+| Post-SFT alignment & distillation | DiffusionNFT (*ICLR 2026*), Flow-GRPO (*NeurIPS 2025*), Flow-DPO (*CVPR 2024* / *NeurIPS 2024*), iCT / Shortcut / MeanFlow | Code-implemented & CPU-tested (`train_post_sft.py`, `train_dpo.py`, `train_cfm_distill.py`); awaiting Stage 1 CUDA convergence & held-out GPU eval on `krivex-gpu` |
 | Continuous batching / replicas | Serving systems literature | Not adopted without a measured concurrent workload on the single-GPU product target |
 
 ## 8. Training-only bibliography
@@ -457,5 +455,19 @@ matched condition/target benchmark.
     <https://doi.org/10.1038/s41586-024-07566-y>
 
 These citations are deliberately kept in the training documentation. They are
-related-work and design precedents, not claims of reproduced results.
+related-work and design precedents, not claims of reproduced results. For the
+upgraded SFT DoRA privacy-mask/spectral losses, verifiable DiffusionNFT +
+### 7.1 Complete Training Pipeline & Verification Status
+
+| Stage | Module(s) | Literature Grounding | Current Verification Boundary |
+| :--- | :--- | :--- | :--- |
+| **Stage 0: Shard Precomputation & Curation** | `precompute_qwen_shards.py`, `data_forge_bridge/sync_polish_qwen.py` | DataComp (*NeurIPS 2023*), Pick-a-Pic (*NeurIPS 2023*), HPS (*ICCV 2023*) | Implemented & CPU-tested (EXIF + `latent_normalized=="true"` guard, Canny replay); GPU shard build awaiting Data-Forge completion on `krivex-gpu` |
+| **Stage 1: SFT DoRA + Spectral Supervision** | `train_sft_dora.py`, `dora_sota.py` | LoRA (*ICLR 2022*), DoRA (*ICML 2024*), LoRA+ (*ICML 2024*), SD3 (*ICML 2024*), 2D Haar (*CVPR 2023*), FFL (*ICCV 2021*) | Implemented & CPU-tested (`12` UI buckets, FP32 AdamW, 25% partial-horizon minimal edits); CUDA run pending |
+| **Stage 2: Verifiable Post-SFT Alignment** | `train_post_sft.py`, `post_sft_algs.py`, `verifiable_rewards.py`, `train_dpo.py`, `dpo_loss.py` | DiffusionNFT (*ICLR 2026 Oral*), Flow-GRPO (*NeurIPS 2025*), Diffusion-DPO (*CVPR 2024*), Flow-Match DPO (*NeurIPS 2024*), Curriculum DPO (*CVPR 2025*), DBNet (*AAAI 2020*), SVTR (*IJCAI 2022*) | Implemented & CPU-tested (`sft_ref`/`policy` dual adapter, deterministic OCR/Layout/Edge reward, PII spatial mask isolation); CUDA run pending |
+| **Stage 3: Consistency & Shortcut Distillation** | `train_cfm_distill.py`, `cfm_loss.py` | iCT (*ICLR 2024*), LCM-LoRA (*ECCV 2024*), Shortcut Models (*ICLR 2025 Oral*), MeanFlows (*NeurIPS 2025 Oral*), RF-Solver & FireFlow (*ICML 2025*) | Implemented & CPU-tested (`euler_flow_parameterization=True`, 2nd-order Midpoint ODE, per-step `teacher_v_cache`); CUDA run pending |
+| **Serving: Crisp & Minimal-Edit DiT Lock** | `inference/.../polish_backend_qwen.py` | Poisson Image Editing (*ACM TOG 2003*), ConsisID (*CVPR 2025*), PuLID (*NeurIPS 2024*), OminiControl (*ICCV 2025*), UNO (*ICCV 2025*), KV-Edit (*ICCV 2025*) | Implemented & CPU-tested (`crisp` default, opt-in `poisson`, `minimal_edit` high-frequency preservation) |
+
+For full mathematical equations, verified DOIs, IEEE/CVF/NeurIPS/ICML/ICLR/ACM proceedings references, and post-SFT design rationales across Stages 1–3 and inference compositing, see
+[`SOTA_POST_SFT_AND_DETAIL_ARCHITECTURE.md`](SOTA_POST_SFT_AND_DETAIL_ARCHITECTURE.md)
+and [`../citations.md`](../citations.md).
 

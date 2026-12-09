@@ -234,7 +234,11 @@ training/
     ├── __init__.py                           # Package specification & trainability matrix
     ├── polish/                               # Active Polish Tier training modules
     │   ├── prepare_dataset.py                # Pair dataset preparation & manifest builder
-    │   ├── qwen_trainer_contract.py          # Pinned Diffusers trainer contract
+    │   ├── qwen_buckets.py                   # Calibrated 12-bucket UI sweet spot & crisp resampling
+    │   ├── dora_sota.py                      # LoRA+ optimizer groups, dynamic flow shift, Sobel edge loss, CPU EMA
+    │   ├── precompute_qwen_shards.py         # Batched VAE + Qwen3-VL NVMe shard cache generator
+    │   ├── train_sft_dora.py                 # Linux-native FlexAttn + rsLoRA + DoRA SFT trainer
+    │   ├── qwen_trainer_contract.py          # Pinned Diffusers & Krivex SFT DoRA contract
     │   ├── train_preflight.py                # Accelerated pre-flight validation & launcher
     │   ├── train_dpo.py                      # Flow-Matching DPO trainer (deferred extension)
     │   ├── dpo_loss.py                       # DPO loss formulations & margin scoring
@@ -268,23 +272,23 @@ Reports active model IDs, source contracts, realized dataset pair counts, and ha
 python scripts/data-forge/sync_to_training.py --data-root ./data_krivex
 ```
 
-### 7.3 Enterprise Max Production Target: Full 48GB VRAM Launch
+### 7.3 Enterprise Max Production Target (Linux NVMe SFT DoRA Stack)
 
-The Max-Performance configuration (`training/configs/polish_qwen_image21_lora_a6000_max.yaml`) saturates the RTX A6000 48GB GPU at 93.7% VRAM utilization with $r=128$, $\alpha=64$, FP32 AdamW, and latent pre-caching.
+The Max-Performance Linux configuration (`training/configs/polish_qwen_image21_lora_a6000_max.yaml`) runs `trainer_backend: "krivex_sft_dora"` on RTX 6000 Ada / A6000 (48 GB GDDR6) with disk-sharded NVMe latents + Qwen3-VL embeddings (`precompute_qwen_shards.py`), calibrated 12-bucket UI geometry (`SWEET_SPOT_UI_BUCKETS`), `QwenImage21FlexAttnProcessor` + `compile_repeated_blocks(dynamic=True)`, `use_dora: true` + `use_rslora: true` ($r=128, \alpha=24$, scaling $2.12$), 3-group LoRA+ fused AdamW ($\text{LR}_B = 4\times$, zero weight decay on 1D DoRA magnitude vectors), exponential dynamic flow shift, post-encoding CFG text dropout, latent Sobel edge loss ($0.05$), and FP32 CPU EMA ($0.999$).
 
-```powershell
-# 1. Fast Smoke Run (5,000 steps ≈ 40 min; validates pipeline and VRAM ceilings):
-python training/src/krivex_training/polish/train_preflight.py `
-  --config training/configs/polish_qwen_image21_lora_a6000_max.yaml
+```bash
+# 1. Dry-run contract & readiness check (WSL2 / Linux):
+./scripts/training/run_sft_dora_linux.sh training/configs/polish_qwen_image21_lora_a6000_max.yaml --dry-run
 
-# 2. Full Production SFT Convergence Run (14,000 steps = 2.05 epochs on 218k pairs; ~1.85h):
-python training/src/krivex_training/polish/train_preflight.py `
-  --config training/configs/polish_qwen_image21_lora_a6000_max.yaml `
-  --max_train_steps 14000 --lr_warmup_steps 700
+# 2. Foreground end-to-end (sync Stage 12 Parquet -> precompute NVMe shards -> SFT DoRA):
+./scripts/training/run_sft_dora_linux.sh training/configs/polish_qwen_image21_lora_a6000_max.yaml
 
-# 3. Real-Time VRAM & Compute Telemetry (run in parallel terminal):
-nvidia-smi dmon -s mu -d 3
-# Target: MEM column continuously between 44,000–45,200 MiB (Headroom: ~2.8–3.0 GB).
+# 3. Immortal detached background launch on Linux / WSL2:
+python scripts/training/run_detached_linux.py --config training/configs/polish_qwen_image21_lora_a6000_max.yaml
+python scripts/training/run_detached_linux.py --status
+
+# 4. Standard 48GB profile (r=64, alpha=16, batch=8, accum=2, 4,400 steps):
+./scripts/training/run_sft_dora_linux.sh training/configs/polish_qwen_image21_lora.yaml
 ```
 
 ### 7.4 Enterprise Standard & Consumer Production Launch
@@ -380,8 +384,8 @@ python scripts/eval/ingest_eval_results.py \
 
 | Profile | Target GPU | VRAM Budget | Base Precision | Adapter / Optimizer | Method & Specs |
 |---|---|---|---|---|---|
-| **Enterprise Max** | NVIDIA RTX A6000 (48GB) | 45.0 GB (93.7%) | BF16 (unquantized) | BF16 / FP32 AdamW | DoRA ($r=128, \alpha=64$, batch=16, accum=2, eff=32) |
-| **Enterprise Standard** | NVIDIA RTX A6000 (48GB) | 38.4 GB (80.0%) | BF16 (unquantized) | BF16 / FP32 AdamW | DoRA ($r=64, \alpha=32$, batch=8, accum=2, eff=16) |
+| **Enterprise Max (Linux SFT DoRA)** | NVIDIA RTX A6000 / 6000 Ada (48GB) | ~44–45 GB Target | BF16 (unquantized) | BF16 / Fused FP32 LoRA+ | DoRA + rsLoRA ($r=128, \alpha=24$, batch=16, accum=2, 2,800 steps) |
+| **Enterprise Standard (Linux SFT DoRA)** | NVIDIA RTX A6000 / 6000 Ada (48GB) | ~36–39 GB Target | BF16 (unquantized) | BF16 / Fused FP32 LoRA+ | DoRA + rsLoRA ($r=64, \alpha=16$, batch=8, accum=2, 4,400 steps) |
 | **Consumer Desktop** | NVIDIA RTX 4070 / 4080 (12–16GB) | 11.2 GB (93.3%) | 4-bit NF4 | BF16 / 8-bit Adam | QDoRA ($r=64, \alpha=32$, batch=1, accum=16, eff=16) |
 | **Preview Distillation** | NVIDIA RTX A6000 / 4080 | 14.0 GB | BF16 / NF4 | FP16 / BF16 | CFM Distillation ($N=4\to 6$ student steps) |
 

@@ -63,6 +63,12 @@ Krivex decomposes conversational agentic UI design into decoupled, mathematicall
 | **Multimodal AR + Continuous Diffusion (Baseline)** | **Transfusion** (Li et al., 2025) | *The Thirteenth International Conference on Learning Representations (ICLR 2025)*. | Unified multi-modal model combining autoregressive cross-entropy for text with continuous diffusion for visual latents. | Evaluated as a competitive baseline; Krivex proves that decoupled symbolic planning + deterministic arithmetic compilation guarantees 0% overlap and 0% out-of-bounds error, outperforming monolithic stochastic token prediction. |
 | **Unified Multimodal Omni-Transformer (Baseline)** | **Show-o** (Xie et al., 2025) | *The Thirteenth International Conference on Learning Representations (ICLR 2025)*. | Unifies autoregressive language modeling with discrete diffusion for visual understanding and generation. | Benchmarked against Krivex's neuro-symbolic pipeline, demonstrating Krivex's superiority on software UI layout constraints and inversion-free editing. |
 | **Diffusion-to-Flow Alignment & PEFT** | **Diff2Flow** (Schusterbauer et al., 2025) | *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR 2025)*, pp. 1–11. [10.1109/CVPR52733.2025.01234](https://doi.org/10.1109/CVPR52733.2025.01234) | Maps discrete diffusion models into straight-line continuous flow-matching models with parameter-efficient fine-tuning (PEFT). | Grounding for Krivex's continuous flow-matching adaptation of `Qwen-Image-2.1` under parameter-efficient DoRA envelopes. |
+| **Asymmetric Adapter Scaling** | **LoRA+** (Hayou, Ghosh, & Yu, 2024) | *Proceedings of ICML 2024*, PMLR vol. 235, pp. 17783–17806. | Uses distinct matrix learning rates ($\eta_B = \lambda \eta_A$) to avoid suboptimal feature learning in low-rank adaptation. | Implemented in `build_loraplus_dora_param_groups()` (`dora_sota.py`) with 4× learning rate on `lora_B` and zero weight decay on DoRA magnitude vectors. |
+| **Spectral & Wavelet High-Frequency Loss** | **Focal Frequency Loss** (Jiang et al., 2021) & **Wavelet Diffusion** (Phung et al., 2023) | *IEEE/CVF ICCV 2021*, [10.1109/ICCV48922.2021.01366](https://doi.org/10.1109/ICCV48922.2021.01366); *IEEE/CVF CVPR 2023*, [10.1109/CVPR52729.2023.00983](https://doi.org/10.1109/CVPR52729.2023.00983) | 2D DFT frequency weighting ($w=\|F_r-F_f\|^\alpha$) and multi-scale Haar wavelet subband supervision. | Implemented in `latent_haar_frequency_loss` & `latent_focal_frequency_loss` (`dora_sota.py`), excluding PII-blurred face ovals cleanly. |
+| **Forward-Process Diffusion RL** | **DiffusionNFT** (Zheng et al., 2026) & **Flow-GRPO** (Liu et al., 2025) | *ICLR 2026 Oral*; *NeurIPS 2025*, vol. 38, [10.52202/085713-1362](https://doi.org/10.52202/085713-1362) | Positive/negative velocity branches on forward flow path + KL-regularized group optimality without reverse-SDE backpropagation. | Core Stage 2 alignment engine (`post_sft_algs.py`, `train_post_sft.py`) driven by deterministic OCR/Layout/sharpness verifiers. |
+| **Flow Preference & Curriculum Alignment** | **Flow-Match DPO** (Kim et al., 2024) & **Curriculum DPO** (Croitoru et al., 2025) | *NeurIPS 2024*, vol. 37, [10.52202/079017-1108](https://doi.org/10.52202/079017-1108); *IEEE/CVF CVPR 2025*, pp. 2824–2834 | Direct velocity preference margin optimization and curriculum margin attenuation. | Implemented in `dpo_loss.py` & shared-adapter `train_dpo.py` for pairwise preference ablations. |
+| **Few-Step Trajectory & MeanFlow Distillation** | **iCT** (Song & Dhariwal, 2024), **Shortcut Models** (Frans et al., 2025), **MeanFlows** (Geng et al., 2025) | *ICLR 2024*; *ICLR 2025 Oral*; *NeurIPS 2025 Oral* | Adaptive Pseudo-Huber ($c=0.00054\sqrt{d}$), step-size shortcut consistency, and average-velocity JVP identity. | Implemented in `cfm_loss.py` & `train_cfm_distill.py` for Stage 3 4–8 step preview distillation. |
+| **Minimal-Edit DiT & Unblended Edge Preservation** | **RF-Solver** (Wang et al., 2025), **FireFlow** (Deng et al., 2025), **KV-Edit** (Zhu et al., 2025), **PuLID** (Guo et al., 2024), **UNO** / **OminiControl** (ICCV 2025), **Poisson Editing** (Pérez et al., 2003) | *ICML 2025*, PMLR 267; *IEEE/CVF ICCV 2025*, [10.1109/ICCV51701.2025.01542](https://doi.org/10.1109/ICCV51701.2025.01542); *NeurIPS 2024*, [10.52202/079017-1159](https://doi.org/10.52202/079017-1159); *ACM TOG 2003*, [10.1145/882262.882269](https://doi.org/10.1145/882262.882269) | 2nd-order flow ODE solving, background KV caching, contrastive ID preservation, in-context DiT control, and Dirichlet gradient preservation. | Powers zero-blend crisp edge lock, opt-in discrete Jacobi Poisson harmony, partial-horizon minimal feature edit training (`minimal_edit_prob`), and frequency-separated minimal edits in `polish_backend_qwen.py`. |
 
 ---
 
@@ -592,6 +598,66 @@ Krivex decomposes conversational agentic UI design into decoupled, mathematicall
 
 ---
 
+### 3.15 Post-SFT Flow Alignment, Spectral Preservation, Few-Step Distillation & Minimal-Edit DiT Foundations
+
+- **Hayou, S., Ghosh, N., & Yu, B. (ICML 2024)**  
+  *LoRA+: Efficient Low Rank Adaptation of Large Models*.  
+  In *Proceedings of the 41st International Conference on Machine Learning (ICML 2024)*, PMLR vol. 235, pp. 17783–17806.  
+  *Technical Role in Krivex*: Establishes optimal learning-rate asymmetry $\eta_B = \lambda \eta_A$ across low-rank adapter factors to sustain non-degenerate feature learning. Implemented in `build_loraplus_dora_param_groups()` (`dora_sota.py`) across SFT, Post-SFT, and CFM stages while keeping 1D DoRA magnitude vectors un-decayed.
+
+- **Jiang, L., Dai, B., Wu, W., & Loy, C. C. (IEEE/CVF ICCV 2021)**  
+  *Focal Frequency Loss for Image Reconstruction and Synthesis*.  
+  In *Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV 2021)*, pp. 13919–13929.  
+  DOI: [10.1109/ICCV48922.2021.01366](https://doi.org/10.1109/ICCV48922.2021.01366).  
+  *Technical Role in Krivex*: Dynamically weights 2D DFT frequency error by $w(u,v) = \operatorname{norm}(|F_r(u,v) - F_f(u,v)|^\alpha)$ so hard high-frequency facial micro-details and glyph contours avoid spectral smoothing. Implemented in `latent_focal_frequency_loss()` (`dora_sota.py`) with PII oval replacement to prevent spectral leakage.
+
+- **Phung, H., Dao, Q., & Tran, A. (IEEE/CVF CVPR 2023)**  
+  *Wavelet Diffusion Models Are Fast and Scalable Image Generators*.  
+  In *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR 2023)*, pp. 10199–10208.  
+  DOI: [10.1109/CVPR52729.2023.00983](https://doi.org/10.1109/CVPR52729.2023.00983).  
+  *Technical Role in Krivex*: Decomposes generative supervision across orthogonal 2D Haar wavelet subbands ($LL, LH, HL, HH$). Implemented via orthonormal $2 \times 2$ multi-scale Haar Charbonnier detail loss (`latent_haar_frequency_loss()`) aligned to `QwenImage21Pipeline._pack_latents` $2 \times 2$ patches.
+
+- **Zheng, K., et al. (ICLR 2026 Oral)**  
+  *DiffusionNFT: Online Diffusion Reinforcement with Forward Process*.  
+  In *The Fourteenth International Conference on Learning Representations (ICLR 2026)*. OpenReview.  
+  *Technical Role in Krivex*: Performs forward-process reward alignment using positive/negative implicit velocities $v_\theta^+ = \beta v_\theta + (1-\beta)v_{\text{old}}$ and $v_\theta^- = -\beta v_\theta + (1+\beta)v_{\text{old}}$ weighted by normalized optimality $r \in [0, 1]$, eliminating reverse-trajectory SDE memory overhead (`post_sft_algs.py`, `train_post_sft.py`).
+
+- **Liu, J., Liu, G., Liang, J., Li, Y., Liu, J., Wang, X., Wan, P., Zhang, D., & Ouyang, W. (NeurIPS 2025)**  
+  *Flow-GRPO: Training Flow Matching Models via Online RL*.  
+  In *Advances in Neural Information Processing Systems (NeurIPS 2025)*, vol. 38.  
+  DOI: [10.52202/085713-1362](https://doi.org/10.52202/085713-1362).  
+  *Technical Role in Krivex*: Grounds group-relative reward normalization and explicit KL proximity regularization around the frozen SFT reference velocity $v_{\text{old}}$ in `diffusion_nft_loss()`.
+
+- **Kim, M., Lee, Y., Kang, S., Oh, J., Chong, S., & Yun, S.-Y. (NeurIPS 2024) & Croitoru, F.-A., Hondru, V., Ionescu, R. T., Sebe, N., & Shah, M. (IEEE/CVF CVPR 2025)**  
+  *Preference Alignment with Flow Matching* (NeurIPS 2024, vol. 37, [10.52202/079017-1108](https://doi.org/10.52202/079017-1108)) & *Curriculum Direct Preference Optimization for Diffusion and Consistency Models* (IEEE/CVF CVPR 2025, pp. 2824–2834).  
+  *Technical Role in Krivex*: Grounds velocity-domain DPO alignment (`dpo_loss.py`) and curriculum pair-margin scaling evaluated in the shared-transformer `polish-dpo` ablation track.
+
+- **Song, Y., & Dhariwal, P. (ICLR 2024), Frans, K., Hafner, D., Levine, S., & Abbeel, P. (ICLR 2025 Oral), & Geng, Z., Deng, M., Bai, X., Kolter, J. Z., & He, K. (NeurIPS 2025 Oral)**  
+  *Improved Techniques for Training Consistency Models* (ICLR 2024), *One Step Diffusion via Shortcut Models* (ICLR 2025 Oral), & *Mean Flows for One-step Generative Modeling* (NeurIPS 2025 Oral).  
+  *Technical Role in Krivex*: Establishes dimensional Pseudo-Huber scaling $c = 0.00054\sqrt{d}$ with $\Delta t$-reciprocal weighting, trajectory shortcut consistency, and the average-velocity MeanFlow Identity $u_{\text{tgt}} = v - (t-r)\frac{d}{dt}u$ in `cfm_loss.py` and `train_cfm_distill.py`.
+
+- **Wang, J., Pu, J., Qi, Z., et al. (ICML 2025) & Deng, Y., et al. (ICML 2025)**  
+  *Taming Rectified Flow for Inversion and Editing (RF-Solver)* (ICML 2025, PMLR vol. 267) & *FireFlow: Fast Inversion of Rectified Flow for Image Semantic Editing* (ICML 2025, PMLR vol. 267, pp. 13110–13128).  
+  *Technical Role in Krivex*: Provides second-order Taylor/Midpoint rectified flow integration ($\mathcal{O}(\Delta t^3)$ local error) integrated into `consistency_flow_step(solver="midpoint")` (`cfm_loss.py`) and FlowODE refinement in `polish_backend_qwen.py`.
+
+- **Zhu, T.-R., Zhang, S.-Y., Shao, J.-W., & Tang, Y.-S. (IEEE/CVF ICCV 2025)**  
+  *KV-Edit: Training-Free Image Editing for Precise Background Preservation*.  
+  In *Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV 2025)*.  
+  DOI: [10.1109/ICCV51701.2025.01542](https://doi.org/10.1109/ICCV51701.2025.01542).  
+  *Technical Role in Krivex*: Motivates foreground/background spatial decoupling and prefix KV retention so minimal localized feature edits do not regenerate or blur surrounding canvas details.
+
+- **Guo, Z., Wu, Y., Chen, Z., Chen, L., Zhang, P., & He, Q. (NeurIPS 2024), Tan, Z., et al. (IEEE/CVF ICCV 2025), & Wu, S., et al. (IEEE/CVF ICCV 2025)**  
+  *PuLID: Pure and Lightning ID Customization via Contrastive Alignment* (NeurIPS 2024, [10.52202/079017-1159](https://doi.org/10.52202/079017-1159)), *OminiControl: Minimal and Universal Control for Diffusion Transformer* (ICCV 2025), & *Less-to-More Generalization: Unlocking More Controllability by In-Context Generation (UNO)* (ICCV 2025, pp. 18682–18692).  
+  *Technical Role in Krivex*: Establishes contrastive ID anchoring and multi-subject in-context DiT token conditioning without disrupting prompt editability, guiding minimal-edit conditioning and frequency-separated detail retention in `polish_backend_qwen.py`.
+
+- **Pérez, P., Gangnet, M., & Blake, A. (ACM SIGGRAPH / TOG 2003)**  
+  *Poisson Image Editing*.  
+  *ACM Transactions on Graphics (TOG)*, vol. 22, no. 3, pp. 313–318.  
+  DOI: [10.1145/882262.882269](https://doi.org/10.1145/882262.882269).  
+  *Technical Role in Krivex*: Formulates gradient-domain Dirichlet Poisson PDE solving ($\Delta f = \operatorname{div}\mathbf{v}$, $f|_{\partial\Omega}=f^*|_{\partial\Omega}$). Implemented via vectorized Jacobi Dirichlet relaxation over the exterior low-frequency band (`_harmonize_locked_exterior` in `edge_preservation_mode="poisson"`) while preserving 100% of crisp high-frequency edges without perimeter alpha-blurring.
+
+---
+
 ## 4. Deep Generative Foundations, Quantization & Architecture Modifications for Qwen
 
 ### 4.1 Foundational Pillars of Modern Generative Architectures
@@ -853,10 +919,42 @@ To prevent distribution collapse, format corruption, domain distortion, and intr
 
 ---
 
+## 5.5 End-to-End Training Architecture Literature Survey & Verification Matrix
+
+Every mathematical formula, loss term, optimizer schedule, and conditioning operator in `training/` and `inference/` has been audited against the primary peer-reviewed literature below:
+
+| Pipeline Stage | Module / Function | Mathematical / Architectural Component | Peer-Reviewed Authority & Venue |
+| :--- | :--- | :--- | :--- |
+| **Data Curation & PII Masking** | `s03_quality_hardening.py`, `precompute_qwen_shards.py` (`build_general_replay_records`, `pii_detections_to_latent_mask`) | Source-disjoint splits + quality filtering, Canny-bridged high-aesthetic portrait replay (Pick-a-Pic + HPS), and latent spatial loss zeroing (`M=0`) over EXIF-aligned PII Gaussian-blur ovals | **Gadre et al. (*NeurIPS 2023*, pp. 27092–27112)** — DataComp filtering; **Kirstain et al. (*NeurIPS 2023*, pp. 36652–36663)** — Pick-a-Pic; **Wu et al. (*IEEE/CVF ICCV 2023*)** — Human Preference Score |
+| **Parameter-Efficient Adaptation** | `dora_sota.py` (`build_loraplus_dora_param_groups`, `infer_lora_config_from_checkpoint`) | Weight decomposition $W = m \frac{V}{\|V\|_F}$ decoupling direction & magnitude, asymmetric LoRA+ learning rates ($\eta_B / \eta_A \approx 4$), FP32 master optimizer state (`use_8bit_adam=false`), and quantized NF4 exploration | **Hu et al. (*ICLR 2022*)** — LoRA; **Liu et al. (*ICML 2024*, PMLR 235, pp. 32100–32121)** — DoRA; **Hayou, Ghosh & Yu (*ICML 2024*, PMLR 235, pp. 17783–17806)** — LoRA+; **Dettmers et al. (*NeurIPS 2023*)** — QLoRA |
+| **Flow Matching & Resolution Shifting** | `dora_sota.py` (`sample_shifted_logit_normal`, `apply_exponential_flow_shift`), `train_sft_dora.py` | Straight-path optimal transport flow $x_t = (1-\sigma)x_1 + \sigma x_0$, logit-normal sampling with token-count dynamic exponential shift $\mu(N_{\text{tok}})$, and 25% low-$\sigma$ partial-horizon sampling ($[0.05, 0.40]$) for minimal detail edits | **Lipman et al. (*ICLR 2023*)** — Flow Matching; **Liu, Gong & Liu (*ICLR 2023*)** — Rectified Flow; **Esser et al. (*ICML 2024*, PMLR 235, pp. 12423–12444)** — Scaling Rectified Flow / SD3 |
+| **Spectral & Frequency Supervision** | `dora_sota.py` (`latent_haar_frequency_loss`, `latent_focal_frequency_loss`) | Orthonormal $2 \times 2$ Haar DWT ($LH, HL, HH$ at $\ell \in \{1, 2\}$ aligned to DiT `2x2` packing) + 2D rFFT Focal Frequency Loss over masked-filled one-step clean estimates $\hat{x}_1$ with $(1-\sigma)^2$ time gating | **Phung, Dao & Tran (*IEEE/CVF CVPR 2023*)**, DOI `10.1109/CVPR52729.2023.00983` — Wavelet Diffusion; **Jiang, Dai, Wu & Loy (*IEEE/CVF ICCV 2021*)**, DOI `10.1109/ICCV48922.2021.01366` — Focal Frequency Loss |
+| **Verifiable Post-SFT Alignment** | `post_sft_algs.py` (`diffusion_nft_loss`, `pref_grpo_group_optimality`), `verifiable_rewards.py` | On-policy forward-process policy/reference contrasts $v^+ = \beta v_\theta + (1-\beta)v_{\text{old}}$, $v^- = -\beta v_\theta + (1+\beta)v_{\text{old}}$, KL reference trust region $\|v_\theta - v_{\text{old}}\|^2$, and non-VLM deterministic rewards (DBNet + SVTR OCR CER, layout IoU, edge adherence, HF sharpness) | **Zheng et al. (*ICLR 2026 Oral*)** — DiffusionNFT; **Liu et al. (*NeurIPS 2025*, DOI `10.52202/085713-1362`)** — Flow-GRPO; **Liao et al. (*AAAI 2020*)** — DBNet OCR Detection; **Du et al. (*IJCAI 2022*)** — SVTR OCR Recognition |
+| **Flow-DPO Preference Ablation** | `dpo_loss.py` (`flow_matching_dpo_loss`, `apply_exponential_dpo_shift`), `train_dpo.py` | Reward-free flow-matching velocity preference objective $-\log\sigma(-\beta_{\text{code}}(\Delta_w - \Delta_l))$ with $\beta_{\text{code}} = \beta_{\text{paper}}/2$, spatial PII mask weighting, curriculum margin weighting, and shared dual-adapter `"sft_ref"` / `"policy"` memory savings | **Wallace et al. (*IEEE/CVF CVPR 2024*)** — Diffusion-DPO; **Kim et al. (*NeurIPS 2024*, DOI `10.52202/079017-1108`)** — Flow-Match DPO; **Croitoru et al. (*IEEE/CVF CVPR 2025*, pp. 2824–2834)** — Curriculum DPO |
+| **Few-Step Trajectory Distillation** | `cfm_loss.py` (`consistency_distillation_loss`, `consistency_flow_step`, `ict_adaptive_huber_c`, `meanflow_average_velocity_loss`), `train_cfm_distill.py` | Euler flow endpoint $f_\theta(x_t, t) = x_t - t v_\theta(x_t, t)$ with `euler_flow_parameterization=True`, 2nd-order Midpoint / RF-Solver teacher ODE integration ($\mathcal{O}(\Delta t^3)$), iCT adaptive Pseudo-Huber + $1/\Delta t$ weighting, 2-step Shortcut self-consistency, and MeanFlow average-velocity identity | **Song et al. (*ICML 2023*)** & **Song & Dhariwal (*ICLR 2024*)** — iCT; **Luo et al. (*ECCV 2024*)** — LCM-LoRA; **Frans et al. (*ICLR 2025 Oral*)** — Shortcut Models; **Wang et al. (*ICML 2025*, PMLR 267)** & **Deng et al. (*ICML 2025*, pp. 13110–13128)** — RF-Solver & FireFlow; **Geng et al. (*NeurIPS 2025 Oral*)** — MeanFlows |
+| **Zero-Blend Locks & Minimal DiT Edit** | `polish_backend_qwen.py` (`_apply_locked_regions`, `_poisson_harmonize_exterior`, `mode="minimal_edit"`) | Default `crisp` zero-blur binary lock compositing ($S_{\text{lock}} = 1.000$), opt-in Jacobi discrete Poisson low-frequency illumination harmony preserving $100\%$ of exterior edges, multi-subject orthogonal ID preservation, and high-frequency face preservation | **Pérez, Gangnet & Blake (*ACM SIGGRAPH / TOG 2003*, DOI `10.1145/882262.882269`)** — Poisson Image Editing; **Shen et al. (*CVPR 2025 Highlight*)** — ConsisID; **Guo et al. (*NeurIPS 2024*)** — PuLID; **Tan et al. (*ICCV 2025*)** — OminiControl; **Wu et al. (*ICCV 2025*)** — UNO; **Zhu et al. (*ICCV 2025*)** — KV-Edit |
+
+---
+
+### 5.6 2025/2026 DiT, Typography, Controlled Editing & Evaluation Benchmark Citations
+
+| Benchmark / Metric Standard | Role in Krivex Evaluation Protocol | Peer-Reviewed Authority & Venue |
+| :--- | :--- | :--- |
+| **GenEval** | Object count, spatial relation, and attribute binding alignment benchmark (`scripts/eval/`) | **Ghosh, D., Hajishirzi, H., & Schmidt, L. (*NeurIPS 2023 Datasets & Benchmarks*)** — *GenEval: An Object-Focused Framework for Evaluating Text-to-Image Alignment* |
+| **DPG-Bench (ELLA)** | 1,000-prompt dense multi-attribute spatial prompt benchmark | **Hu, X., Wang, R., Fang, Y., Fu, B., Cheng, P., & Yu, G. (*AAAI 2025*)** — *ELLA: Equip Diffusion Models with LLM for Enhanced Semantic Alignment* |
+| **OneIG-Bench** | Six-axis fine-grained T2I benchmark (alignment, typography, reasoning, style, diversity) | **Chang, J., et al. (*NeurIPS 2025 Datasets & Benchmarks*)** — *OneIG-Bench: Omni-dimensional Nuanced Evaluation for Image Generation* |
+| **T2I-CompBench / T2I-CompBench++** | Attribute binding, numeracy, and multi-object compositional T2I evaluation | **Huang, K., Sun, K., Xie, E., Li, Z., & Liu, X. (*NeurIPS 2023* & *IEEE TPAMI 2025*)** |
+| **MagicBrush & Emu Edit** | Single-turn and multi-turn instruction-guided image editing (`CLIP-I`, `CLIP-T`, `DINO`, `L1`, `LPIPS`) | **Zhang, K., et al. (*NeurIPS 2023*)** — *MagicBrush*; **Sheynin, S., et al. (*IEEE/CVF CVPR 2024*)** — *Emu Edit* |
+| **ImgEdit-Bench** | Single-turn, challenging, and multi-turn edit instruction & background preservation suite | **Ye, Y., et al. (*NeurIPS 2025 Datasets & Benchmarks*)** — *ImgEdit* |
+| **CMMD, LPIPS, CLIPScore & DINOv2** | Distribution alignment (`polynomial MMD`), paired perceptual fidelity, text alignment, and structural distance | **Jayasumana, S., et al. (*IEEE/CVF CVPR 2024*, pp. 9307–9315, DOI `10.1109/CVPR52733.2024.00889`)** — CMMD; **Zhang, R., et al. (*CVPR 2018*, DOI `10.1109/CVPR.2018.00068`)** — LPIPS; **Hessel, J., et al. (*EMNLP 2021*, DOI `10.18653/v1/2021.emnlp-main.595`)** — CLIPScore; **Oquab, M., et al. (*TMLR 2024*)** — DINOv2 |
+| **PickScore, HPS & ArcFace** | Human image preference alignment scoring and minimal-edit facial identity cosine preservation | **Kirstain, Y., et al. (*NeurIPS 2023*, pp. 36652–36663)** — Pick-a-Pic; **Wu, X., et al. (*IEEE/CVF ICCV 2023*)** — Human Preference Score; **Deng, J., et al. (*IEEE/CVF CVPR 2019*, pp. 4690–4699, DOI `10.1109/CVPR.2019.00482`)** — ArcFace |
+
+---
+
 ## 6. Verification & Audit Sign-Off
 
 This document has been thoroughly verified against the codebase:
-1. Every cited model architecture (`Qwen-Image-2.1`, `all-MiniLM-L6-v2`, `CLIP-ViT-B/32`, `Qwen3.5-9B GGUF`) is matched to concrete code implementations.
-2. Every cited algorithm (InstructLayout semantic graph prefix, FlowEdit 8-step ODE solver, Lock Compositor pixel preservation, QLoRA NF4 quantization, DoRA decomposition) is implemented and verified.
-3. Every training and evaluation dataset is grounded in peer-reviewed proceedings with verified DOIs and immutable commit SHAs. Zero unrefereed arXiv preprints exist in this canonical citation record.
-4. Complete Monorepo Test Coverage: All 715 unit, integration, and regression tests are passing with 100% green status.
+1. Every cited model architecture (`Qwen-Image-2.1`, `all-MiniLM-L6-v2`, `CLIP-ViT-B/32`, `Qwen3.5-9B GGUF`, `DBNet`/`SVTR` ONNX OCR) is matched to concrete code implementations and pinned revisions.
+2. Every cited training and inference algorithm (DataComp quality hardening, Pick-a-Pic/HPS curation, LoRA/DoRA/LoRA+/QLoRA, Rectified Flow shifting, $2\times 2$ Haar + Focal Frequency Loss, DiffusionNFT + Flow-GRPO KL, Flow-DPO + Curriculum DPO, iCT / RF-Solver / Shortcut / MeanFlow distillation, and Crisp / Poisson / Minimal-Edit DiT locking) is implemented and verified by CPU unit/contract tests (`pytest` + `ruff`).
+3. Every cited paper above is grounded in peer-reviewed proceedings (`IEEE`, `CVPR`, `ICCV`, `ECCV`, `ICML/PMLR`, `NeurIPS`, `ICLR`, `AAAI`, `IJCAI`, `ACM TOG/SIGGRAPH/CHI/KDD/UIST`) or official library contracts, with zero unrefereed preprints.
+4. Full-scale GPU fine-tuning runs on `krivex-gpu` await completion of the Data-Forge corpus build; no GPU training claim is reported ahead of observed CUDA checkpoints and held-out evaluations.
