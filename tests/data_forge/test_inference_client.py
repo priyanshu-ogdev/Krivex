@@ -71,3 +71,85 @@ async def test_build_messages_uses_data_url_under_vllm_or_posix(tmp_path: Path, 
         assert img_url.startswith("data:image/") and ";base64," in img_url
     finally:
         await client._client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_complete_batch_forwards_payload_and_retries_validation_error() -> None:
+    from pydantic import BaseModel
+
+    class _Simple(BaseModel):
+        value: int
+
+    client = InferenceClient(httpx.AsyncClient(), "test-model", max_concurrent=2)
+    calls: list[tuple[float, tuple[str, str] | None, int]] = []
+
+    async def fake_complete(
+        prompt,
+        image_path=None,
+        schema=None,
+        max_tokens=2048,
+        temperature=0.1,
+        image_payload=None,
+        max_dimension=768,
+    ):
+        calls.append((temperature, image_payload, max_dimension))
+        if len(calls) == 1:
+            _Simple.model_validate({"value": "not-an-int"})
+        return _Simple(value=7)
+
+    client.complete = fake_complete
+    try:
+        results = await client.complete_batch(
+            items=[{"value": "a", "_image_payload": ("image/jpeg", "abc=")}],
+            prompt_template="{value}",
+            schema=_Simple,
+            temperature=0.2,
+            max_dimension=640,
+            retry_on_validation_error=1,
+        )
+    finally:
+        await client._client.aclose()
+
+    assert len(results) == 1 and results[0].value == 7
+    assert calls == [
+        (0.2, ("image/jpeg", "abc="), 640),
+        (0.0, ("image/jpeg", "abc="), 640),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_complete_batch_passes_repetition_penalty_on_retry_when_supported() -> None:
+    from pydantic import BaseModel
+
+    class _Simple(BaseModel):
+        value: int
+
+    client = InferenceClient(httpx.AsyncClient(), "test-model", max_concurrent=1)
+    seen_extra: list[dict | None] = []
+
+    async def fake_complete(
+        prompt,
+        image_path=None,
+        schema=None,
+        max_tokens=2048,
+        temperature=0.1,
+        extra_body=None,
+    ):
+        seen_extra.append(extra_body)
+        if len(seen_extra) == 1:
+            _Simple.model_validate({"value": "bad"})
+        return _Simple(value=1)
+
+    client.complete = fake_complete
+    try:
+        results = await client.complete_batch(
+            items=[{"value": "x"}],
+            prompt_template="{value}",
+            schema=_Simple,
+            retry_on_validation_error=1,
+        )
+    finally:
+        await client._client.aclose()
+
+    assert [r.value for r in results] == [1]
+    assert seen_extra == [None, {"repetition_penalty": 1.08}]

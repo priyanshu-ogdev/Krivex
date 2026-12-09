@@ -18,8 +18,10 @@ output remains unconsumed anywhere in this project — see
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
+import os
 from pathlib import Path
 
 from krivex_training.dpo.preference_store import PreferencePair, PreferenceStore
@@ -69,154 +71,178 @@ def sync(
     skipped_missing_images = 0
     skipped_unsafe_or_unredacted = 0
 
-    for source_dir_name in sources:
-        if source_dir_name not in _SOURCE_KEY_MAP:
-            raise KeyError(
-                f"Unknown source '{source_dir_name}' — not in _SOURCE_KEY_MAP. "
-                "If data-forge added a new preference-pair source, add it here "
-                "AND to preference_store.VALID_SOURCES deliberately, not silently."
+    existing_ids: set[str] | None = (
+        preference_store.existing_ids()
+        if hasattr(preference_store, "existing_ids")
+        else None
+    )
+    use_bulk_add = hasattr(preference_store, "add_many")
+    max_workers = min(16, max(4, os.cpu_count() or 4))
+
+    def _prepare_and_store_pair(
+        task: tuple[Path, str, str, str, str, Path, Path, str, str],
+    ) -> PreferencePair | str:
+        meta_path, pair_id, mapped_source, prompt, preferred, image_a_path, image_b_path, raw_pair_id = (
+            task[0], task[1], task[2], task[3], task[4], task[5], task[6], task[7],
+        )
+        from PIL import Image
+
+        try:
+            with Image.open(image_a_path) as image_a:
+                image_a.load()
+                copy_a = image_a.copy()
+            with Image.open(image_b_path) as image_b:
+                image_b.load()
+                copy_b = image_b.copy()
+        except OSError as error:
+            log.warning(
+                "sync_dpo_corrupt_image",
+                extra={"path": str(meta_path), "error": str(error)},
             )
-        mapped_source = _SOURCE_KEY_MAP[source_dir_name]
-        source_dir = pref_root / source_dir_name
-        if not source_dir.exists():
-            counts[mapped_source] = 0
-            continue
+            return "missing"
 
-        imported = 0
-        for meta_path in sorted(source_dir.glob("*.json")):
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception as e:
-                log.warning("sync_dpo_bad_metadata", extra={"path": str(meta_path), "error": str(e)})
-                continue
+        ref_a = blob_store.save_image(copy_a, prefix=f"{mapped_source}_a")
+        ref_b = blob_store.save_image(copy_b, prefix=f"{mapped_source}_b")
+        chosen_ref, rejected_ref = (ref_a, ref_b) if preferred == "a" else (ref_b, ref_a)
+        try:
+            return PreferencePair(
+                id=pair_id,
+                prompt=prompt,
+                chosen_ref=chosen_ref,
+                rejected_ref=rejected_ref,
+                source=mapped_source,
+            )
+        except ValueError as e:
+            log.warning(
+                "sync_dpo_pair_construction_failed",
+                extra={"pair_id": raw_pair_id, "error": str(e)},
+            )
+            return "skip"
 
-            if meta.get("dedup_status") != "unique":
-                # Same rule s08_5_dpo_encoding.py applies — never processed
-                # by data-forge's own s01_6 dedup/safety pass, so it's not
-                # safe to treat as a clean pair.
-                skipped_not_deduped += 1
-                continue
-            if (
-                meta.get("safety_tier") != "safe"
-                or meta.get("pii_scrubbed") is not True
-                or meta.get("text_pii_scrubbed") is not True
-            ):
-                skipped_unsafe_or_unredacted += 1
-                continue
-
-            pair_id = _deterministic_pair_id(mapped_source, meta)
-            if preference_store.exists(pair_id):
-                # UPGRADE: skip re-doing blob-store image I/O entirely for
-                # a pair already imported by a prior sync — the eventual
-                # `add()` would have been a no-op anyway (INSERT OR
-                # IGNORE), but only AFTER paying for two image
-                # loads/re-encodes per already-imported pair. See
-                # preference_store.py's exists()/module docstring.
-                continue
-
-            image_a_name = meta.get("image_a")
-            image_b_name = meta.get("image_b")
-            if (
-                not isinstance(image_a_name, str)
-                or not isinstance(image_b_name, str)
-                or not image_a_name
-                or not image_b_name
-                or image_a_name in {".", ".."}
-                or image_b_name in {".", ".."}
-                or Path(image_a_name).is_absolute()
-                or Path(image_b_name).is_absolute()
-                or Path(image_a_name).name != image_a_name
-                or Path(image_b_name).name != image_b_name
-                or "\\" in image_a_name
-                or "\\" in image_b_name
-            ):
-                # BUG FOUND THIS REVIEW PASS (pre-existing, unrelated to
-                # the deterministic-id fix above): this used bracket
-                # access (meta["image_a"]) unconditionally, so a
-                # metadata record that parsed as valid JSON but was
-                # missing either key would raise an uncaught KeyError
-                # here and crash the entire sync() call — losing every
-                # not-yet-processed source in the same run, not just
-                # this one malformed record. Every other malformed-input
-                # case in this same loop (bad JSON, not deduped, missing
-                # image files, missing preferred label) is already
-                # handled by skip-and-count-and-continue; this is the
-                # one path that wasn't. Fixed to match.
-                skipped_missing_images += 1
-                log.warning(
-                    "sync_dpo_missing_image_field",
-                    extra={"path": str(meta_path), "has_image_a": bool(image_a_name), "has_image_b": bool(image_b_name)},
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        for source_dir_name in sources:
+            if source_dir_name not in _SOURCE_KEY_MAP:
+                raise KeyError(
+                    f"Unknown source '{source_dir_name}' — not in _SOURCE_KEY_MAP. "
+                    "If data-forge added a new preference-pair source, add it here "
+                    "AND to preference_store.VALID_SOURCES deliberately, not silently."
                 )
-                continue
-            try:
-                source_root = source_dir.resolve()
-                image_a_path = (source_dir / image_a_name).resolve(strict=True)
-                image_b_path = (source_dir / image_b_name).resolve(strict=True)
-            except OSError:
-                skipped_missing_images += 1
-                continue
-            if (
-                image_a_path.parent != source_root
-                or image_b_path.parent != source_root
-                or not image_a_path.is_file()
-                or not image_b_path.is_file()
-            ):
-                skipped_missing_images += 1
+            mapped_source = _SOURCE_KEY_MAP[source_dir_name]
+            source_dir = pref_root / source_dir_name
+            if not source_dir.exists():
+                counts[mapped_source] = 0
                 continue
 
-            preferred = meta.get("preferred")
-            if preferred not in {"a", "b"}:
-                log.warning(
-                    "sync_dpo_missing_preferred_label",
-                    extra={"pair_id": meta.get("pair_id"), "preferred": preferred},
-                )
-                continue
+            imported = 0
+            source_root = source_dir.resolve()
+            pending_tasks: list[tuple[Path, str, str, str, str, Path, Path, str, str]] = []
 
-            from PIL import Image
+            def _flush_batch(tasks_buf: list[tuple[Path, str, str, str, str, Path, Path, str, str]]) -> None:
+                nonlocal imported, skipped_missing_images
+                if not tasks_buf:
+                    return
+                prepared_pairs: list[PreferencePair] = []
+                for outcome in executor.map(_prepare_and_store_pair, tasks_buf):
+                    if outcome == "missing":
+                        skipped_missing_images += 1
+                    elif isinstance(outcome, PreferencePair):
+                        prepared_pairs.append(outcome)
+                tasks_buf.clear()
+                if prepared_pairs:
+                    if use_bulk_add:
+                        preference_store.add_many(prepared_pairs)
+                    else:
+                        for pair in prepared_pairs:
+                            preference_store.add(pair)
+                    imported += len(prepared_pairs)
 
-            try:
-                with Image.open(image_a_path) as image_a:
-                    image_a.load()
-                    copy_a = image_a.copy()
-                with Image.open(image_b_path) as image_b:
-                    image_b.load()
-                    copy_b = image_b.copy()
-            except OSError as error:
-                skipped_missing_images += 1
-                log.warning(
-                    "sync_dpo_corrupt_image",
-                    extra={"path": str(meta_path), "error": str(error)},
-                )
-                continue
-            ref_a = blob_store.save_image(copy_a, prefix=f"{mapped_source}_a")
-            ref_b = blob_store.save_image(copy_b, prefix=f"{mapped_source}_b")
+            for meta_path in sorted(source_dir.glob("*.json")):
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except Exception as e:
+                    log.warning("sync_dpo_bad_metadata", extra={"path": str(meta_path), "error": str(e)})
+                    continue
 
-            if preferred == "a":
-                chosen_ref, rejected_ref = ref_a, ref_b
-            else:
-                chosen_ref, rejected_ref = ref_b, ref_a
+                if meta.get("dedup_status") != "unique":
+                    skipped_not_deduped += 1
+                    continue
+                if (
+                    meta.get("safety_tier") != "safe"
+                    or meta.get("pii_scrubbed") is not True
+                    or meta.get("text_pii_scrubbed") is not True
+                ):
+                    skipped_unsafe_or_unredacted += 1
+                    continue
 
-            try:
-                pair = PreferencePair(
-                    # UPGRADE (bug found on review): deterministic id derived
-                    # from stable source content, NOT the dataclass's default
-                    # random uuid4 — see preference_store.py's module
-                    # docstring for why this is required for `INSERT OR
-                    # IGNORE` to actually make resyncing idempotent.
-                    id=pair_id,
-                    prompt=meta.get("prompt", ""),
-                    chosen_ref=chosen_ref,
-                    rejected_ref=rejected_ref,
-                    source=mapped_source,
-                )
-            except ValueError as e:
-                log.warning("sync_dpo_pair_construction_failed", extra={"pair_id": meta.get("pair_id"), "error": str(e)})
-                continue
+                pair_id = _deterministic_pair_id(mapped_source, meta)
+                if existing_ids is not None:
+                    if pair_id in existing_ids:
+                        continue
+                    existing_ids.add(pair_id)
+                elif preference_store.exists(pair_id):
+                    continue
 
-            preference_store.add(pair)
-            imported += 1
+                image_a_name = meta.get("image_a")
+                image_b_name = meta.get("image_b")
+                if (
+                    not isinstance(image_a_name, str)
+                    or not isinstance(image_b_name, str)
+                    or not image_a_name
+                    or not image_b_name
+                    or image_a_name in {".", ".."}
+                    or image_b_name in {".", ".."}
+                    or Path(image_a_name).is_absolute()
+                    or Path(image_b_name).is_absolute()
+                    or Path(image_a_name).name != image_a_name
+                    or Path(image_b_name).name != image_b_name
+                    or "\\" in image_a_name
+                    or "\\" in image_b_name
+                ):
+                    skipped_missing_images += 1
+                    log.warning(
+                        "sync_dpo_missing_image_field",
+                        extra={"path": str(meta_path), "has_image_a": bool(image_a_name), "has_image_b": bool(image_b_name)},
+                    )
+                    continue
+                try:
+                    image_a_path = (source_dir / image_a_name).resolve(strict=True)
+                    image_b_path = (source_dir / image_b_name).resolve(strict=True)
+                except OSError:
+                    skipped_missing_images += 1
+                    continue
+                if (
+                    image_a_path.parent != source_root
+                    or image_b_path.parent != source_root
+                    or not image_a_path.is_file()
+                    or not image_b_path.is_file()
+                ):
+                    skipped_missing_images += 1
+                    continue
 
-        counts[mapped_source] = imported
+                preferred = meta.get("preferred")
+                if preferred not in {"a", "b"}:
+                    log.warning(
+                        "sync_dpo_missing_preferred_label",
+                        extra={"pair_id": meta.get("pair_id"), "preferred": preferred},
+                    )
+                    continue
+
+                pending_tasks.append((
+                    meta_path,
+                    pair_id,
+                    mapped_source,
+                    meta.get("prompt", ""),
+                    preferred,
+                    image_a_path,
+                    image_b_path,
+                    str(meta.get("pair_id") or ""),
+                    source_dir_name,
+                ))
+                if len(pending_tasks) >= 256:
+                    _flush_batch(pending_tasks)
+
+            _flush_batch(pending_tasks)
+            counts[mapped_source] = imported
 
     counts["skipped_not_deduped"] = skipped_not_deduped
     counts["skipped_missing_images"] = skipped_missing_images

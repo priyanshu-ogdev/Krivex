@@ -531,6 +531,75 @@ class AuditOutput(BaseModel):
 
 # ── OCR Output ──────────────────────────────────────────────────────────
 
+_OCR_SPECIAL_TOKEN_PATTERNS = (
+    r"<\|im_start\|>(?:system|user|assistant|tool)?(?:\n|\s+)?",
+    r"<\|im_end\|>",
+    r"<unk>",
+    r"<s>",
+    r"</s>",
+    r"\[PAD\]",
+    r"\[UNK\]",
+    r"\[CLS\]",
+    r"\[SEP\]",
+)
+
+_OCR_PROMPT_ECHO_PHRASES = (
+    "you will receive a screenshot",
+    "this screenshot contains",
+    "extract all visible text",
+    "extract every visible text",
+    "organized by region",
+    "specialized ocr model",
+    "as an ai",
+)
+
+
+def _clean_ocr_text(v: Any) -> str:
+    """Strip special tokens and surrounding whitespace from extracted OCR text."""
+    text = str(v).strip() if v else ""
+    for token_pat in _OCR_SPECIAL_TOKEN_PATTERNS:
+        text = re.sub(token_pat, "", text, flags=re.IGNORECASE).strip()
+    return text
+
+
+def _normalize_ocr_region_dict(data: Any, *, default_role: bool = False) -> Any:
+    """Normalize common VLM OCR key aliases (bbox_2d/box/coordinates, content/value/label)."""
+    if not isinstance(data, dict):
+        return data
+    normalized = dict(data)
+    if "text" not in normalized or normalized.get("text") is None:
+        for alt in ("content", "value", "label"):
+            if alt in normalized and normalized[alt] is not None:
+                normalized["text"] = normalized[alt]
+                break
+    if "bbox" not in normalized or normalized.get("bbox") is None:
+        for alt in ("bbox_2d", "box", "bounding_box", "coordinates"):
+            if alt in normalized and normalized[alt] is not None:
+                normalized["bbox"] = normalized[alt]
+                break
+    if default_role and not normalized.get("role"):
+        normalized["role"] = "other"
+    return normalized
+
+
+def _filter_valid_ocr_regions(regions: list[Any]) -> list[Any]:
+    """Deduplicate regions and drop prompt-echo or zero-area boxes."""
+    seen_keys: set[tuple[str, tuple[float, ...]]] = set()
+    cleaned: list[Any] = []
+    for r in regions:
+        txt = r.text.strip()
+        if not txt or any(phrase in txt.lower() for phrase in _OCR_PROMPT_ECHO_PHRASES):
+            continue
+        if abs(r.bbox[2] - r.bbox[0]) <= 0.001 or abs(r.bbox[3] - r.bbox[1]) <= 0.001:
+            continue
+        key = (txt, tuple(round(c, 3) for c in r.bbox))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        cleaned.append(r)
+    return cleaned
+
+
 class TextRegion(BaseModel):
     """A single text region extracted by OCR."""
 
@@ -546,24 +615,15 @@ class TextRegion(BaseModel):
     ]
     font_size_class: Literal["small", "medium", "large", "xlarge"] | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        return _normalize_ocr_region_dict(data, default_role=True)
+
     @field_validator("text", mode="before")
     @classmethod
     def _validate_text(cls, v: Any) -> str:
-        text = str(v).strip() if v else ""
-        special_tokens = [
-            r"<\|im_start\|>(?:system|user|assistant|tool)?(?:\n|\s+)?",
-            r"<\|im_end\|>",
-            r"<unk>",
-            r"<s>",
-            r"</s>",
-            r"\[PAD\]",
-            r"\[UNK\]",
-            r"\[CLS\]",
-            r"\[SEP\]",
-        ]
-        for token_pat in special_tokens:
-            text = re.sub(token_pat, "", text, flags=re.IGNORECASE).strip()
-        return text
+        return _clean_ocr_text(v)
 
     @field_validator("bbox", mode="before")
     @classmethod
@@ -685,33 +745,57 @@ class OCROutput(BaseModel):
     @field_validator("text_regions", mode="after")
     @classmethod
     def _sanitize_regions(cls, v: list[TextRegion]) -> list[TextRegion]:
-        prompt_echos = (
-            "you will receive a screenshot",
-            "this screenshot contains",
-            "extract all visible text",
-            "organized by region",
-            "specialized ocr model",
-            "as an ai",
-        )
-        seen_keys: set[tuple[str, tuple[float, ...]]] = set()
-        cleaned: list[TextRegion] = []
-        for r in v:
-            txt = r.text.strip()
-            if not txt or any(phrase in txt.lower() for phrase in prompt_echos):
-                continue
-            if abs(r.bbox[2] - r.bbox[0]) <= 0.001 or abs(r.bbox[3] - r.bbox[1]) <= 0.001:
-                continue
-            key = (txt, tuple(round(c, 3) for c in r.bbox))
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            cleaned.append(r)
-        return cleaned
+        return _filter_valid_ocr_regions(v)
 
     @model_validator(mode="after")
     def _sync_total_count(self) -> OCROutput:
         self.total_text_regions = len(self.text_regions)
         return self
+
+
+class OCRPIIRegion(BaseModel):
+    """Minimal text+bbox region used for Stage 1.7 preference-pair PII redaction."""
+
+    text: str
+    bbox: list[BBoxCoord] = Field(
+        ..., min_length=4, max_length=4,
+        description="Bounding box normalized to 0-1",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        return _normalize_ocr_region_dict(data, default_role=False)
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def _validate_text(cls, v: Any) -> str:
+        return _clean_ocr_text(v)
+
+    @field_validator("bbox", mode="before")
+    @classmethod
+    def _validate_bbox(cls, v: Any) -> list[float]:
+        return sanitize_bbox(v)
+
+
+class OCRPIIOutput(BaseModel):
+    """Lean structured OCR schema omitting UI-only metadata for PII redaction."""
+
+    text_regions: list[OCRPIIRegion] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ensure_regions(cls, data: Any) -> Any:
+        if isinstance(data, list):
+            data = {"text_regions": data}
+        if isinstance(data, dict) and data.get("text_regions") is None:
+            data["text_regions"] = []
+        return data
+
+    @field_validator("text_regions", mode="after")
+    @classmethod
+    def _sanitize_regions(cls, v: list[OCRPIIRegion]) -> list[OCRPIIRegion]:
+        return _filter_valid_ocr_regions(v)
 
 
 # ── Critique Output (Critic Tier / v10 PRD §5.2 Critique Adapter) ───────

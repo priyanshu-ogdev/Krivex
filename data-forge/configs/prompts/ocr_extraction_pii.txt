@@ -1,0 +1,19 @@
+Extract every visible text string and its normalized bounding box from this image for PII redaction.
+
+Respond strictly with valid JSON matching this schema:
+{
+  "text_regions": [
+    {
+      "text": "<exact visible text>",
+      "bbox": [x_min, y_min, x_max, y_max]
+    }
+  ]
+}
+
+Rules:
+- Coordinates MUST be normalized floats in [0.0, 1.0] (0=left/top, 1=right/bottom) with key "bbox".
+- Include all readable text, watermarks, URLs, emails, handles, phone numbers, IDs, and signs.
+- Preserve exact digits and characters.
+- If the image contains NO readable text, respond immediately with:
+{"text_regions": []}
+- Output ONLY raw JSON. Do NOT wrap in markdown code fences or add commentary.

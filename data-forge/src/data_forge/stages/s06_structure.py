@@ -17,6 +17,7 @@ from typing import Any, ClassVar
 
 from data_forge.config import PipelineConfig
 from data_forge.data.schema_validator import SchemaValidator
+from data_forge.inference.client import accepts_explicit_kwarg, get_global_image_cache
 from data_forge.inference.tier1 import Tier1Engine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
@@ -50,6 +51,13 @@ class StructureStage(Stage):
 
         self.require_vlm_engine(config, engine)
         tier1 = Tier1Engine(engine, config) if engine is not None else None
+        cache = get_global_image_cache()
+        supports_payload = tier1 is not None and accepts_explicit_kwarg(tier1.extract_structure, "image_payload")
+        supports_retry_tuning = (
+            tier1 is not None
+            and accepts_explicit_kwarg(tier1.extract_structure, "temperature")
+            and accepts_explicit_kwarg(tier1.extract_structure, "extra_body")
+        )
         validator = SchemaValidator(config.schemas_dir)
         processed = failed = 0
 
@@ -84,7 +92,13 @@ class StructureStage(Stage):
                     }
                 log.info("source_structure_not_canonical", record_id=rec.id, errors=source_errors[:2])
 
-            img_exists = img_path is not None and await asyncio.to_thread(img_path.is_file)
+            cached_payload: tuple[str, str] | None = None
+            if supports_payload and img_path is not None:
+                img_exists, cached_payload = await asyncio.to_thread(
+                    cache.stat_and_get_payload, img_path, max_dimension=896
+                )
+            else:
+                img_exists = img_path is not None and await asyncio.to_thread(img_path.is_file)
             if not img_exists or engine is None:
                 return {
                     "id": rec.id,
@@ -107,7 +121,13 @@ class StructureStage(Stage):
             structure_out = None
             for attempt in range(max_retries + 1):
                 try:
-                    structure_out = await tier1.extract_structure(img_path)  # type: ignore[union-attr]
+                    struct_kw: dict[str, Any] = {}
+                    if supports_payload and cached_payload is not None:
+                        struct_kw["image_payload"] = cached_payload
+                    if attempt > 0 and supports_retry_tuning:
+                        struct_kw["temperature"] = 0.0
+                        struct_kw["extra_body"] = {"repetition_penalty": 1.08}
+                    structure_out = await tier1.extract_structure(img_path, **struct_kw)  # type: ignore[union-attr]
                     if structure_out is not None:
                         out_dict = structure_out.model_dump()
                         valid, errors = validator.validate_structure(out_dict)

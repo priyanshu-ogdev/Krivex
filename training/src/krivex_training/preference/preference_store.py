@@ -108,6 +108,42 @@ class PreferenceStore:
             self._conn.commit()
         return pair
 
+    def add_many(self, pairs: list[PreferencePair]) -> int:
+        """Bulk insert pairs in a single SQLite transaction (idempotent)."""
+        if not pairs:
+            return 0
+        with self._lock:
+            cur = self._conn.executemany(
+                """
+                INSERT OR IGNORE INTO preference_pairs
+                    (id, session_id, prompt, chosen_ref, rejected_ref,
+                     chosen_score, rejected_score, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        pair.id,
+                        pair.session_id,
+                        pair.prompt,
+                        pair.chosen_ref,
+                        pair.rejected_ref,
+                        pair.chosen_score,
+                        pair.rejected_score,
+                        pair.source,
+                        pair.created_at,
+                    )
+                    for pair in pairs
+                ],
+            )
+            self._conn.commit()
+            return max(0, int(cur.rowcount or 0))
+
+    def existing_ids(self) -> set[str]:
+        """Return all stored pair IDs in one indexed query for fast skip checks."""
+        with self._lock:
+            rows = self._conn.execute("SELECT id FROM preference_pairs").fetchall()
+        return {str(row[0]) for row in rows}
+
     def list(
         self,
         source: str | None = None,

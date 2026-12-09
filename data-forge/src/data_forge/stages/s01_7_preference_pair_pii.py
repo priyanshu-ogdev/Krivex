@@ -9,21 +9,27 @@ import io
 import json
 import math
 import os
-from pathlib import Path
 import re
 import uuid
+from pathlib import Path
 from typing import Any, ClassVar
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from data_forge.config import PipelineConfig
+from data_forge.inference.client import ImagePayloadCache
 from data_forge.inference.ocr import OCREngine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
 from data_forge.orchestrator import register_stage
 from data_forge.stages.base import Stage, StageResult
-from data_forge.stages.s05_5_pii_text_redact import _contains_phone_number, _redact_phone_numbers
+from data_forge.stages.s05_5_pii_text_redact import (
+    _DEFAULT_TEXT_PII_PATTERNS,
+    _contains_phone_number,
+    _redact_phone_numbers,
+)
+from data_forge.utils.text_gate import TextPresenceGate
 
 log = get_logger("stages.s01_7")
 
@@ -91,8 +97,12 @@ def _inspect_pair_image_bytes(
     min_res: int,
     min_std: float,
     min_edge_sharpness: float,
-) -> str | None:
-    """Validate decoded DPO candidate image bytes against size, blankness, and extreme blur gates."""
+    text_gate: TextPresenceGate | None = None,
+    encode_payload: bool = False,
+    max_ocr_dimension: int = 768,
+) -> tuple[str | None, bool, tuple[str, str] | None]:
+    """Validate DPO candidate image bytes and optionally run text-gate + zero-copy JPEG encoding."""
+    rgb_im: Image.Image | None = None
     try:
         with Image.open(io.BytesIO(raw)) as raw_im:
             exif_orient = raw_im.getexif().get(274, 1)
@@ -100,39 +110,64 @@ def _inspect_pair_image_bytes(
             if exif_orient in (5, 6, 7, 8):
                 w, h = h, w
             if min_res > 0 and min(w, h) < min_res:
-                return f"below_min_resolution:{w}x{h}"
-            if min_std <= 0.0 and min_edge_sharpness <= 0.0:
+                return f"below_min_resolution:{w}x{h}", True, None
+
+            need_gate = text_gate is not None and text_gate.enabled
+            if min_std <= 0.0 and min_edge_sharpness <= 0.0 and not need_gate and not encode_payload:
                 raw_im.load()
-                return None
+                return None, True, None
 
-            gray = raw_im.convert("L")
-            try:
-                gw, gh = gray.size
-                if max(gw, gh) > 512:
-                    scale = 512.0 / float(max(gw, gh))
-                    resized = gray.resize((max(1, int(gw * scale)), max(1, int(gh * scale))), Image.Resampling.BILINEAR)
-                    arr = np.asarray(resized, dtype=np.float32)
-                    resized.close()
-                else:
-                    arr = np.asarray(gray, dtype=np.float32)
-            finally:
-                gray.close()
+            if need_gate or encode_payload:
+                rgb_im = ImageOps.exif_transpose(raw_im).convert("RGB")
+                gray = rgb_im.convert("L") if (min_std > 0.0 or min_edge_sharpness > 0.0) else None
+            else:
+                gray = raw_im.convert("L")
+
+            if gray is not None:
+                try:
+                    gw, gh = gray.size
+                    if max(gw, gh) > 512:
+                        scale = 512.0 / float(max(gw, gh))
+                        resized = gray.resize((max(1, int(gw * scale)), max(1, int(gh * scale))), Image.Resampling.BILINEAR)
+                        arr = np.asarray(resized, dtype=np.float32)
+                        resized.close()
+                    else:
+                        arr = np.asarray(gray, dtype=np.float32)
+                finally:
+                    gray.close()
+            else:
+                arr = None
     except Exception:
-        return "corrupt_image"
+        if rgb_im is not None:
+            rgb_im.close()
+        return "corrupt_image", True, None
 
-    if min_std > 0.0 and float(arr.std()) < min_std:
-        return "blank_or_uniform_image"
+    try:
+        if arr is not None:
+            if min_std > 0.0 and float(arr.std()) < min_std:
+                return "blank_or_uniform_image", True, None
 
-    if min_edge_sharpness > 0.0 and arr.shape[0] >= 4 and arr.shape[1] >= 4:
-        lap = arr[:-2, 1:-1] + arr[2:, 1:-1] + arr[1:-1, :-2] + arr[1:-1, 2:] - 4.0 * arr[1:-1, 1:-1]
-        abs_lap = np.abs(lap).ravel()
-        n_pix = abs_lap.size
-        k_edge = max(0, n_pix - max(1, min(32, (n_pix // 1000) or 1)))
-        edge_peak = float(np.partition(abs_lap, k_edge)[k_edge])
-        if (edge_peak / 160.0) < min_edge_sharpness:
-            return "extreme_blur"
+            if min_edge_sharpness > 0.0 and arr.shape[0] >= 4 and arr.shape[1] >= 4:
+                lap = arr[:-2, 1:-1] + arr[2:, 1:-1] + arr[1:-1, :-2] + arr[1:-1, 2:] - 4.0 * arr[1:-1, 1:-1]
+                abs_lap = np.abs(lap).ravel()
+                n_pix = abs_lap.size
+                k_edge = max(0, n_pix - max(1, min(32, (n_pix // 1000) or 1)))
+                edge_peak = float(np.partition(abs_lap, k_edge)[k_edge])
+                if (edge_peak / 160.0) < min_edge_sharpness:
+                    return "extreme_blur", True, None
 
-    return None
+        gate_has_text = True
+        if text_gate is not None and text_gate.enabled and rgb_im is not None:
+            gate_has_text = text_gate.has_text(np.asarray(rgb_im, dtype=np.uint8))
+
+        payload: tuple[str, str] | None = None
+        if gate_has_text and encode_payload and rgb_im is not None:
+            payload = ImagePayloadCache.encode_pil_rgb(rgb_im, max_dimension=max_ocr_dimension)
+
+        return None, gate_has_text, payload
+    finally:
+        if rgb_im is not None:
+            rgb_im.close()
 
 
 @register_stage("s01_7_preference_pair_pii")
@@ -158,12 +193,9 @@ class PreferencePairPIIStage(Stage):
         raw_patterns = dict(config.get_stage("s05_5_pii_text_redact").get("regex_patterns", {}) or {})
         if not raw_patterns:
             raise ValueError("Preference-pair PII scrub requires at least one configured detection pattern")
-        for secret_name, secret_regex in (
-            ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
-            ("github_token", r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
-            ("api_bearer_key", r"\bsk-[A-Za-z0-9]{20,}\b"),
-        ):
-            raw_patterns.setdefault(secret_name, secret_regex)
+        for secret_name, secret_pat in _DEFAULT_TEXT_PII_PATTERNS.items():
+            if secret_name in {"aws_access_key", "github_token", "api_bearer_key", "slack_token"}:
+                raw_patterns.setdefault(secret_name, secret_pat.pattern)
         patterns: dict[str, re.Pattern] = {}
         for name, pattern in raw_patterns.items():
             try:
@@ -172,6 +204,27 @@ class PreferencePairPIIStage(Stage):
                 raise ValueError(f"Invalid configured PII pattern {name!r}: {error}") from error
 
         ocr = OCREngine(engine, config)
+        ocr_params = inspect.signature(ocr.batch_extract_text).parameters
+        supports_max_tokens = "max_tokens" in ocr_params
+        supports_pii_mode = "pii_mode" in ocr_params
+        supports_max_dimension = "max_dimension" in ocr_params
+        supports_image_payloads = "image_payloads" in ocr_params
+
+        batch_size = max(128, int(stage_cfg.get("batch_size", 512)))
+        ocr_sub_batch = max(16, int(stage_cfg.get("ocr_sub_batch_size", batch_size)))
+        max_ocr_tokens = int(stage_cfg.get("max_ocr_tokens", 1024))
+        max_ocr_dimension = max(256, int(stage_cfg.get("max_ocr_dimension", 768)))
+        lean_pii_prompt = bool(stage_cfg.get("lean_pii_prompt", True))
+
+        text_gate = TextPresenceGate(
+            mode=str(stage_cfg.get("text_presence_gate", "none")),
+            det_box_thresh=float(stage_cfg.get("text_gate_det_box_thresh", 0.45)),
+            det_thresh=float(stage_cfg.get("text_gate_det_thresh", 0.25)),
+            det_limit_side_len=int(stage_cfg.get("text_gate_det_limit_side_len", 736)),
+            min_rec_conf=float(stage_cfg.get("text_gate_min_rec_conf", 0.0)),
+            min_alnum_chars=int(stage_cfg.get("text_gate_min_alnum_chars", 1)),
+        )
+
         cache_path = root / ".ocr_sha_cache.jsonl"
         ocr_cache: dict[str, list[dict[str, Any]]] = {}
         if cache_path.is_file():
@@ -184,13 +237,17 @@ class PreferencePairPIIStage(Stage):
                         ocr_cache[entry["sha"]] = entry["text_regions"]
                 except Exception:
                     continue
-        processed = failed = excluded = 0
+
+        import threading
+
+        processed = failed = excluded = gate_skipped = ocr_requests = ocr_retried = 0
         min_image_resolution = max(0, int(stage_cfg.get("min_image_resolution", 0)))
         min_image_std = max(0.0, float(stage_cfg.get("min_image_std", 0.0)))
         min_edge_sharpness = max(0.0, float(stage_cfg.get("min_edge_sharpness", 0.0)))
         check_image_quality = (
             min_image_resolution > 0 or min_image_std > 0.0 or min_edge_sharpness > 0.0
         )
+        state_lock = threading.Lock()
         img_quality_cache: dict[str, str | None] = {}
 
         def _safe_path(directory: Path, name: str) -> Path | None:
@@ -224,7 +281,48 @@ class PreferencePairPIIStage(Stage):
                 return {key: _sanitize(item) for key, item in value.items()}
             return value
 
-        def _prepare_pair_chunk(meta_path: Path) -> tuple[str, Path, dict[str, Any] | None, Path | None, Path | None, str | None, str | None, str | None]:
+        def _inspect_cached_or_live(
+            raw: bytes,
+            sha: str,
+        ) -> tuple[str | None, bool, tuple[str, str] | None]:
+            with state_lock:
+                already_ocr_cached = sha in ocr_cache
+                q_cached = img_quality_cache.get(sha, "__MISS__") if check_image_quality else None
+            need_gate_or_encode = not already_ocr_cached
+            if q_cached != "__MISS__" and q_cached is not None:
+                return q_cached, True, None
+            if q_cached == "__MISS__" or need_gate_or_encode:
+                q_err, gate_has_text, payload = _inspect_pair_image_bytes(
+                    raw,
+                    min_res=min_image_resolution if q_cached == "__MISS__" else 0,
+                    min_std=min_image_std if q_cached == "__MISS__" else 0.0,
+                    min_edge_sharpness=min_edge_sharpness if q_cached == "__MISS__" else 0.0,
+                    text_gate=text_gate if need_gate_or_encode else None,
+                    encode_payload=need_gate_or_encode and supports_image_payloads,
+                    max_ocr_dimension=max_ocr_dimension,
+                )
+                if check_image_quality and q_cached == "__MISS__":
+                    with state_lock:
+                        img_quality_cache[sha] = q_err
+                return q_err, gate_has_text, payload
+            return None, True, None
+
+        def _prepare_pair_chunk(
+            meta_path: Path,
+        ) -> tuple[
+            str,
+            Path,
+            dict[str, Any] | None,
+            Path | None,
+            Path | None,
+            str | None,
+            str | None,
+            str | None,
+            bool,
+            bool,
+            tuple[str, str] | None,
+            tuple[str, str] | None,
+        ]:
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 if (
@@ -237,46 +335,41 @@ class PreferencePairPIIStage(Stage):
                     or not isinstance(meta.get("prompt"), str)
                     or not meta["prompt"].strip()
                 ):
-                    return "skip", meta_path, None, None, None, None, None, None
+                    return "skip", meta_path, None, None, None, None, None, None, True, True, None, None
                 pa = _safe_path(meta_path.parent, meta.get("image_a"))
                 pb = _safe_path(meta_path.parent, meta.get("image_b"))
                 if pa is None or pb is None:
-                    return "err", meta_path, meta, None, None, None, None, "Preference pair image path is missing or unsafe"
+                    return (
+                        "err",
+                        meta_path,
+                        meta,
+                        None,
+                        None,
+                        None,
+                        None,
+                        "Preference pair image path is missing or unsafe",
+                        True,
+                        True,
+                        None,
+                        None,
+                    )
                 raw_a = pa.read_bytes()
                 ha = hashlib.sha256(raw_a).hexdigest()
-                if check_image_quality:
-                    q_err_a = img_quality_cache.get(ha, "__MISS__")
-                    if q_err_a == "__MISS__":
-                        q_err_a = _inspect_pair_image_bytes(
-                            raw_a,
-                            min_res=min_image_resolution,
-                            min_std=min_image_std,
-                            min_edge_sharpness=min_edge_sharpness,
-                        )
-                        img_quality_cache[ha] = q_err_a
-                    if q_err_a is not None:
-                        return "reject", meta_path, meta, None, None, None, None, f"image_a:{q_err_a}"
+                q_err_a, gate_a, payload_a = _inspect_cached_or_live(raw_a, ha)
+                if q_err_a is not None:
+                    return "reject", meta_path, meta, None, None, None, None, f"image_a:{q_err_a}", True, True, None, None
 
                 if pa == pb:
-                    hb = ha
+                    hb, gate_b, payload_b = ha, gate_a, payload_a
                 else:
                     raw_b = pb.read_bytes()
                     hb = hashlib.sha256(raw_b).hexdigest()
-                    if check_image_quality:
-                        q_err_b = img_quality_cache.get(hb, "__MISS__")
-                        if q_err_b == "__MISS__":
-                            q_err_b = _inspect_pair_image_bytes(
-                                raw_b,
-                                min_res=min_image_resolution,
-                                min_std=min_image_std,
-                                min_edge_sharpness=min_edge_sharpness,
-                            )
-                            img_quality_cache[hb] = q_err_b
-                        if q_err_b is not None:
-                            return "reject", meta_path, meta, None, None, None, None, f"image_b:{q_err_b}"
-                return "ok", meta_path, meta, pa, pb, ha, hb, None
+                    q_err_b, gate_b, payload_b = _inspect_cached_or_live(raw_b, hb)
+                    if q_err_b is not None:
+                        return "reject", meta_path, meta, None, None, None, None, f"image_b:{q_err_b}", True, True, None, None
+                return "ok", meta_path, meta, pa, pb, ha, hb, None, gate_a, gate_b, payload_a, payload_b
             except Exception as err:
-                return "err", meta_path, None, None, None, None, None, str(err)
+                return "err", meta_path, None, None, None, None, None, str(err), True, True, None, None
 
         def _write_meta_atomic(meta_path: Path, meta: dict[str, Any]) -> None:
             temp_meta = meta_path.with_name(f".{meta_path.name}.{uuid.uuid4().hex}.tmp")
@@ -297,7 +390,8 @@ class PreferencePairPIIStage(Stage):
         ) -> tuple[bool, str | None]:
             try:
                 detections: list[str] = []
-                for image_path, regs in ((pa, regions_a), (pb, regions_b)):
+                targets = ((pa, regions_a),) if pa == pb else ((pa, regions_a), (pb, regions_b))
+                for image_path, regs in targets:
                     success, found = _redact_image(image_path, regs, patterns)
                     if not success:
                         raise RuntimeError("PII was detected without a valid redaction region")
@@ -317,13 +411,26 @@ class PreferencePairPIIStage(Stage):
                     log.error("preference_pair_pii_status_write_failed", metadata=str(meta_path), error=str(write_error))
                 return False, str(error)
 
+        async def _call_batch_ocr(
+            paths: list[Path],
+            payloads: list[tuple[str, str] | None],
+            *,
+            use_pii_mode: bool,
+            tokens_cap: int,
+        ) -> list[Any]:
+            kwargs: dict[str, Any] = {}
+            if supports_max_tokens:
+                kwargs["max_tokens"] = tokens_cap
+            if supports_pii_mode:
+                kwargs["pii_mode"] = use_pii_mode
+            if supports_max_dimension:
+                kwargs["max_dimension"] = max_ocr_dimension
+            if supports_image_payloads:
+                kwargs["image_payloads"] = payloads
+            return await ocr.batch_extract_text(paths, **kwargs)
+
         import concurrent.futures
 
-        batch_size = max(128, int(stage_cfg.get("batch_size", 512)))
-        ocr_sub_batch = max(16, int(stage_cfg.get("ocr_sub_batch_size", 64)))
-        ocr_concurrency = max(4, int(stage_cfg.get("ocr_concurrency", 8)))
-        max_ocr_tokens = int(stage_cfg.get("max_ocr_tokens", 1024))
-        supports_max_tokens = "max_tokens" in inspect.signature(ocr.batch_extract_text).parameters
         disabled_sources = {
             name for name, spec in getattr(config, "datasets", {}).items()
             if getattr(spec, "enabled", True) is False
@@ -349,6 +456,15 @@ class PreferencePairPIIStage(Stage):
                 else:
                     prep = await pending_prep
 
+                # Drain prior chunk's atomic image replacements before starting next_chunk reads
+                if pending_fin is not None:
+                    for was_processed, _err in await pending_fin:
+                        if was_processed:
+                            processed += 1
+                        else:
+                            failed += 1
+                    pending_fin = None
+
                 next_chunk = meta_paths[start + batch_size : start + 2 * batch_size]
                 pending_prep = (
                     loop.run_in_executor(None, lambda c: list(executor.map(_prepare_pair_chunk, c)), next_chunk)
@@ -356,9 +472,10 @@ class PreferencePairPIIStage(Stage):
                     else None
                 )
 
-                unique_ocr_needed: dict[str, Path] = {}
+                unique_ocr_needed: dict[str, tuple[Path, tuple[str, str] | None]] = {}
                 ready_pairs: list[tuple[Path, dict[str, Any], Path, Path, str, str]] = []
-                for status, m_path, meta, pa, pb, ha, hb, err in prep:
+                new_lines: list[str] = []
+                for status, m_path, meta, pa, pb, ha, hb, err, gate_a, gate_b, payload_a, payload_b in prep:
                     if status == "skip":
                         continue
                     if status == "reject":
@@ -382,35 +499,75 @@ class PreferencePairPIIStage(Stage):
                             except Exception:
                                 pass
                         continue
-                    if ha not in ocr_cache and ha not in unique_ocr_needed:
-                        unique_ocr_needed[ha] = pa
-                    if hb not in ocr_cache and hb not in unique_ocr_needed:
-                        unique_ocr_needed[hb] = pb
+                    for img_hash, img_path, gate_hit, payload in (
+                        (ha, pa, gate_a, payload_a),
+                        (hb, pb, gate_b, payload_b),
+                    ):
+                        assert img_hash is not None and img_path is not None
+                        with state_lock:
+                            cached_hit = img_hash in ocr_cache
+                        if cached_hit or img_hash in unique_ocr_needed:
+                            continue
+                        if not gate_hit:
+                            gate_skipped += 1
+                            with state_lock:
+                                ocr_cache[img_hash] = []
+                            new_lines.append(json.dumps({"sha": img_hash, "text_regions": [], "gate": "clean"}, ensure_ascii=False))
+                        else:
+                            unique_ocr_needed[img_hash] = (img_path, payload)
                     ready_pairs.append((m_path, meta, pa, pb, ha, hb))
 
                 if unique_ocr_needed:
                     ocr_items = list(unique_ocr_needed.items())
-                    paths = [p for _, p in ocr_items]
-                    try:
-                        outs = (
-                            await ocr.batch_extract_text(paths, max_tokens=max_ocr_tokens)
-                            if supports_max_tokens
-                            else await ocr.batch_extract_text(paths)
-                        )
-                    except Exception:
-                        outs = [None] * len(ocr_items)
-                    new_lines: list[str] = []
-                    for (sha, _), out in zip(ocr_items, outs):
+                    outs: list[Any] = []
+                    for sb_start in range(0, len(ocr_items), ocr_sub_batch):
+                        sub_items = ocr_items[sb_start : sb_start + ocr_sub_batch]
+                        sub_paths = [p for _, (p, _) in sub_items]
+                        sub_payloads = [pl for _, (_, pl) in sub_items]
+                        ocr_requests += len(sub_paths)
+                        try:
+                            sub_outs = await _call_batch_ocr(
+                                sub_paths,
+                                sub_payloads,
+                                use_pii_mode=lean_pii_prompt,
+                                tokens_cap=max_ocr_tokens,
+                            )
+                        except Exception:
+                            sub_outs = [None] * len(sub_items)
+                        outs.extend(sub_outs)
+
+                    if supports_pii_mode and lean_pii_prompt:
+                        retry_indices = [idx for idx, out in enumerate(outs) if out is None]
+                        if retry_indices:
+                            retry_paths = [ocr_items[idx][1][0] for idx in retry_indices]
+                            retry_payloads = [ocr_items[idx][1][1] for idx in retry_indices]
+                            ocr_retried += len(retry_indices)
+                            try:
+                                retry_outs = await _call_batch_ocr(
+                                    retry_paths,
+                                    retry_payloads,
+                                    use_pii_mode=False,
+                                    tokens_cap=max(max_ocr_tokens, 512),
+                                )
+                            except Exception:
+                                retry_outs = [None] * len(retry_indices)
+                            for idx, r_out in zip(retry_indices, retry_outs, strict=True):
+                                if r_out is not None:
+                                    outs[idx] = r_out
+
+                    for (sha, _), out in zip(ocr_items, outs, strict=True):
                         if out is not None:
                             regs = out.model_dump().get("text_regions", [])
-                            ocr_cache[sha] = regs
+                            with state_lock:
+                                ocr_cache[sha] = regs
                             new_lines.append(json.dumps({"sha": sha, "text_regions": regs}, ensure_ascii=False))
-                    if new_lines:
-                        def _append_cache(lines=new_lines):
-                            cache_path.parent.mkdir(parents=True, exist_ok=True)
-                            with cache_path.open("a", encoding="utf-8") as cf:
-                                cf.write("\n".join(lines) + "\n")
-                        await loop.run_in_executor(executor, _append_cache)
+
+                if new_lines:
+                    def _append_cache(lines=new_lines):
+                        cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        with cache_path.open("a", encoding="utf-8") as cf:
+                            cf.write("\n".join(lines) + "\n")
+                    await loop.run_in_executor(executor, _append_cache)
 
                 to_finalize = []
                 for m_path, meta, pa, pb, ha, hb in ready_pairs:
@@ -422,19 +579,9 @@ class PreferencePairPIIStage(Stage):
                         meta["text_pii_scrubbed"] = False
                         await loop.run_in_executor(executor, _write_meta_atomic, m_path, meta)
                         continue
-                    to_finalize.append((
-                        m_path, meta, pa, pb,
-                        res_a,
-                        res_b,
-                    ))
+                    to_finalize.append((m_path, meta, pa, pb, res_a, res_b))
 
                 if to_finalize:
-                    if pending_fin is not None:
-                        for was_processed, _err in await pending_fin:
-                            if was_processed:
-                                processed += 1
-                            else:
-                                failed += 1
                     pending_fin = loop.run_in_executor(
                         None,
                         lambda items: list(executor.map(lambda it: _finalize_pair(*it), items)),
@@ -455,5 +602,8 @@ class PreferencePairPIIStage(Stage):
             "text_pii_scrubbed": processed,
             "quality_rejected": excluded,
             "failed": failed,
+            "gate_skipped": gate_skipped,
+            "ocr_requests": ocr_requests,
+            "ocr_retried": ocr_retried,
         }
         return result

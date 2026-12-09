@@ -533,4 +533,111 @@ class TestPreferencePairsSafetyGate:
         dis1 = json.loads((pref_root / "hpdv2" / "disabled1.json").read_text(encoding="utf-8"))
         assert "text_pii_scrubbed" not in dis1
 
+    async def test_s01_7_text_gate_skips_clean_forwards_payloads_and_rescues_fallback(
+        self, config, manifest
+    ):
+        """s01_7 uses TextPresenceGate to skip blank-text images, passes image_payloads + pii_mode, catches slack/sk-proj tokens, and rescues partial None."""
+        from data_forge.stages.s01_7_preference_pair_pii import PreferencePairPIIStage
+        from data_forge.utils.text_gate import TextPresenceGate
+
+        pref_root = config.resolved_paths["preference_pairs"]
+        _configure_preference_source(config, "hpdv2")
+        config.stages["s01_7_preference_pair_pii"] = {
+            "batch_size": 128,
+            "max_ocr_tokens": 384,
+            "max_ocr_dimension": 640,
+            "lean_pii_prompt": True,
+            "text_presence_gate": "auto",
+        }
+        config.stages["s05_5_pii_text_redact"] = {
+            "redaction_token": "[REDACTED]",
+            "regex_patterns": {"email": r"[\w.+-]+@[\w-]+\.[\w.]+"},
+        }
+
+        _write_pair(pref_root, "hpdv2", "g1", color_a=(200, 10, 10), color_b=(10, 200, 10))
+        _write_pair(pref_root, "hpdv2", "same1", color_a=(15, 15, 220), color_b=(15, 15, 220))
+        same_mp = pref_root / "hpdv2" / "same1.json"
+        same_d = json.loads(same_mp.read_text(encoding="utf-8"))
+        same_d["image_b"] = same_d["image_a"]
+        same_mp.write_text(json.dumps(same_d), encoding="utf-8")
+
+        for pid, prompt in (
+            ("g1", "token sk-proj-abcdefghijklmnopqrstuvwx and xoxb-123456789012-abcd"),
+            ("same1", "clean prompt"),
+        ):
+            mp = pref_root / "hpdv2" / f"{pid}.json"
+            d = json.loads(mp.read_text(encoding="utf-8"))
+            d["prompt"] = prompt
+            d["dedup_status"] = "unique"
+            d["safety_tier"] = "safe"
+            d["pii_scrubbed"] = True
+            mp.write_text(json.dumps(d), encoding="utf-8")
+
+        # Gate returns False (no text) for pure green image (10,200,10) and True otherwise
+        class _FakeGate:
+            enabled = True
+
+            def has_text(self, rgb_array):
+                return not (rgb_array[0, 0, 1] > 150 and rgb_array[0, 0, 0] < 50)
+
+        @dataclass
+        class _FakeOCR:
+            text_regions: list
+
+            def model_dump(self):
+                return {"text_regions": self.text_regions}
+
+        calls: list[dict] = []
+
+        async def _fake_batch_ocr(
+            image_paths,
+            max_tokens=None,
+            *,
+            pii_mode=False,
+            max_dimension=768,
+            image_payloads=None,
+        ):
+            calls.append({
+                "paths": [p.name for p in image_paths],
+                "max_tokens": max_tokens,
+                "pii_mode": pii_mode,
+                "max_dimension": max_dimension,
+                "payload_count": sum(1 for pl in (image_payloads or []) if pl is not None),
+            })
+            if pii_mode:
+                # Fail second item once to exercise fallback rescue path cleanly
+                return [
+                    _FakeOCR([{"text": "xoxb-123456789012-abcdef", "bbox": [0.0, 0.0, 0.5, 0.5]}]),
+                    None,
+                ]
+            return [_FakeOCR([])]
+
+        with (
+            patch("data_forge.stages.s01_7_preference_pair_pii.TextPresenceGate", return_value=_FakeGate()),
+            patch("data_forge.stages.s01_7_preference_pair_pii.OCREngine") as MockOCR,
+        ):
+            MockOCR.return_value.batch_extract_text = _fake_batch_ocr
+            res = await PreferencePairPIIStage().run(manifest, config, [], engine=object())
+
+        assert res.records_processed == 2
+        assert res.records_failed == 0
+        assert res.metadata["gate_skipped"] == 1
+        assert res.metadata["ocr_retried"] == 1
+        assert len(calls) == 2
+        assert calls[0]["pii_mode"] is True
+        assert calls[0]["max_dimension"] == 640
+        assert calls[0]["payload_count"] == 2
+        assert "g1_b.png" not in calls[0]["paths"]  # gated green image skipped before VLM
+        assert calls[1]["pii_mode"] is False  # fallback rescue call
+
+        g1 = json.loads((pref_root / "hpdv2" / "g1.json").read_text(encoding="utf-8"))
+        assert "sk-proj-" not in g1["prompt"]
+        assert "xoxb-" not in g1["prompt"]
+        assert "slack_token" in g1["pii_detections"]
+
+        # Verify TextPresenceGate fail-open and fallback behavior directly
+        gate_auto = TextPresenceGate(mode="none")
+        assert gate_auto.enabled is False
+        assert gate_auto.has_text(__import__("numpy").zeros((8, 8, 3), dtype="uint8")) is True
+
 

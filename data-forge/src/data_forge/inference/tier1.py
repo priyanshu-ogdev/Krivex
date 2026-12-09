@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 from data_forge.config import PipelineConfig
 from data_forge.inference.client import InferenceClient
@@ -104,6 +105,8 @@ class Tier1Engine:
         image_path: Path,
         source_caption_hint: str | None = None,
         image_payload: tuple[str, str] | None = None,
+        temperature: float | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> CaptionOutput | None:
         prompt = self._config.get_prompt("recaption")
         # New: fold in the source dataset's own caption/label (e.g.
@@ -120,33 +123,45 @@ class Tier1Engine:
                 f"label/caption for reference (verify and expand on it, "
                 f"don't just repeat it verbatim): \"{source_caption_hint}\""
             )
-        result = await self._client.complete(
-            prompt=prompt,
-            image_path=image_path,
-            image_payload=image_payload,
-            schema=CaptionOutput,
-            max_tokens=self._config.get_stage("s05_recaption").get(
+        kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "image_path": image_path,
+            "image_payload": image_payload,
+            "schema": CaptionOutput,
+            "max_tokens": self._config.get_stage("s05_recaption").get(
                 "max_caption_tokens", 512
             ),
-        )
+        }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if extra_body is not None:
+            kwargs["extra_body"] = extra_body
+        result = await self._client.complete(**kwargs)
         return result if isinstance(result, CaptionOutput) else None
 
     async def extract_structure(
         self,
         image_path: Path,
         image_payload: tuple[str, str] | None = None,
+        temperature: float | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> StructureOutput | None:
         prompt = self._config.get_prompt("structural_extraction")
-        result = await self._client.complete(
-            prompt=prompt,
-            image_path=image_path,
-            image_payload=image_payload,
-            schema=StructureOutput,
-            max_tokens=self._config.get_stage("s06_structure").get(
+        kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "image_path": image_path,
+            "image_payload": image_payload,
+            "schema": StructureOutput,
+            "max_tokens": self._config.get_stage("s06_structure").get(
                 "max_structure_tokens", 2048
             ),
-            max_dimension=896,
-        )
+            "max_dimension": 896,
+        }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if extra_body is not None:
+            kwargs["extra_body"] = extra_body
+        result = await self._client.complete(**kwargs)
         return result if isinstance(result, StructureOutput) else None
 
     async def verify_license(
@@ -170,6 +185,9 @@ class Tier1Engine:
         image_path: Path,
         caption: str,
         structure_json: str,
+        image_payload: tuple[str, str] | None = None,
+        temperature: float | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> AuditOutput | None:
         from data_forge.inference.structured_output import AuditCaptionOutput, AuditStructureOutput
 
@@ -179,18 +197,28 @@ class Tier1Engine:
         structure_prompt = self._config.get_prompt("audit_structure")
         structure_full_prompt = f"{structure_prompt}\n\n## Structure to Verify\n{structure_json}"
 
+        extra_kw: dict[str, Any] = {}
+        if image_payload is not None:
+            extra_kw["image_payload"] = image_payload
+        if temperature is not None:
+            extra_kw["temperature"] = temperature
+        if extra_body is not None:
+            extra_kw["extra_body"] = extra_body
+
         caption_result, structure_result = await asyncio.gather(
             self._client.complete(
                 prompt=caption_full_prompt,
                 image_path=image_path,
                 schema=AuditCaptionOutput,
                 max_tokens=1024,
+                **extra_kw,
             ),
             self._client.complete(
                 prompt=structure_full_prompt,
                 image_path=image_path,
                 schema=AuditStructureOutput,
                 max_tokens=1024,
+                **extra_kw,
             ),
         )
 

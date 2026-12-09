@@ -183,4 +183,29 @@ class TestRobustJSONParsing:
         assert out.text_regions[0].text == "Login"
         assert out.text_regions[1].text == "Password"
 
+    def test_ocr_text_region_normalizes_qwen_aliases_and_default_role(self):
+        data = {
+            "text_regions": [
+                {"content": "Call 800-555-0199", "bbox_2d": [100, 200, 400, 260]},
+            ],
+            "confidence": 0.92,
+        }
+        out = OCROutput.model_validate(data)
+        assert len(out.text_regions) == 1
+        assert out.text_regions[0].text == "Call 800-555-0199"
+        assert out.text_regions[0].bbox == [0.1, 0.2, 0.4, 0.26]
+        assert out.text_regions[0].role == "other"
+
+    def test_ocr_pii_output_schema_lean_and_list_fallback(self):
+        from data_forge.inference.structured_output import OCRPIIOutput
+
+        out = OCRPIIOutput.model_validate([
+            {"text": "alice@example.com", "box": [0.1, 0.2, 0.5, 0.25]},
+            {"text": "As an AI model", "bbox": [0.0, 0.0, 0.5, 0.1]},
+            {"text": "degenerate", "bbox": [0.3, 0.3, 0.3, 0.3]},
+        ])
+        assert len(out.text_regions) == 1
+        assert out.text_regions[0].text == "alice@example.com"
+        assert out.text_regions[0].bbox == [0.1, 0.2, 0.5, 0.25]
+
 

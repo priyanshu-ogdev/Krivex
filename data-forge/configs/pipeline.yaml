@@ -55,11 +55,17 @@ stages:
     max_concurrent_pairs: 512
   s01_7_preference_pair_pii:
     enabled: true
-    max_concurrent_pairs: 64
     batch_size: 512
-    ocr_concurrency: 8
-    ocr_sub_batch_size: 64
-    max_ocr_tokens: 1024
+    ocr_sub_batch_size: 512
+    max_ocr_tokens: 384
+    max_ocr_dimension: 768
+    lean_pii_prompt: true
+    text_presence_gate: auto
+    text_gate_det_box_thresh: 0.45
+    text_gate_det_thresh: 0.25
+    text_gate_det_limit_side_len: 736
+    text_gate_min_rec_conf: 0.0
+    text_gate_min_alnum_chars: 1
     min_image_resolution: 256
     min_image_std: 4.0
     min_edge_sharpness: 0.04
@@ -140,7 +146,7 @@ stages:
     canny_low_threshold: 50
     canny_high_threshold: 150
     vae_batch_size: 64
-    encode_zimage_latents: true
+    encode_zimage_latents: false
     encode_qwen_latents: true
   s08_5_dpo_encoding:
     enabled: false

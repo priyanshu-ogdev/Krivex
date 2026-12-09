@@ -6,6 +6,7 @@ import asyncio
 from typing import Any, ClassVar
 
 from data_forge.config import PipelineConfig
+from data_forge.inference.client import accepts_explicit_kwarg, get_global_image_cache
 from data_forge.inference.ocr import OCREngine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
@@ -58,6 +59,13 @@ class OCREnrichmentStage(Stage):
                 return result
 
         ocr = OCREngine(engine, config) if (needs_ocr and engine is not None) else None
+        cache = get_global_image_cache()
+        supports_payload = ocr is not None and accepts_explicit_kwarg(ocr.extract_text, "image_payload")
+        supports_retry_tuning = (
+            ocr is not None
+            and accepts_explicit_kwarg(ocr.extract_text, "temperature")
+            and accepts_explicit_kwarg(ocr.extract_text, "extra_body")
+        )
         processed = failed = 0
 
         async def _process(rec):
@@ -84,9 +92,23 @@ class OCREnrichmentStage(Stage):
             except Exception as e:
                 return rec.id, rec.status, None, f"Image path resolution failed: {e}"
 
+            cached_payload: tuple[str, str] | None = None
+            if supports_payload:
+                exists_ok, cached_payload = await asyncio.to_thread(
+                    cache.stat_and_get_payload, img_path, max_dimension=1024
+                )
+                if not exists_ok:
+                    return rec.id, rec.status, None, "Image missing"
+
             for attempt in range(3):
                 try:
-                    ocr_out = await ocr.extract_text(img_path)
+                    ocr_kw: dict[str, Any] = {}
+                    if supports_payload and cached_payload is not None:
+                        ocr_kw["image_payload"] = cached_payload
+                    if attempt > 0 and supports_retry_tuning:
+                        ocr_kw["temperature"] = 0.0
+                        ocr_kw["extra_body"] = {"repetition_penalty": 1.08}
+                    ocr_out = await ocr.extract_text(img_path, **ocr_kw)  # type: ignore[union-attr]
                     if ocr_out is not None:
                         break
                 except Exception as e:

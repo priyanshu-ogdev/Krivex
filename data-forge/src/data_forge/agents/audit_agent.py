@@ -10,11 +10,14 @@ Implements ensemble disagreement escalation to Tier-2.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
+from pathlib import Path
 from typing import Any
 
 from data_forge.config import PipelineConfig
+from data_forge.inference.client import accepts_explicit_kwarg, get_global_image_cache
 from data_forge.inference.structured_output import AuditOutput
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import ManifestRecord
@@ -99,12 +102,35 @@ class AuditAgent:
         caption = record.caption or ""
         structure_json = json.dumps(record.structure_output) if record.structure_output else "{}"
 
-        result = await tier1_engine.audit_record(
-            image_path=image_path,
-            caption=caption,
-            structure_json=structure_json,
+        supports_payload = accepts_explicit_kwarg(tier1_engine.audit_record, "image_payload")
+        supports_retry_tuning = (
+            accepts_explicit_kwarg(tier1_engine.audit_record, "temperature")
+            and accepts_explicit_kwarg(tier1_engine.audit_record, "extra_body")
         )
-        return result
+        cached_payload: tuple[str, str] | None = None
+        if supports_payload:
+            exists_ok, cached_payload = await asyncio.to_thread(
+                get_global_image_cache().stat_and_get_payload, image_path, max_dimension=768
+            )
+            if not exists_ok:
+                log.warning("audit_image_missing", record_id=record.id, path=str(image_path))
+                return None
+
+        for attempt in range(2):
+            audit_kw: dict[str, Any] = {
+                "image_path": image_path,
+                "caption": caption,
+                "structure_json": structure_json,
+            }
+            if supports_payload and cached_payload is not None:
+                audit_kw["image_payload"] = cached_payload
+            if attempt > 0 and supports_retry_tuning:
+                audit_kw["temperature"] = 0.0
+                audit_kw["extra_body"] = {"repetition_penalty": 1.08}
+            result = await tier1_engine.audit_record(**audit_kw)
+            if result is not None:
+                return result
+        return None
 
     def check_ensemble_disagreement(
         self,

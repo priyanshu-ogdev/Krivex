@@ -22,7 +22,7 @@ import time
 from typing import Any, TypeVar
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from data_forge.logging_setup import get_logger
 
@@ -271,6 +271,18 @@ def accepts_kwarg(fn: Any, kwarg: str) -> bool:
     return kwarg in sig.parameters or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
+
+
+def accepts_explicit_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True only when `kwarg` is an explicit named parameter (skips bare AsyncMock **kwargs)."""
+    target = getattr(fn, "side_effect", None)
+    if callable(target):
+        fn = target
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters
 
 
 _GLOBAL_IMAGE_CACHE = ImagePayloadCache(max_size=65536)
@@ -637,6 +649,8 @@ class InferenceClient:
         schema: type[T] | None = None,
         max_tokens: int = 2048,
         temperature: float = 0.1,
+        max_dimension: int = 768,
+        retry_on_validation_error: int = 0,
     ) -> list[dict[str, Any] | T | None]:
         """Process a batch of items through the model.
 
@@ -648,6 +662,8 @@ class InferenceClient:
             schema: Optional Pydantic model for structured output.
             max_tokens: Max tokens per response.
             temperature: Sampling temperature.
+            max_dimension: Max visual encoding dimension when fallback-reading from disk.
+            retry_on_validation_error: Retries at temperature=0.0 on JSON/schema failures.
 
         Returns:
             List of results (None for failed items).
@@ -668,6 +684,10 @@ class InferenceClient:
         started_at = time.monotonic()
         results: list[dict[str, Any] | T | None] = [None] * len(items)
         next_index = 0
+        complete_sig = inspect.signature(self.complete).parameters
+        supports_payload = "image_payload" in complete_sig
+        supports_max_dim = "max_dimension" in complete_sig
+        supports_extra_body = "extra_body" in complete_sig
 
         async def _worker() -> None:
             nonlocal next_index
@@ -679,6 +699,7 @@ class InferenceClient:
                 image_path = item.get("_image_path")
                 if image_path:
                     image_path = Path(image_path)
+                image_payload = item.get("_image_payload")
                 results[item_index] = await self._safe_complete(
                     prompt=prompt,
                     image_path=image_path,
@@ -686,6 +707,11 @@ class InferenceClient:
                     max_tokens=max_tokens,
                     temperature=temperature,
                     item_id=item.get("_id", "unknown"),
+                    image_payload=image_payload if supports_payload else None,
+                    max_dimension=max_dimension if supports_max_dim else 768,
+                    forward_max_dimension=supports_max_dim and max_dimension != 768,
+                    forward_extra_body=supports_extra_body,
+                    retry_on_validation_error=retry_on_validation_error,
                 )
 
         await asyncio.gather(
@@ -715,24 +741,55 @@ class InferenceClient:
         max_tokens: int,
         temperature: float,
         item_id: str,
+        image_payload: tuple[str, str] | None = None,
+        max_dimension: int = 768,
+        forward_max_dimension: bool = False,
+        forward_extra_body: bool = False,
+        retry_on_validation_error: int = 0,
     ) -> dict[str, Any] | T | None:
-        """Complete with error handling — returns None on failure."""
-        try:
-            return await self.complete(
-                prompt=prompt,
-                image_path=image_path,
-                schema=schema,
-                max_tokens=max_tokens,
-                temperature=temperature,
-            )
-        except Exception as e:
-            log.error(
-                "inference_failed",
-                item_id=item_id,
-                error=str(e),
-                error_type=type(e).__name__,
-            )
-            return None
+        """Complete with error handling and optional schema-validation retry."""
+        max_attempts = 1 + max(0, int(retry_on_validation_error))
+        for attempt in range(max_attempts):
+            try:
+                kwargs: dict[str, Any] = {
+                    "prompt": prompt,
+                    "image_path": image_path,
+                    "schema": schema,
+                    "max_tokens": max_tokens,
+                    "temperature": 0.0 if attempt > 0 else temperature,
+                }
+                if image_payload is not None:
+                    kwargs["image_payload"] = image_payload
+                if forward_max_dimension:
+                    kwargs["max_dimension"] = max_dimension
+                if attempt > 0 and forward_extra_body:
+                    kwargs["extra_body"] = {"repetition_penalty": 1.08}
+                return await self.complete(**kwargs)
+            except (ValidationError, json.JSONDecodeError) as e:
+                if attempt + 1 < max_attempts:
+                    log.debug(
+                        "inference_validation_retry",
+                        item_id=item_id,
+                        attempt=attempt + 1,
+                        error_type=type(e).__name__,
+                    )
+                    continue
+                log.error(
+                    "inference_failed",
+                    item_id=item_id,
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+                return None
+            except Exception as e:
+                log.error(
+                    "inference_failed",
+                    item_id=item_id,
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+                return None
+        return None
 
     async def _build_messages(
         self,

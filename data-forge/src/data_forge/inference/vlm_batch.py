@@ -8,16 +8,21 @@ disk I/O, base64 encoding cycles, and Vision Transformer prefill recomputations.
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
 from pathlib import Path
-import re
 from typing import Any
 
 from data_forge.config import PipelineConfig
 from data_forge.data.schema_validator import SchemaValidator
-from data_forge.inference.client import ImagePayloadCache, InferenceClient, get_global_image_cache
+from data_forge.inference.client import (
+    ImagePayloadCache,
+    InferenceClient,
+    accepts_explicit_kwarg,
+    get_global_image_cache,
+)
 from data_forge.inference.ocr import OCREngine
-from data_forge.inference.structured_output import CaptionOutput, OCROutput, StructureOutput
+from data_forge.inference.structured_output import CaptionOutput, StructureOutput
 from data_forge.inference.tier1 import Tier1Engine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import ManifestRecord
@@ -161,12 +166,20 @@ class VLMUnifiedPassCoordinator:
             return None
 
         payload_to_use = ctx.image_payload if structure_payload is None else structure_payload
+        supports_retry_tuning = (
+            accepts_explicit_kwarg(self.tier1.extract_structure, "temperature")
+            and accepts_explicit_kwarg(self.tier1.extract_structure, "extra_body")
+        )
         structure_out = None
         for attempt in range(self.max_structure_retries + 1):
             try:
+                struct_kw: dict[str, Any] = {"image_payload": payload_to_use}
+                if attempt > 0 and supports_retry_tuning:
+                    struct_kw["temperature"] = 0.0
+                    struct_kw["extra_body"] = {"repetition_penalty": 1.08}
                 structure_out = await self.tier1.extract_structure(
                     ctx.image_path,
-                    image_payload=payload_to_use,
+                    **struct_kw,
                 )
                 if structure_out is not None:
                     out_dict = structure_out.model_dump()
@@ -271,16 +284,26 @@ class VLMUnifiedPassCoordinator:
         ctx.source_caption = resolve_caption_hint(ds, rec.source_caption)
 
         # Build concurrent tasks
+        cap_retry_tuning = (
+            accepts_explicit_kwarg(self.tier1.generate_caption, "temperature")
+            and accepts_explicit_kwarg(self.tier1.generate_caption, "extra_body")
+        )
         async def _caption_task(hint_override: str | None = None) -> CaptionOutput | None:
             if not run_recaption:
                 return None
             eff_hint = ctx.source_caption if hint_override is None else hint_override
             for attempt in range(3):
                 try:
+                    cap_kw: dict[str, Any] = {
+                        "source_caption_hint": eff_hint,
+                        "image_payload": ctx.image_payload,
+                    }
+                    if attempt > 0 and cap_retry_tuning:
+                        cap_kw["temperature"] = 0.0
+                        cap_kw["extra_body"] = {"repetition_penalty": 1.08}
                     res = await self.tier1.generate_caption(
                         ctx.image_path,  # type: ignore[arg-type]
-                        source_caption_hint=eff_hint,
-                        image_payload=ctx.image_payload,
+                        **cap_kw,
                     )
                     if res is not None and not is_refusal_caption(getattr(res, "caption", None)):
                         return res
@@ -324,11 +347,19 @@ class VLMUnifiedPassCoordinator:
                     total_text_regions=0,
                     confidence=1.0,
                 )
+            ocr_retry_tuning = (
+                accepts_explicit_kwarg(self.ocr.extract_text, "temperature")
+                and accepts_explicit_kwarg(self.ocr.extract_text, "extra_body")
+            )
             for attempt in range(3):
                 try:
+                    ocr_kw: dict[str, Any] = {"image_payload": ocr_payload}
+                    if attempt > 0 and ocr_retry_tuning:
+                        ocr_kw["temperature"] = 0.0
+                        ocr_kw["extra_body"] = {"repetition_penalty": 1.08}
                     res = await self.ocr.extract_text(
                         ctx.image_path,  # type: ignore[arg-type]
-                        image_payload=ocr_payload,
+                        **ocr_kw,
                     )
                     if res is not None:
                         return res
