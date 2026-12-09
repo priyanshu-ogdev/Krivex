@@ -22,12 +22,12 @@ where theta^- denotes the Exponential Moving Average (EMA) student parameters.
 
 from __future__ import annotations
 
-import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import torch
-import torch.nn.functional as F
+
+from .dora_sota import _normalize_spatial_mask_4d
 
 
 @dataclass
@@ -62,6 +62,16 @@ def pseudo_huber_loss(
     return huber
 
 
+def ict_adaptive_huber_c(latent_shape: tuple[int, ...], *, mean_reduction: bool = True) -> float:
+    """Song & Dhariwal (ICLR 2024) dimensional Pseudo-Huber threshold c = 0.00054 * sqrt(d)."""
+    if mean_reduction:
+        return 0.00054
+    dim = 1
+    for s in latent_shape[1:]:
+        dim *= max(1, int(s))
+    return 0.00054 * (float(dim) ** 0.5)
+
+
 def consistency_scaling(
     timesteps: torch.Tensor, sigma_data: float = 0.5
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -84,13 +94,41 @@ def consistency_flow_step(
     t_curr: float,
     teacher_v: torch.Tensor,
     solver: str = "euler",
+    *,
+    teacher_v_mid: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Takes a numerical ODE step from t_{n+1} (t_next) backwards to t_n (t_curr)
-    using the teacher flow vector field v_phi:
-    x_{t_n} = x_{t_{n+1}} + (t_curr - t_next) * v_phi(x_{t_{n+1}}, t_{n+1})
-    """
+    """Take a 1st-order Euler or 2nd-order Midpoint / RF-Solver ODE step from t_next -> t_curr."""
     dt = t_curr - t_next
+    if solver in ("midpoint", "rf_solver") and teacher_v_mid is not None:
+        return x_next + dt * teacher_v_mid
     return x_next + dt * teacher_v
+
+
+def meanflow_average_velocity_loss(
+    u_pred: torch.Tensor,
+    v_inst: torch.Tensor,
+    du_dt: torch.Tensor,
+    r: torch.Tensor | float,
+    t: torch.Tensor | float,
+    *,
+    huber_c: float = 0.00054,
+    spatial_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """MeanFlow Identity loss (Geng et al., NeurIPS 2025 Oral): u_tgt = sg(v - (t - r) * du/dt)."""
+    dt_val = torch.as_tensor(t, device=u_pred.device, dtype=torch.float32) - torch.as_tensor(
+        r, device=u_pred.device, dtype=torch.float32
+    )
+    if dt_val.ndim == 1:
+        dt_val = dt_val.reshape(-1, *([1] * (u_pred.ndim - 1)))
+    target = (v_inst.float() - dt_val * du_dt.float()).detach()
+    pred_f = u_pred.float()
+    if spatial_mask is not None:
+        m = _normalize_spatial_mask_4d(
+            spatial_mask, pred_f.shape[0], pred_f.shape[-2], pred_f.shape[-1], pred_f.device
+        )
+        m_apply = m.unsqueeze(2) if pred_f.ndim == 5 else m
+        pred_f = pred_f * m_apply + target * (1.0 - m_apply)
+    return pseudo_huber_loss(pred_f, target, c=huber_c)
 
 
 def consistency_distillation_loss(
@@ -102,6 +140,11 @@ def consistency_distillation_loss(
     t_next: float,
     t_curr: float,
     huber_c: float = 0.001,
+    spatial_mask: torch.Tensor | None = None,
+    solver: str = "euler",
+    teacher_v_mid_fn: Callable[[torch.Tensor, float], torch.Tensor] | None = None,
+    ict_weighting: bool = False,
+    euler_flow_parameterization: bool = False,
 ) -> CFMLossOutput:
     """Calculates the Consistency Flow Matching distillation loss for one batch step.
 
@@ -114,6 +157,10 @@ def consistency_distillation_loss(
         t_next: Upper discrete timestep t_{n+1} in (0, 1].
         t_curr: Lower discrete timestep t_n in [0, 1), t_curr < t_next.
         huber_c: Pseudo-Huber loss curvature parameter (default: 0.001).
+        spatial_mask: Optional binary keep-mask zeroing PII blurred regions.
+        solver: ODE integrator ("euler" default, or "midpoint" / "rf_solver" for O(dt^3) accuracy).
+        teacher_v_mid_fn: Optional midpoint teacher velocity oracle when solver="midpoint".
+        ict_weighting: Enable Song & Dhariwal (ICLR 2024) time-interval weighting 1/Delta t.
     """
     device = clean_latent.device
     dtype = clean_latent.dtype
@@ -123,27 +170,53 @@ def consistency_distillation_loss(
     # x_t = (1 - t) * clean + t * noise
     x_next = (1.0 - t_next) * clean_latent + t_next * noise
 
-    # Teacher takes one ODE step from t_{n+1} to t_n
+    # Teacher integrates from t_{n+1} to t_n using Euler or 2nd-order Midpoint (RF-Solver)
     with torch.no_grad():
         v_teacher = teacher_v_fn(x_next, t_next)
-        x_curr_teacher = consistency_flow_step(x_next, t_next, t_curr, v_teacher)
+        v_mid = None
+        if solver in ("midpoint", "rf_solver"):
+            dt = t_curr - t_next
+            x_mid = x_next + 0.5 * dt * v_teacher
+            t_mid = 0.5 * (t_curr + t_next)
+            oracle = teacher_v_mid_fn if teacher_v_mid_fn is not None else teacher_v_fn
+            v_mid = oracle(x_mid, t_mid)
+        x_curr_teacher = consistency_flow_step(x_next, t_next, t_curr, v_teacher, solver=solver, teacher_v_mid=v_mid)
 
     # Dynamic timestep broadcasting matching latent tensor dimensions (4D spatial or 3D sequence)
     t_shape = (bsz,) + (1,) * (clean_latent.ndim - 1)
 
-    # Student evaluates at (x_next, t_next)
     t_next_tensor = torch.full(t_shape, t_next, device=device, dtype=dtype)
-    c_skip_next, c_out_next = consistency_scaling(t_next_tensor)
-    f_student = c_skip_next * x_next + c_out_next * student_net(x_next, t_next_tensor)
+    if euler_flow_parameterization:
+        # When student_net / target_net already return the Flow-Matching Euler clean endpoint
+        # f(x_t, t) = x_t - t * v(x_t, t), boundary condition f(x_0, 0) = x_0 holds directly
+        # without secondary EDM c_skip/c_out rescaling (which would introduce non-zero bias).
+        f_student = student_net(x_next, t_next_tensor)
+    else:
+        c_skip_next, c_out_next = consistency_scaling(t_next_tensor)
+        f_student = c_skip_next * x_next + c_out_next * student_net(x_next, t_next_tensor)
 
     # Target EMA network evaluates at (x_curr_teacher, t_curr)
     with torch.no_grad():
         t_curr_tensor = torch.full(t_shape, t_curr, device=device, dtype=dtype)
-        c_skip_curr, c_out_curr = consistency_scaling(t_curr_tensor)
-        f_target = c_skip_curr * x_curr_teacher + c_out_curr * target_net(x_curr_teacher, t_curr_tensor)
+        if euler_flow_parameterization:
+            f_target = target_net(x_curr_teacher, t_curr_tensor)
+        else:
+            c_skip_curr, c_out_curr = consistency_scaling(t_curr_tensor)
+            f_target = c_skip_curr * x_curr_teacher + c_out_curr * target_net(x_curr_teacher, t_curr_tensor)
 
-    # Pseudo-Huber consistency loss
-    loss = pseudo_huber_loss(f_student, f_target.detach(), c=huber_c)
+    if spatial_mask is not None:
+        m = _normalize_spatial_mask_4d(
+            spatial_mask, f_student.shape[0], f_student.shape[-2], f_student.shape[-1], device
+        )
+        m_apply = m.unsqueeze(2) if f_student.ndim == 5 else m
+        f_stu_masked = f_student.float() * m_apply + f_target.detach().float() * (1.0 - m_apply)
+        loss = pseudo_huber_loss(f_stu_masked, f_target.detach().float(), c=huber_c)
+    else:
+        loss = pseudo_huber_loss(f_student, f_target.detach(), c=huber_c)
+
+    if ict_weighting:
+        dt_scale = min(4.0, 0.25 / max(1e-2, abs(float(t_next) - float(t_curr))))
+        loss = loss * dt_scale
 
     return CFMLossOutput(
         loss=loss,

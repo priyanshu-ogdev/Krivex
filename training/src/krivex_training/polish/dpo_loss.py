@@ -16,9 +16,7 @@ Loss_Total = Loss_DPO + fm_anchor_weight * Loss_anchor(x_w)
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
-from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -61,6 +59,33 @@ def apply_flow_matching_shift(timesteps: torch.Tensor, shift: float = 1.0) -> to
     return (shift * timesteps) / (1.0 + (shift - 1.0) * timesteps)
 
 
+def apply_exponential_dpo_shift(
+    u: torch.Tensor,
+    image_seq_len: int | torch.Tensor,
+    *,
+    base_seq_len: int = 256,
+    max_seq_len: int = 8192,
+    base_shift: float = 0.5,
+    max_shift: float = 0.9,
+) -> torch.Tensor:
+    """Match Qwen-Image-2.1 scheduler's dynamic exponential time shift."""
+    from .dora_sota import apply_exponential_flow_shift, compute_dynamic_flow_shift_mu
+
+    seq_len = (
+        int((image_seq_len.shape[-2] * image_seq_len.shape[-1]) // 4)
+        if isinstance(image_seq_len, torch.Tensor)
+        else int(image_seq_len)
+    )
+    mu = compute_dynamic_flow_shift_mu(
+        seq_len,
+        base_seq_len=base_seq_len,
+        max_seq_len=max_seq_len,
+        base_shift=base_shift,
+        max_shift=max_shift,
+    )
+    return apply_exponential_flow_shift(u, mu)
+
+
 def ema_warmup_decay(step: int, target_decay: float = 0.9995, warmup_steps: int = 2000) -> float:
     """Computes dynamic exponential moving average (EMA) decay rate during initial training steps."""
     if step < warmup_steps:
@@ -79,35 +104,29 @@ def flow_matching_dpo_loss(
     fm_anchor_weight: float = 0.0,
     curriculum_margin: float | None = None,
     pair_margins: torch.Tensor | float | None = None,
+    spatial_mask: torch.Tensor | None = None,
 ) -> FlowMatchingDPOLossOutput:
     """Calculates flow-matching direct preference optimization loss with optional anchor regularization
     and curriculum margin scheduling (Croitoru et al., CVPR 2025).
 
-    Args:
-        policy_v_chosen: Policy MMDiT velocity prediction on chosen UI latent.
-        policy_v_rejected: Policy MMDiT velocity prediction on rejected UI latent.
-        ref_v_chosen: Frozen reference MMDiT velocity prediction on chosen UI latent.
-        ref_v_rejected: Frozen reference MMDiT velocity prediction on rejected UI latent.
-        target_v_chosen: Optimal transport ground-truth velocity for chosen UI latent.
-        target_v_rejected: Optimal transport ground-truth velocity for rejected UI latent.
-        beta: Inverse-temperature preference scale parameter (default: 2000.0).
-        fm_anchor_weight: Anchor MSE regularization on chosen preferred path (Wallace et al., CVPR 2024; Kim et al., NeurIPS 2024).
-        curriculum_margin: Optional CVPR 2025 curriculum margin difficulty threshold.
-        pair_margins: Optional scalar or 1D tensor score differences between chosen and rejected UI candidates.
+    Note: Wallace et al. (CVPR 2024 Eq. 14) writes ``-log sigma(-(beta_paper / 2) * reward_diff)``;
+    our ``beta`` absorbs the 1/2 factor (``beta == beta_paper / 2``) for backward-compatible calibration.
     """
-    # Per-sample MSE loss across spatial and channel dimensions
-    chosen_policy_err = F.mse_loss(policy_v_chosen, target_v_chosen, reduction="none").mean(
-        dim=list(range(1, policy_v_chosen.ndim))
-    )
-    chosen_ref_err = F.mse_loss(ref_v_chosen, target_v_chosen, reduction="none").mean(
-        dim=list(range(1, ref_v_chosen.ndim))
-    )
-    rejected_policy_err = F.mse_loss(policy_v_rejected, target_v_rejected, reduction="none").mean(
-        dim=list(range(1, policy_v_rejected.ndim))
-    )
-    rejected_ref_err = F.mse_loss(ref_v_rejected, target_v_rejected, reduction="none").mean(
-        dim=list(range(1, ref_v_rejected.ndim))
-    )
+    from .dora_sota import _normalize_spatial_mask_4d
+
+    def _masked_err(pred: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
+        sq = F.mse_loss(pred, tgt, reduction="none")
+        if spatial_mask is None:
+            return sq.mean(dim=list(range(1, pred.ndim)))
+        m = _normalize_spatial_mask_4d(spatial_mask, pred.shape[0], pred.shape[-2], pred.shape[-1], pred.device)
+        m_apply = m.unsqueeze(2) if pred.ndim == 5 else m
+        valid = m_apply.sum(dim=list(range(1, pred.ndim))).clamp(min=1.0) * float(pred.shape[1])
+        return (sq * m_apply).sum(dim=list(range(1, pred.ndim))) / valid
+
+    chosen_policy_err = _masked_err(policy_v_chosen, target_v_chosen)
+    chosen_ref_err = _masked_err(ref_v_chosen, target_v_chosen)
+    rejected_policy_err = _masked_err(policy_v_rejected, target_v_rejected)
+    rejected_ref_err = _masked_err(ref_v_rejected, target_v_rejected)
 
     # Implicit reward difference per sample
     chosen_reward = -(chosen_policy_err - chosen_ref_err)

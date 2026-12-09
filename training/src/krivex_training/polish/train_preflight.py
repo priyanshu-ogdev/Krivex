@@ -70,7 +70,12 @@ def _parse_cli_overrides(extra_args: list[str]) -> dict[str, Any]:
     return overrides
 
 
-def preflight(config_path: str | Path, cli_overrides: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str], bool]:
+def preflight(
+    config_path: str | Path,
+    cli_overrides: dict[str, Any] | None = None,
+    *,
+    dry_run: bool = False,
+) -> tuple[dict[str, Any], list[str], bool]:
     raw = load_yaml(config_path)
     if cli_overrides:
         raw.update(cli_overrides)
@@ -83,12 +88,27 @@ def preflight(config_path: str | Path, cli_overrides: dict[str, Any] | None = No
     receipt = audit_prepared_dataset(dataset)
     if receipt["split_counts"].get("train", 0) <= 0:
         raise ValueError("refusing launch with no train records")
+
+    trainer_backend = str(raw.get("trainer_backend") or "diffusers")
+    shard_cache_ready: bool | None = None
+    if trainer_backend == "krivex_sft_dora":
+        cache_dir = Path(str(prepared["cache_dir"]))
+        shard_index = cache_dir / "shard_index.json"
+        shard_cache_ready = shard_index.is_file()
+        if not dry_run and not shard_cache_ready:
+            raise ValueError(
+                f"Precomputed NVMe shard cache missing: {shard_index}. "
+                "Run `python -m krivex_training.polish.precompute_qwen_shards` first."
+            )
+
     command = build_accelerate_command(raw, diffusers_dir)
     print(json.dumps({
         "status": "preflight_ok",
-        "trainer": str(script),
+        "trainer_backend": trainer_backend,
+        "trainer": "krivex_training.polish.train_sft_dora" if trainer_backend == "krivex_sft_dora" else str(script),
         "diffusers_revision_pinned": True,
         "diffusers_checkout_dirty": dirty,
+        "shard_cache_ready": shard_cache_ready,
         "split_counts": receipt["split_counts"],
         "columns": receipt["columns"],
         "command": format_command(command),
@@ -104,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     args, extra = parser.parse_known_args(argv)
     cli_overrides = _parse_cli_overrides(extra) if extra else None
     try:
-        _, command, _ = preflight(args.config, cli_overrides=cli_overrides)
+        _, command, _ = preflight(args.config, cli_overrides=cli_overrides, dry_run=args.dry_run)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"preflight failed: {exc}", file=sys.stderr)
         return 2

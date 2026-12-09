@@ -1,32 +1,13 @@
-# Qwen-Image-2.1 image-conditioned LoRA/DoRA training.
-# Dataset must expose condition_image, image, and caption columns.
-#
-# FIXED & UPGRADED (Phase 0 audit, 48GB A6000 Ada profile):
-#   rank: 32 -> 64  (7B single-stream MMDiT benefits from higher capacity; 32 was a sketch-tier default)
-#   use_dora: true  (Weight-Decomposed Low-Rank Adaptation, Liu et al. ICML 2024; separates magnitude & direction)
-#   train_batch_size: 1 -> 4  (48GB VRAM envelope allows batch 4 with gradient_accumulation_steps 4 -> effective batch 16)
-#   lora_layers: attention (to_k,to_q,to_v,to_out.0) + SwiGLU feedforward projections (img_mlp.gate_layer,img_mlp.proj,img_mlp.out)
-#   lr_scheduler: constant -> cosine  (the pinned trainer has no cosine_with_warmup option)
-#   lr_warmup_steps: 0 -> 200  (protection against gradient spikes on randomly-initialized LoRA weights)
-#   max_train_steps: Dual Operational Profiles:
-#     - Fast Smoke/Test Profile: 1,500 steps (24,000 exposures = ~1.0 epoch on 25,096 balanced pairs; ~25m on A6000)
-#     - Production SFT Convergence Profile: 4,200 steps (~67,200 exposures = ~1.9 epochs on ~35k balanced exposures; ~1.4h on RTX 6000 Ada)
-#       Grounded in Rectified Flow DiT literature (Esser et al. ICML 2024; Liu et al. ICML 2024 DoRA):
-#       optimal convergence window for MMDiT straight-line velocity field adaptation is 1.5–2.5 epochs.
-#   lora_alpha: 32 -> 32  (alpha = rank/2 = 32 is correct for MMDiT; kept intentionally — NOT alpha=rank)
-#   validation: held-out rows are materialized as typed split files; the native
-#               trainer does not implement val_fraction/val_every.
-#
-#   Operational Scaling Formula:
-#     steps = ceil(target_epochs * dataset_size / effective_batch)
-#     effective_batch = train_batch_size * gradient_accumulation_steps = 4 * 4 = 16.
-#     For 2.23 epochs on 25,096 balanced pairs: ceil(2.23 * 25,096 / 16) = 3,500 steps.
-#     (Calibrated post-Rico purge and S12 stratified balance plan: 7,755 Web UI + 8,500 Crello + 6,360 Docs + 2,481 Posters)
+# Qwen-Image-2.1 SOTA SFT DoRA — Standard Linux Profile (rank=64, batch=8)
+# Same Linux NVMe shard caching, 12-bucket sweet spot, FlexAttn, LoRA+, rsLoRA,
+# dynamic flow shift, and latent Sobel edge loss at lower activation memory footprint.
 
+trainer_backend: "krivex_sft_dora"
 diffusers_dir: "./third_party/diffusers"
 pretrained_model_name_or_path: "Qwen/Qwen-Image-2.1"
 pretrained_model_revision: "d26bb61231c349cf6b7896fa83353113880e1ba3"
 dataset_name: "./data/polish_qwen_image21_pairs"
+cache_dir: "./data/qwen_cache"
 instance_prompt: "a polished production UI screen"
 cond_image_column: "condition_image"
 image_column: "image"
@@ -34,79 +15,75 @@ caption_column: "caption"
 output_dir: "./checkpoints/qwen_image21_lora"
 resolution: 1024
 use_aspect_ratio_buckets: true
-# Calibrated 7-bucket manifold across the 400GB corpus (all dimensions multiples of 32 at ~1024^2 total area):
-# - 1024,1024 (1:1 Square)
-# - 768,1344 (9:16 Mobile Portrait, ratio 0.571 ~ Rico 0.5625; reduces distortion from 18.5% down to 1.5%)
-# - 1344,768 (16:9 Desktop Web Banner, ratio 1.750 ~ Figma2Code 1.778; reduces distortion from 15.6% down to 1.5%)
-# - 672,1536 (9:20.6 Mobile Portrait, ratio 0.4375 ~ AndroidControl 1080x2400 / 1440x3120; eliminates vertical crop/squash)
-# - 640,1600 (1:2.5 Tall Web / Figma Vertical UI, ratio 0.40 ~ Figma2Code vertical scrolling designs)
-# - 896,1152 (3:4/4:5 Editorial Document, ratio 0.778 ~ DocLayNet A4/US Letter 0.773; reduces distortion down to 0.6%)
-# - 1152,896 (4:3 Tablet Landscape, ratio 1.286)
-# - 832,1248 (2:3 Marketing Card Portrait, ratio 0.667 ~ Crello)
-# - 1248,832 (3:2 Marketing Card Landscape, ratio 1.500)
-aspect_ratio_buckets: "1024,1024;768,1344;1344,768;672,1536;640,1600;832,1248;1248,832;896,1152;1152,896"
+aspect_ratio_buckets: "1024,1024;768,1376;800,1280;896,1184;832,1248;1184,896;1216,864;1248,832;1376,768;1504,672;1664,640;672,1536"
+center_crop: true
 random_flip: false
-train_batch_size: 4
-gradient_accumulation_steps: 4
+
+train_batch_size: 8
+gradient_accumulation_steps: 2      # effective batch = 16
 gradient_checkpointing: true
-learning_rate: 1.0e-4
-lr_scheduler: "cosine"
-# 200 steps for fast 1.5k-step smoke test. Scale to 350 steps (--lr_warmup_steps 350 --max_train_steps 4200) for full ~35k production pool.
-lr_warmup_steps: 200
-# Default set to Fast Smoke/Test profile (1500 steps, ~1 epoch). For full production DoRA pass `--max_train_steps 4200 --lr_warmup_steps 350`.
-max_train_steps: 1500
-mixed_precision: "bf16"
-seed: 0
+use_flex_attention: true
+compile_blocks: true
+compile_mode: "default"
+pad_prompt_multiple: 64
+dataloader_num_workers: 8
+
 rank: 64
-lora_alpha: 32
+lora_alpha: 16                      # rsLoRA scale = 16 / sqrt(64) = 2.0
 use_dora: true
-# The official trainer requires a real condition image for validation. Set both
-# fields before a validation run; the launcher refuses to silently fabricate it.
+use_rslora: true
+lora_dropout: 0.0
+lora_layers: "to_q,to_k,to_v,to_out.0,img_mlp.gate_layer,img_mlp.proj,img_mlp.out"
+
+learning_rate: 8.0e-5
+loraplus_lr_ratio: 4.0
+magnitude_lr_scale: 1.0
+adam_beta1: 0.9
+adam_beta2: 0.999
+adam_weight_decay: 0.01
+magnitude_weight_decay: 0.0
+adam_epsilon: 1.0e-8
+max_grad_norm: 1.0
+lr_scheduler: "cosine"
+lr_warmup_steps: 250
+max_train_steps: 4400               # ~2.0 epochs on ~35k train pairs @ eff_batch=16
+mixed_precision: "bf16"
+allow_tf32: true
+cache_latents: true
+
+caption_dropout: 0.10
+weighting_scheme: "logit_normal"
+logit_mean: 0.0
+logit_std: 1.0
+dynamic_flow_shift: true
+edge_loss_weight: 0.05
+edge_loss_sigma_cutoff: 0.55
+haar_loss_weight: 0.04
+haar_loss_sigma_cutoff: 0.65
+haar_levels: 2
+ffl_loss_weight: 0.03
+minimal_edit_prob: 0.25
+general_replay_cap: 2000
+general_replay_prefer_faces: true
+
+ema_decay: 0.999
+ema_warmup_steps: 500
+eval_every_steps: 250
+val_batches: 24
+checkpointing_steps: 500
+checkpoints_total_limit: 6
 validation_prompt: null
 validation_image: null
 validation_epochs: 25
 val_fraction: null
 val_every: null
-pipeline_class: "QwenImage21Pipeline"
-conditioning_contract: "image_conditioned_edit"
-base_weights_frozen: true
-lora_layers: "to_q,to_k,to_v,to_out.0,img_mlp.gate_layer,img_mlp.proj,img_mlp.out"
 
-# Server High-Scale Regularization & Multi-GPU Throughput (~400k Pair / ~550GB Calibrated Portfolio):
-# 1. Prior Preservation Regularizer: Disabled for DoRA training. Base weights remain frozen
-#    (base_weights_frozen: true), guaranteeing base model photographic manifold retention
-#    without diluting low-rank adapter rank-64 capacity with unconditioned stock photography.
 with_prior_preservation: false
 prior_loss_weight: null
 class_data_dir: null
 class_prompt: null
 num_class_images: null
-
-# 2. Classifier-Free Guidance Regularization via Caption Dropout (Esser et al. ICML 2024):
-#    10% caption dropout prevents text-conditioning overfit and enables CFG scale modulation at inference.
-caption_dropout: 0.10
-
-# 3. Logit-Normal Timestep Sampling (Esser et al. ICML 2024, Eq. 8):
-#    Focuses continuous velocity updates in the structural UI formation window t in [0.2, 0.8].
-weighting_scheme: "logit_normal"
-logit_mean: 0.0
-logit_std: 1.0
-
-# 4. Optimization Regularization & Hardware Acceleration:
-adam_weight_decay: 0.01
-max_grad_norm: 1.0
-dataloader_num_workers: 8
-allow_tf32: true
-
-# ---------------------------------------------------------------------------
-# CONSUMER GPU PROFILE (8–12GB VRAM e.g. RTX 3060/4060/4070):
-# To run QLoRA (Dettmers et al., NeurIPS 2023) on consumer hardware:
-#   load_in_4bit: true
-#   bnb_4bit_quant_type: "nf4"
-#   bnb_4bit_compute_dtype: "bfloat16"
-#   bnb_4bit_use_double_quant: true
-#   train_batch_size: 1
-#   gradient_accumulation_steps: 16
-#   rank: 32
-#   lora_alpha: 16
-# ---------------------------------------------------------------------------
+pipeline_class: "QwenImage21Pipeline"
+conditioning_contract: "image_conditioned_edit"
+base_weights_frozen: true
+seed: 0

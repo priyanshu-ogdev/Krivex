@@ -20,7 +20,6 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -91,6 +90,10 @@ def collect() -> dict[str, Any]:
         "source_entry_points": {
             "qwen_pair_builder": _exists("training/src/krivex_training/polish/prepare_dataset.py"),
             "qwen_trainer_contract": _exists("training/src/krivex_training/polish/qwen_trainer_contract.py"),
+            "sft_dora_trainer": _exists("training/src/krivex_training/polish/train_sft_dora.py"),
+            "sft_dora_precompute": _exists("training/src/krivex_training/polish/precompute_qwen_shards.py"),
+            "nft_trainer": _exists("training/src/krivex_training/polish/train_post_sft.py"),
+            "verifiable_rewards": _exists("training/src/krivex_training/polish/verifiable_rewards.py"),
             "external_qwen_trainer": qwen_trainer.exists(),
             "layout_model_primitive": False,
             "layout_trainer": False,
@@ -98,10 +101,13 @@ def collect() -> dict[str, Any]:
             "dpo_loss_source": _exists("training/src/krivex_training/polish/dpo_loss.py"),
             "dpo_trainer": _exists("training/src/krivex_training/polish/train_dpo.py"),
             "cfm_loss_source": _exists("training/src/krivex_training/polish/cfm_loss.py"),
+            "cfm_trainer": _exists("training/src/krivex_training/polish/train_cfm_distill.py"),
             "ablation_runner": _exists("training/src/krivex_training/polish/ablation_runner.py"),
         },
         "launchers": {
             "qwen_default_bash": _exists("scripts/training/train_polish_default_lora.sh"),
+            "qwen_sft_dora_linux_bash": _exists("scripts/training/run_sft_dora_linux.sh"),
+            "qwen_sft_dora_detached_py": _exists("scripts/training/run_detached_linux.py"),
             "qwen_dpo_bash": _exists("scripts/training/train_polish_dpo.sh"),
             "qwen_cfm_bash": _exists("scripts/training/train_polish_fast_preview.sh"),
             "windows_dispatcher": _exists("scripts/training/train_all.ps1"),
@@ -113,7 +119,11 @@ def collect() -> dict[str, Any]:
             "qwen_pair_files": _file_count(pair_dir),
             "qwen_metadata_rows": _metadata_rows(pair_dir / "metadata.jsonl"),
             "data_roots": [],
-            "preference_db": _preference_count(ROOT / "krivex_preference_pairs.db"),
+            "preference_db": _preference_count(
+                ROOT / "data/krivex_preference_pairs.db"
+                if (ROOT / "data/krivex_preference_pairs.db").is_file()
+                else ROOT / "krivex_preference_pairs.db"
+            ),
         },
         "artifacts": {
             "models_files": _file_count(ROOT / "models", "*") if (ROOT / "models").is_dir() else 0,
@@ -142,7 +152,10 @@ def collect() -> dict[str, Any]:
         ],
         "planner_trained": False,
         "learned_sketch_trained": False,
-        "qwen_training_ready": bool(qwen_trainer.exists() and pair_dir.is_dir()),
+        "qwen_training_ready": bool(
+            (_exists("training/src/krivex_training/polish/train_sft_dora.py") or qwen_trainer.exists())
+            and pair_dir.is_dir()
+        ),
         "warning": "Configured paths are not evidence of a completed training run.",
     }
     return report

@@ -7,13 +7,15 @@
 #   ./scripts/training/train.sh --list
 #   ./scripts/training/train.sh audit
 #   ./scripts/training/train.sh polish-default [config.yaml]
+#   ./scripts/training/train.sh polish-nft [extra_args...]
 #   ./scripts/training/train.sh polish-dpo [config.yaml]
-#   ./scripts/training/train.sh polish-cfm
+#   ./scripts/training/train.sh polish-cfm [config.yaml]
 #
 # Tiers:
-#   polish-default : Qwen/Qwen-Image-2.1 paired image-conditioned LoRA/DoRA
+#   polish-default : Qwen/Qwen-Image-2.1 paired image-conditioned SFT DoRA
+#   polish-nft     : Verifiable DiffusionNFT + Pref-GRPO post-SFT alignment
 #   polish-dpo     : Continuous Flow Matching Direct Preference Optimization
-#   polish-cfm     : Consistency Flow Matching distillation (~0.9s preview)
+#   polish-cfm     : Consistency Flow Matching distillation (6-step real-time preview)
 #   sketch-stage1  : PRODUCTION Deterministic Layout IR (krivex.layout.v1; 0 MB VRAM)
 #   planner        : FROZEN Qwen3.5-9B GGUF + UICrit RAG (PRD §6; no training)
 #   critic         : FROZEN Resident Review pass (PRD §6; no training)
@@ -29,9 +31,10 @@ Tier            Status       Design intent (see docs/training/ARCHITECTURE.md)
 --------------  -----------  ------------------------------------------------
 sketch-stage1   PRODUCTION   Deterministic Layout IR engine (krivex.layout.v1; 0 MB VRAM, <5ms CPU).
 sketch-stage2   RETIRED      Legacy LayoutFlow neural ablation deleted; production mainline is deterministic.
-polish-default  PRODUCTION   Qwen/Qwen-Image-2.1 paired image-conditioned LoRA/DoRA (rank 64, alpha 32).
-polish-dpo      PRODUCTION   Continuous Flow-Matching Direct Preference Optimization (beta=2000.0, anchor=0.1).
-polish-cfm      PRODUCTION   Consistency Flow Matching distillation (4-step preview generator).
+polish-default  PRODUCTION   Qwen/Qwen-Image-2.1 paired SFT LoRA/DoRA + PII mask + Haar frequency loss.
+polish-nft      PRODUCTION   Verifiable DiffusionNFT + Pref-GRPO post-SFT alignment (primary Stage 2).
+polish-dpo      ABLATION     Continuous Flow-Matching Direct Preference Optimization (beta=2000.0, anchor=0.1).
+polish-cfm      PRODUCTION   Consistency Flow Matching distillation (6-step trajectory/Pseudo-Huber student).
 planner         FROZEN       Qwen3.5-9B GGUF + UICrit RAG; no Planner LoRA training (0 MB added VRAM).
 critic          FROZEN       Resident Review pass; no Critic training in active pipeline.
 EOF
@@ -51,6 +54,10 @@ case "${1:-}" in
     polish-default)
         shift || true
         exec "${REPO_ROOT}/scripts/training/train_polish_default_lora.sh" "$@"
+        ;;
+    polish-nft)
+        shift || true
+        exec "${REPO_ROOT}/scripts/training/train_polish_nft.sh" "$@"
         ;;
     ablations)
         shift || true

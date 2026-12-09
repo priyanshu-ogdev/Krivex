@@ -1,0 +1,46 @@
+# Qwen-Image-2.1 Stage 2 Verifiable Post-SFT Alignment (`polish-nft`, ICLR 2026)
+# Grounding:
+#   - DiffusionNFT (ICLR 2026 Oral): Forward Negative-Aware Flow Fine-Tuning (~25x vs Flow-GRPO)
+#   - Pref-GRPO: Group-relative win-rate optimality normalization across deterministic rewards
+#   - Deterministic PRD §6 Verifiable Rewards: OCR CER (rapidocr) + Layout IoU + Wireframe Edge + Sharpness
+
+mode: "nft"                                  # "nft" (DiffusionNFT) or "dpo_rollout" (paired ablation)
+diffusers_dir: "./third_party/diffusers"
+pretrained_model_name_or_path: "Qwen/Qwen-Image-2.1"
+revision: "d26bb61231c349cf6b7896fa83353113880e1ba3"
+dataset_name: "./data/polish_qwen_image21_pairs"
+cache_dir: "./data/qwen_cache"
+base_lora_path: "./checkpoints/qwen_image21_lora_a6000_max"
+output_dir: "./checkpoints/polish_qwen_image21_nft"
+
+rounds: 2
+rollout_prompts_per_round: 1500
+group_size: 4
+rollout_steps: 24
+rollout_true_cfg: 4.0
+grpo_temp: 0.25
+anchor_mix_ratio: 0.20
+
+nft_beta: 1.0
+dpo_beta: 2000.0
+anchor_weight: 0.05
+haar_loss_weight: 0.03
+
+steps_per_round: 400
+train_batch_size: 4
+gradient_accumulation_steps: 4
+learning_rate: 2.0e-5
+loraplus_lr_ratio: 4.0
+lr_warmup_steps: 40
+rank: 128
+lora_alpha: 24
+lora_layers: "to_q,to_k,to_v,to_out.0,img_mlp.gate_layer,img_mlp.proj,img_mlp.out"
+use_dora: true
+use_rslora: true
+use_flex_attention: true
+compile_blocks: true
+gradient_checkpointing: true
+mixed_precision: "bf16"
+ema_decay: 0.999
+dataloader_num_workers: 8
+seed: 42

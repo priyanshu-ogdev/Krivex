@@ -235,7 +235,7 @@ function Test-Preflight {
             }
         }
         "polish-dpo" {
-            $db = "$RepoRoot\krivex_preference_pairs.db"
+            $db = if (Test-Path "$RepoRoot\data\krivex_preference_pairs.db") { "$RepoRoot\data\krivex_preference_pairs.db" } else { "$RepoRoot\krivex_preference_pairs.db" }
             $cfg = if ($ConfigPath) { $ConfigPath } else { "$RepoRoot\training\configs\polish_qwen_image21_dpo.yaml" }
             if (-not (Test-Path $db)) {
                 Write-Host "  [PRE-FLIGHT FAILED] Preference pairs DB not found: $db" -ForegroundColor Red

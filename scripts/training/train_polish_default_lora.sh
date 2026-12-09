@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CONFIG="${1:-training/configs/polish_qwen_image21_lora.yaml}"
-shift || true
+CONFIG="${1:-training/configs/polish_qwen_image21_lora_a6000_max.yaml}"
+if [ "$#" -gt 0 ]; then
+    shift
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-# Detect and activate virtualenv if present
-for venv_candidate in "$ROOT/.venv" "$ROOT/.venv-forge"; do
+# Detect and activate virtualenv (prefer GPU WSL venv /opt/krivex-venv)
+for venv_candidate in "/opt/krivex-venv" "$ROOT/.venv" "$ROOT/.venv-forge"; do
     if [ -f "$venv_candidate/bin/activate" ]; then
+        # shellcheck disable=SC1090
         source "$venv_candidate/bin/activate"
         break
     fi
@@ -21,13 +24,13 @@ if ! command -v python3 &>/dev/null; then
 fi
 
 export PYTHONPATH="$ROOT/training/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-max_split_size_mb:512}"
+export TOKENIZERS_PARALLELISM=false
 
-echo -e "\033[1;36mRunning Qwen-Image-2.1 training preflight and launcher...\033[0m"
-# Preflight validates dataset receipts, split isolation, cryptographic hashes,
-# diffusers pinned HEAD, and starts the accelerate trainer.
+echo -e "\033[1;36mRunning Qwen-Image-2.1 SFT DoRA preflight and launcher ($CONFIG)...\033[0m"
 "${PYTHON_CMD}" -m krivex_training.polish.train_preflight "$CONFIG" "$@"
 
-echo -e "\033[1;36mWriting dataset provenance & model manifest...\033[0m"
+echo -e "\033[1;36mVerifying/writing dataset provenance & serving model manifest...\033[0m"
 "${PYTHON_CMD}" - "$CONFIG" <<'PYEOF'
 import json
 import subprocess
@@ -53,5 +56,4 @@ args = [
 subprocess.run(args, check=True)
 PYEOF
 
-echo -e "\033[1;32mDone. LoRA at the output_dir in $CONFIG.\033[0m"
-echo -e "\033[1;33mUse it: export KRIVEX_POLISH_LORA_PATH=<output_dir>\033[0m"
+echo -e "\033[1;32mDone. SFT DoRA adapter ready at the output_dir in $CONFIG.\033[0m"

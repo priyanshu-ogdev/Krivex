@@ -24,6 +24,7 @@ def build_manifest(*, adapter_path: str, resolution: int = 1024,
                    lora_alpha: int | None = None,
                    adaptation: str = "dora",
                    use_dora: bool = True,
+                   use_rslora: bool | None = None,
                    training_script: str = "train_dreambooth_lora_qwenimage21_img2img.py",
                    diffusers_version: str | None = None,
                    base_revision: str | None = None,
@@ -40,6 +41,7 @@ def build_manifest(*, adapter_path: str, resolution: int = 1024,
             "training_kind": "dreambooth_lora_img2img",
             "adaptation": adaptation,
             "use_dora": use_dora,
+            "use_rslora": use_rslora,
             "adapter_path": str(Path(adapter_path)), "resolution": resolution,
             "inference_steps": inference_steps, "rank": rank,
             "lora_alpha": lora_alpha, "training_script": training_script,
@@ -83,6 +85,8 @@ def validate_manifest(manifest: dict[str, Any], *, strict: bool = True) -> dict[
             raise QwenManifestError("lora_target_modules is required in strict mode")
         if not isinstance(manifest.get("rank"), int) or manifest["rank"] <= 0:
             raise QwenManifestError("rank must be a positive integer in strict mode")
+        if manifest.get("use_rslora") is not None and not isinstance(manifest.get("use_rslora"), bool):
+            raise QwenManifestError("use_rslora must be a boolean")
         rv = manifest.get("renderer_version")
         if rv is not None and not (rv == "krivex.renderer.v2" or str(rv).startswith("krivex.renderer.v2.")):
             raise QwenManifestError(f"renderer_version mismatch: {manifest.get('renderer_version')}")

@@ -51,9 +51,12 @@ def _constraint_style_prompt(pair) -> str:
     style = getattr(pair, "style", None) or getattr(pair, "tag", None)
     if style:
         parts.append(f"style: {style}")
-    # Use raw prompt words as the intent anchor when no style tag is available
+    # Use whitespace-normalized full prompt as the intent anchor when no style tag is available
+    # (never hard-truncate at [:80], which drops multi-component layout and typography instructions).
     if not parts and pair.prompt:
-        parts.append(pair.prompt[:80])  # trim to ~intent length
+        clean_prompt = " ".join(pair.prompt.split())
+        if clean_prompt:
+            parts.append(clean_prompt)
     return ", ".join(parts) if parts else "High quality UI design"
 
 
@@ -75,10 +78,9 @@ class PreferencePairDataset:
     ) -> None:
         import hashlib
 
-        import torch
+        from krivex_inference.backends.common import BlobStore
         from torchvision import transforms
 
-        from krivex_inference.backends.common import BlobStore
         from krivex_training.dpo.preference_store import PreferenceStore
 
         self.db_path = db_path
@@ -154,7 +156,7 @@ class PreferencePairDataset:
             train_group_keys = {k for k in groups if k not in val_group_keys}
             # Guard against edge-case where all groups hashed to val (starving train):
             if not train_group_keys and groups:
-                first_key = sorted(groups.keys())[0]
+                first_key = min(groups.keys())
                 train_group_keys.add(first_key)
                 val_group_keys.discard(first_key)
 
@@ -189,8 +191,15 @@ class PreferencePairDataset:
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         pair = self.pairs[idx]
-        chosen_img = self.blobs.load_image(pair.chosen_ref).convert("RGB")
-        rejected_img = self.blobs.load_image(pair.rejected_ref).convert("RGB")
+        def _to_exif_rgb(img: Any) -> Any:
+            if hasattr(img, "getexif"):
+                from PIL import ImageOps
+
+                img = ImageOps.exif_transpose(img)
+            return img.convert("RGB")
+
+        chosen_img = _to_exif_rgb(self.blobs.load_image(pair.chosen_ref))
+        rejected_img = _to_exif_rgb(self.blobs.load_image(pair.rejected_ref))
 
         if self.flip_prob > 0.0 and random.random() < self.flip_prob:
             # UPGRADE: a SINGLE shared coin-flip applied to BOTH images —

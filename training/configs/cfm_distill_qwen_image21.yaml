@@ -5,9 +5,11 @@
 
 diffusers_dir: "./third_party/diffusers"
 teacher_model_name_or_path: "Qwen/Qwen-Image-2.1"
-teacher_lora_path: "./checkpoints/qwen_image21_lora"
+# Auto-resolved at runtime across Stage 2 (NFT/DPO) -> Stage 1 (DoRA) checkpoints when null
+teacher_lora_path: null
 pretrained_model_revision: "d26bb61231c349cf6b7896fa83353113880e1ba3"
 dataset_name: "./data/polish_qwen_image21_pairs"
+cache_dir: "./data/qwen_cache"
 output_dir: "./checkpoints/qwen_image21_cfm_fast"
 
 # Distillation parameters
@@ -31,6 +33,14 @@ seed: 42
 rank: 32
 lora_alpha: 16
 use_dora: true
+use_rslora: true
+loraplus_lr_ratio: 4.0
+ode_solver: "midpoint"
+shortcut_weight: 0.25
+haar_loss_weight: 0.03
+ffl_loss_weight: 0.02
+use_flex_attention: true
+compile_blocks: true
 max_grad_norm: 1.0
 dataloader_num_workers: 8
 allow_tf32: true

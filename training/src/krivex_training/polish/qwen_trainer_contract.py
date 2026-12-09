@@ -102,6 +102,31 @@ SUPPORTED_OPTIONS = {
     "bnb_quantization_config_path",
 }
 
+SFT_DORA_OPTIONS = {
+    "diffusers_dir",
+    "cache_dir",
+    "use_rslora",
+    "loraplus_lr_ratio",
+    "magnitude_lr_scale",
+    "magnitude_weight_decay",
+    "dynamic_flow_shift",
+    "edge_loss_weight",
+    "edge_loss_sigma_cutoff",
+    "haar_loss_weight",
+    "haar_loss_sigma_cutoff",
+    "haar_levels",
+    "ffl_loss_weight",
+    "minimal_edit_prob",
+    "use_flex_attention",
+    "compile_blocks",
+    "compile_mode",
+    "pad_prompt_multiple",
+    "ema_decay",
+    "ema_warmup_steps",
+    "eval_every_steps",
+    "val_batches",
+}
+
 METADATA_ONLY_KEYS = {
     "pretrained_model_revision",
     "pipeline_class",
@@ -137,11 +162,17 @@ SUPPORTED_SCHEDULERS = {
 
 
 def prepare_trainer_config(raw: dict[str, Any]) -> dict[str, Any]:
-    """Validate repository config and return only official trainer options."""
+    """Validate repository config and return only trainer-supported options."""
     cfg = dict(raw)
+    trainer_backend = str(cfg.pop("trainer_backend", "diffusers") or "diffusers")
+    if trainer_backend not in ("diffusers", "krivex_sft_dora"):
+        raise ValueError(f"unsupported trainer_backend {trainer_backend!r}")
+
     diffusers_dir = cfg.pop("diffusers_dir", None)
     if not diffusers_dir:
         raise ValueError("diffusers_dir is required by the launcher")
+    if trainer_backend == "krivex_sft_dora":
+        cfg["diffusers_dir"] = diffusers_dir
 
     if cfg.get("pretrained_model_name_or_path") != MODEL_ID:
         raise ValueError(f"expected pretrained_model_name_or_path={MODEL_ID!r}")
@@ -203,6 +234,8 @@ def prepare_trainer_config(raw: dict[str, Any]) -> dict[str, Any]:
         "adalora_tinit",
         "adalora_tfinal",
         "adalora_deltaT",
+        "general_replay_cap",
+        "general_replay_prefer_faces",
     ):
         cfg.pop(meta_key, None)
     cfg["revision"] = MODEL_REVISION
@@ -246,7 +279,29 @@ def prepare_trainer_config(raw: dict[str, Any]) -> dict[str, Any]:
         if height <= 0 or width <= 0 or height % 32 or width % 32:
             raise ValueError("aspect_ratio_buckets dimensions must be positive multiples of 32")
 
-    unknown = sorted(set(cfg) - SUPPORTED_OPTIONS)
+    if trainer_backend == "diffusers" and float(cfg.get("caption_dropout") or 0.0) > 0.0:
+        raise ValueError(
+            "caption_dropout > 0 is unsupported by upstream Diffusers Qwen img2img trainer "
+            "(raises ValueError at runtime); set trainer_backend: 'krivex_sft_dora' or caption_dropout: 0.0"
+        )
+    if trainer_backend == "krivex_sft_dora":
+        if not str(cfg.get("cache_dir") or "").strip():
+            raise ValueError("cache_dir is required when trainer_backend='krivex_sft_dora'")
+        if "use_rslora" in cfg and not isinstance(cfg["use_rslora"], bool):
+            raise ValueError("use_rslora must be a boolean")
+        if cfg.get("loraplus_lr_ratio") is not None and float(cfg["loraplus_lr_ratio"]) <= 0.0:
+            raise ValueError("loraplus_lr_ratio must be positive")
+        if cfg.get("edge_loss_weight") is not None and float(cfg["edge_loss_weight"]) < 0.0:
+            raise ValueError("edge_loss_weight must be non-negative")
+        if cfg.get("haar_loss_weight") is not None and float(cfg["haar_loss_weight"]) < 0.0:
+            raise ValueError("haar_loss_weight must be non-negative")
+        if cfg.get("ffl_loss_weight") is not None and float(cfg["ffl_loss_weight"]) < 0.0:
+            raise ValueError("ffl_loss_weight must be non-negative")
+        if cfg.get("minimal_edit_prob") is not None and not (0.0 <= float(cfg["minimal_edit_prob"]) <= 1.0):
+            raise ValueError("minimal_edit_prob must be in [0.0, 1.0]")
+
+    allowed = SUPPORTED_OPTIONS | SFT_DORA_OPTIONS if trainer_backend == "krivex_sft_dora" else SUPPORTED_OPTIONS
+    unknown = sorted(set(cfg) - allowed)
     if unknown:
         raise ValueError(f"unsupported Diffusers trainer config keys: {', '.join(unknown)}")
     return cfg
@@ -290,8 +345,11 @@ def verify_diffusers_checkout(diffusers_dir: str | Path) -> tuple[Path, bool]:
 
 def build_accelerate_command(config: dict[str, Any], diffusers_dir: str | Path) -> list[str]:
     """Build the exact native command, with no subprocess side effects."""
+    trainer_backend = str(config.get("trainer_backend") or "diffusers")
     prepared = prepare_trainer_config(config)
-    import shutil, sys
+    import shutil
+    import sys
+
     accel_bin = "accelerate"
     if shutil.which("accelerate") is None:
         candidate = Path(sys.executable).parent / "Scripts" / "accelerate.exe"
@@ -301,14 +359,19 @@ def build_accelerate_command(config: dict[str, Any], diffusers_dir: str | Path) 
             candidate_nix = Path(sys.executable).parent / "accelerate"
             if candidate_nix.is_file():
                 accel_bin = str(candidate_nix)
-    script = trainer_script(diffusers_dir)
-    args = [accel_bin, "launch", str(script)]
+    if trainer_backend == "krivex_sft_dora":
+        args = [accel_bin, "launch", "-m", "krivex_training.polish.train_sft_dora"]
+    else:
+        script = trainer_script(diffusers_dir)
+        args = [accel_bin, "launch", str(script)]
     for key, value in prepared.items():
         if value is None:
             continue
         if isinstance(value, bool):
             if value:
                 args.append(f"--{key}")
+            elif trainer_backend == "krivex_sft_dora":
+                args.append(f"--no_{key}")
         else:
             args.append(f"--{key}={value}")
     return args
