@@ -42,7 +42,7 @@ def _compute_renderer_hash() -> str:
         fp = asset_dir / name
         if fp.exists():
             hasher.update(fp.read_bytes())
-    hasher.update(b"krivex.layout_renderer.v2.1.deterministic_fonts_measured_wrap_hidpi_modal_fix")
+    hasher.update(b"krivex.layout_renderer.v2.2.border_luma_polarity_measured_wrap_hidpi_modal_fix")
     return hasher.hexdigest()
 
 
@@ -368,6 +368,41 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
     return out_p
 
 
+def _infer_border_polarity(target_img: Any) -> str:
+    """Estimate light vs. dark canvas theme from median outer-border Rec.601 luminance."""
+    try:
+        import numpy as np
+
+        w, h = target_img.size
+        scale = 128.0 / float(max(1, max(w, h)))
+        tw, th = (max(8, round(w * scale)), max(8, round(h * scale))) if scale < 1.0 else (max(1, w), max(1, h))
+        thumb = target_img.convert("RGB")
+        if thumb.size != (tw, th):
+            resized = thumb.resize((tw, th), Image.Resampling.BILINEAR)
+            thumb.close()
+            thumb = resized
+        arr = np.asarray(thumb, dtype=np.float32)
+        thumb.close()
+
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        bw = max(1, int(tw * 0.06))
+        bh = max(1, int(th * 0.06))
+        border_vals = np.concatenate([
+            luma[:bh, :].ravel(),
+            luma[-bh:, :].ravel(),
+            luma[:, :bw].ravel(),
+            luma[:, -bw:].ravel(),
+        ])
+        if border_vals.size == 0:
+            return "dark"
+        # Ignore pure black redaction bars when non-black pixels are at least 25% of border samples
+        non_black = border_vals[border_vals > 2.0]
+        sample = non_black if non_black.size * 4 >= border_vals.size else border_vals
+        return "light" if float(np.median(sample)) >= 135.0 else "dark"
+    except Exception:
+        return "dark"
+
+
 def synthesize_record_wireframe(rec: Any, config: Any, output_path: Path | None = None) -> Path | None:
     """Synthesize a deterministic wireframe condition image for a ManifestRecord."""
     if not rec.scrubbed_image_path:
@@ -378,6 +413,7 @@ def synthesize_record_wireframe(rec: Any, config: Any, output_path: Path | None 
             return None
         with Image.open(img_path) as target_img:
             target_w, target_h = target_img.size
+            border_polarity = _infer_border_polarity(target_img)
     except Exception as exc:
         log.warning("target_image_open_failed", record_id=rec.id, error=str(exc))
         return None
@@ -391,7 +427,13 @@ def synthesize_record_wireframe(rec: Any, config: Any, output_path: Path | None 
     if not isinstance(structure, dict):
         structure = {"elements": [], "layout_type": "freeform", "hierarchy_depth": 0, "background_style": "solid_light"}
 
-    wf_style = "light" if structure.get("background_style") == "solid_light" else "dark"
+    bg_style = str(structure.get("background_style") or "").strip().lower()
+    if bg_style == "solid_light":
+        wf_style = "light"
+    elif bg_style == "solid_dark":
+        wf_style = "dark"
+    else:
+        wf_style = border_polarity
     layout = structure_to_layout_ir(
         structure=structure,
         ocr_output=ocr_output,

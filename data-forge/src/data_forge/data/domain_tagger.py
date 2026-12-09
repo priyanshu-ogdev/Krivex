@@ -69,6 +69,19 @@ _GENERAL_DESIGN_SOURCES = frozenset([
 ])
 
 
+def tag_known_source_domain(record: ManifestRecord) -> str | None:
+    """Return 'ui_first' or 'general_design' for known configured datasets, else None.
+
+    Used before Stage 6 structure extraction so unknown datasets are not
+    prematurely labeled 'general_design' (which skips OCR and structure VLM).
+    """
+    if record.source_dataset in _UI_FIRST_SOURCES:
+        return "ui_first"
+    if record.source_dataset in _GENERAL_DESIGN_SOURCES:
+        return "general_design"
+    return None
+
+
 def tag_domain(record: ManifestRecord) -> str:
     """Classify a record as 'ui_first' or 'general_design'.
 
@@ -77,10 +90,9 @@ def tag_domain(record: ManifestRecord) -> str:
     2. Structural extraction hints (presence of UI components)
     """
     # Source-based classification
-    if record.source_dataset in _UI_FIRST_SOURCES:
-        return "ui_first"
-    if record.source_dataset in _GENERAL_DESIGN_SOURCES:
-        return "general_design"
+    known = tag_known_source_domain(record)
+    if known is not None:
+        return known
 
     # Structure-based heuristic: if structural extraction found UI elements
     if record.structure_output:

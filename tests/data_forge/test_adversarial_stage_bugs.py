@@ -589,6 +589,60 @@ def test_prebudget_deduped_sources_preserves_cluster_diversity_and_caps_cleanly(
     assert manifest.get_record(excl_doc[0].id).exclusion_reason == "prebudget_excess"
 
 
+def test_prebudget_post_safety_sources_ranks_aesthetic_and_preserves_borderline(manifest):
+    """prebudget_post_safety_sources keeps top-aesthetic safe rows, subtracts advanced, preserves borderline."""
+    from data_forge.data.prebudget import prebudget_post_safety_sources
+
+    # 1 already recaptioned row counts toward headroom quota (target_total=max(1, round(1*1.0)+1)=2 -> remaining=1)
+    r_adv = manifest.create_record(source_dataset="crello", source_file="adv.png", image_path="raw/crello/adv.png")
+    manifest.update_record(r_adv.id, "recaption", new_status="recaptioned")
+
+    # 1 borderline row must remain completely untouched
+    r_bord = manifest.create_record(source_dataset="crello", source_file="b.png", image_path="raw/crello/b.png")
+    manifest.update_record(r_bord.id, "safety", new_status="safety_classified", safety_tier="borderline")
+
+    # 3 safe candidates: highest aesthetic score in g1, lower score in g2 (novel cluster), medium score in g1
+    specs = [
+        ("s_best.png", "g1", 0.92, 1024, 1024),
+        ("s_mid.png", "g1", 0.70, 1024, 1024),
+        ("s_low.png", "g2", 0.55, 800, 800),
+    ]
+    created_ids = {}
+    for fname, gid, aes, w, h in specs:
+        r = manifest.create_record(
+            source_dataset="crello",
+            source_file=fname,
+            image_path=f"raw/crello/{fname}",
+            image_width=w,
+            image_height=h,
+        )
+        manifest.update_record(
+            r.id,
+            "safety",
+            new_status="safety_classified",
+            safety_tier="safe",
+            aesthetic_score=aes,
+            source_group_id=gid,
+        )
+        created_ids[fname] = r.id
+
+    summary = prebudget_post_safety_sources(
+        manifest,
+        {"crello": 1},
+        headroom_multiplier=1.0,
+        extra_headroom=1,
+        flush_batch=1,
+    )
+    assert summary["crello"] == {"before": 3, "kept": 1, "excluded": 2, "already_advanced": 1}
+
+    kept = [r for r in manifest.query_by_status_and_dataset("safety_classified", "crello") if r.safety_tier == "safe"]
+    assert [r.id for r in kept] == [created_ids["s_best.png"]]
+    assert manifest.get_record(created_ids["s_mid.png"]).status == "overflow_excluded"
+    assert manifest.get_record(created_ids["s_low.png"]).status == "overflow_excluded"
+    assert manifest.get_record(r_bord.id).status == "safety_classified"
+    assert manifest.get_record(r_adv.id).status == "recaptioned"
+
+
 def test_native_vlm_server_classifies_all_prompt_templates_without_collisions():
     """Every prompt template in configs/prompts/ must map to its exact task without keyword collisions."""
     import importlib.util
@@ -942,6 +996,15 @@ async def test_dora_pillar_balance_figma_ar_android_tags_and_exif_dims(tmp_path:
     assert manifest.get_record(r_see.id).exclusion_reason == "extreme_aspect_ratio"
     assert manifest.get_record(r_fig.id).status == "quality_scored"
     assert manifest.get_record(r_and.id).status == "quality_scored"
+
+    # Early domain tagging in s03_quality must populate domain for known datasets (scored or excluded)
+    # without prematurely marking unknown datasets as general_design before Stage 6 structure runs.
+    from data_forge.data.domain_tagger import tag_known_source_domain
+
+    for rec_id in (r_fig.id, r_see.id, r_and.id):
+        updated_rec = manifest.get_record(rec_id)
+        assert updated_rec.domain == "ui_first"
+        assert updated_rec.domain == tag_known_source_domain(updated_rec)
 
     # EXIF transpose in s03_5 must sync manifest image_width / image_height to upright dimensions (800x1200)
     with patch("data_forge.stages.s03_5_pii_scrub.load_face_detector", return_value=MagicMock(close=lambda: None)), \

@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 from PIL import Image, ImageOps
 
 from data_forge.config import PipelineConfig
+from data_forge.data.domain_tagger import tag_known_source_domain
 from data_forge.inference.client import accepts_kwarg
 from data_forge.inference.tier1 import Tier1Engine
 from data_forge.logging_setup import get_logger
@@ -555,6 +556,7 @@ class QualityStage(Stage):
         batch_concurrency = max(1, int(stage_cfg.get("batch_size", 512)))
         worker_count = min(batch_concurrency, len(records))
         done_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max(64, batch_concurrency * 2))
+        rec_by_id = {r.id: r for r in records}
         rec_iter = iter(records)
 
         async def _worker() -> None:
@@ -597,9 +599,16 @@ class QualityStage(Stage):
                 res = await done_queue.get()
                 w, h = res.get("w"), res.get("h")
                 status = res["status"]
+                src_rec = rec_by_id.get(res["id"])
+                rec_domain = (
+                    src_rec.domain
+                    if (src_rec is not None and src_rec.domain is not None)
+                    else (tag_known_source_domain(src_rec) if src_rec is not None else None)
+                )
                 update_item: dict[str, Any] = {
                     "id": res["id"],
                     "new_status": status,
+                    "domain": rec_domain,
                     "aesthetic_score": res.get("score"),
                     "quality_output": res.get("out"),
                     "image_width": w,

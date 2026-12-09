@@ -32,7 +32,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "data-forge" / "src"))
 
 from data_forge.config import load_config
-from data_forge.data.prebudget import prebudget_deduped_sources
+from data_forge.data.prebudget import (
+    prebudget_deduped_sources,
+    prebudget_post_safety_sources,
+)
 from data_forge.inference.engine import ModelEngine
 from data_forge.logging_setup import setup_logging
 from data_forge.manifest import Manifest
@@ -120,6 +123,11 @@ def parse_args() -> argparse.Namespace:
         "--skip-prebudget",
         action="store_true",
         help="Skip pre-budgeting step and execute stages directly.",
+    )
+    parser.add_argument(
+        "--skip-post-s4-cap",
+        action="store_true",
+        help="Skip post-Stage-4 top-aesthetic trimming for datasets with export_sample_cap.",
     )
     parser.add_argument(
         "--phase2-only",
@@ -683,11 +691,24 @@ async def _async_main(args: argparse.Namespace) -> None:
             await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
             return
 
+        def _apply_post_s4_budget() -> None:
+            if args.skip_post_s4_cap:
+                return
+            post_s4_caps = {
+                ds_k: int(spec.export_sample_cap)
+                for ds_k, spec in getattr(cfg, "datasets", {}).items()
+                if getattr(spec, "enabled", True) and getattr(spec, "export_sample_cap", None)
+            }
+            if post_s4_caps:
+                p4_cap_summary = prebudget_post_safety_sources(manifest, post_s4_caps)
+                print("POST_S4_PREBUDGET_SUMMARY:", json.dumps(p4_cap_summary), flush=True)
+
         if args.from_stage5:
             if not use_escalation and not cfg.get_stage("s04_5_escalation").enabled:
                 b_closed = _finalize_unreviewed_borderline(manifest)
                 if b_closed:
                     print("BORDERLINE_CLOSED:", json.dumps({"excluded_pending_review": b_closed}), flush=True)
+            _apply_post_s4_budget()
             async with ModelEngine.vllm_session(cfg, "tier1"):
                 await orchestrator.execute_pipeline(stages_filter=UI_STAGE5_TO_6_STAGES, resume=True)
             await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
@@ -702,6 +723,7 @@ async def _async_main(args: argparse.Namespace) -> None:
                 b_closed = _finalize_unreviewed_borderline(manifest)
                 if b_closed:
                     print("BORDERLINE_CLOSED:", json.dumps({"excluded_pending_review": b_closed}), flush=True)
+            _apply_post_s4_budget()
             await orchestrator.execute_pipeline(stages_filter=UI_STAGE5_TO_6_STAGES, resume=True)
         await orchestrator.execute_pipeline(stages_filter=UI_EXPORT_STAGES, resume=True)
     finally:

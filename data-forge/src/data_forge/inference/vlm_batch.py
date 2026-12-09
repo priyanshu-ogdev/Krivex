@@ -262,17 +262,22 @@ class VLMUnifiedPassCoordinator:
                 )
                 struct_payload = ctx.image_payload
                 ocr_payload = ctx.image_payload
-                if max_native > 768:
-                    struct_dim = 1024 if (ar_native >= 2.0 or ds in ("figma2code", "omniact", "os_atlas_desktop_windows")) else 896
-                    ocr_dim = 1280 if (ar_native >= 2.0 or ds in ("figma2code", "omniact", "os_atlas_desktop_windows", "os_atlas_desktop")) else 1024
-                    if run_structure and struct_dim != 768:
-                        struct_payload = await asyncio.to_thread(
-                            self.image_cache.get_or_encode, ctx.image_path, max_dimension=struct_dim
+                if max_native > 768 and (run_structure or run_ocr):
+                    high_res_dim = (
+                        1024
+                        if (
+                            ar_native >= 2.0
+                            or ds in ("figma2code", "omniact", "os_atlas_desktop_windows", "os_atlas_desktop")
                         )
-                    if run_ocr and ocr_dim != 768:
-                        ocr_payload = await asyncio.to_thread(
-                            self.image_cache.get_or_encode, ctx.image_path, max_dimension=ocr_dim
-                        )
+                        else 896
+                    )
+                    shared_hi_res = await asyncio.to_thread(
+                        self.image_cache.get_or_encode, ctx.image_path, max_dimension=high_res_dim
+                    )
+                    if run_structure:
+                        struct_payload = shared_hi_res
+                    if run_ocr:
+                        ocr_payload = shared_hi_res
             except Exception as e:
                 ctx.status = "excluded_failed"
                 ctx.failure_reason = f"Image read/encode failed: {e}"

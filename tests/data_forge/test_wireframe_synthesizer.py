@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from PIL import Image
@@ -337,6 +339,47 @@ class TestS12ExportWithSynthesizedWireframe:
             # Unlabeled button must remain clean accent fill (uniform interior row, no fake "Action" glyphs)
             center_row = [wf_img.getpixel((x, 270)) for x in range(int(1920 * 0.18), int(1920 * 0.32))]
             assert len(set(center_row)) == 1
+
+    def test_wireframe_infers_border_polarity_on_ambiguous_bg(self, tmp_path: Path):
+        """Ambiguous background_style ('image'/'gradient') must match bright vs dark border luminance."""
+        cfg = MagicMock()
+        cfg.data_root = tmp_path
+
+        light_img = tmp_path / "ambig_light.png"
+        Image.new("RGB", (600, 400), (245, 245, 245)).save(light_img)
+        rec_light = SimpleNamespace(
+            id="wf-ambig-light",
+            scrubbed_image_path=light_img.name,
+            structure_output={
+                "layout_type": "poster",
+                "hierarchy_depth": 1,
+                "background_style": "image",
+                "elements": [{"type": "button", "bbox": [0.2, 0.2, 0.5, 0.4]}],
+            },
+            ocr_output=None,
+        )
+        wf_light = synthesize_record_wireframe(rec_light, cfg, output_path=tmp_path / "wf_light.png")
+        assert wf_light is not None and wf_light.is_file()
+        with Image.open(wf_light) as im:
+            assert sum(im.getpixel((2, 2))) > 650
+
+        dark_img = tmp_path / "ambig_dark.png"
+        Image.new("RGB", (600, 400), (20, 25, 35)).save(dark_img)
+        rec_dark = SimpleNamespace(
+            id="wf-ambig-dark",
+            scrubbed_image_path=dark_img.name,
+            structure_output={
+                "layout_type": "poster",
+                "hierarchy_depth": 1,
+                "background_style": "gradient",
+                "elements": [{"type": "button", "bbox": [0.2, 0.2, 0.5, 0.4]}],
+            },
+            ocr_output=None,
+        )
+        wf_dark = synthesize_record_wireframe(rec_dark, cfg, output_path=tmp_path / "wf_dark.png")
+        assert wf_dark is not None and wf_dark.is_file()
+        with Image.open(wf_dark) as im:
+            assert sum(im.getpixel((2, 2))) < 150
 
     def test_structure_converter_preserves_modal_and_prunes_color_noise_labels(self):
         """Modal dialogs keep modal semantics and noisy color/icon VLM labels do not leak into wireframes."""
