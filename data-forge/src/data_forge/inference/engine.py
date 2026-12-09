@@ -118,21 +118,28 @@ class ModelEngine:
                 "--gpu-memory-utilization", gpu_mem,
                 "--dtype", model_spec.dtype,
                 "--enable-chunked-prefill",  # SOTA: prevents OOM during long multimodal vision prefill
-                "--enable-prefix-caching",   # SOTA: caches system prompts & vision prefixes across pipeline stages
+                "--enable-prefix-caching" if server_cfg.enable_prefix_caching else "--no-enable-prefix-caching",
                 "--max-num-seqs", str(server_cfg.max_num_seqs),
-                "--max-num-batched-tokens", "8192",
-                "--enforce-eager",
+                "--max-num-batched-tokens", str(server_cfg.max_num_batched_tokens),
                 "--disable-log-requests",  # SOTA: removes stdout/disk IO bottleneck
                 "--disable-uvicorn-access-log",  # SOTA: eliminates high-concurrency access log spam
                 "--uvicorn-log-level", "warning",  # SOTA: suppresses noisy uvicorn INFO polling logs
                 "--performance-mode", "throughput",  # SOTA: batch-oriented scheduling for maximum throughput
             ]
 
+            if server_cfg.enforce_eager or not server_cfg.cudagraph_mode:
+                cmd.append("--enforce-eager")
+            else:
+                cmd.extend([
+                    "--compilation-config",
+                    json.dumps({"mode": 0, "cudagraph_mode": str(server_cfg.cudagraph_mode)}),
+                ])
+
             if "vision" in getattr(model_spec, "capabilities", []):
                 cmd.extend([
                     "--limit-mm-per-prompt", json.dumps({"image": 1}),
-                    "--encoder-cache-size", "131072",
-                    "--mm-processor-cache-gb", "2",
+                    "--encoder-cache-size", str(server_cfg.encoder_cache_size),
+                    "--mm-processor-cache-gb", str(server_cfg.mm_processor_cache_gb),
                 ])
 
             if model_spec.quantization:
@@ -166,7 +173,7 @@ class ModelEngine:
             env["PYTHONIOENCODING"] = "utf-8"
             env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
             env["MASTER_ADDR"] = "127.0.0.1"
-            env["VLLM_ENGINE_ITERATION_TIMEOUT_S"] = "300"
+            env["VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS"] = "300"
             env["CUDA_MODULE_LOADING"] = "LAZY"
             env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
             # WSL2 (/dev/dxg) does not support cuMemSetAccess virtual memory management used by expandable_segments

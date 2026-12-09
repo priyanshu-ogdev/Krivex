@@ -17,7 +17,7 @@ models:
     revision: "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
     dtype: "auto"
     max_model_len: 8192
-    gpu_memory_utilization: 0.90
+    gpu_memory_utilization: 0.92
     trust_remote_code: true
     role: "bulk_pipeline_engine"
     chat_template_kwargs:
@@ -58,7 +58,7 @@ models:
     revision: "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
     dtype: "auto"
     max_model_len: 8192
-    gpu_memory_utilization: 0.90
+    gpu_memory_utilization: 0.92
     trust_remote_code: true
     role: "dedicated_ocr"
     load_on_demand: true
@@ -165,5 +165,13 @@ vllm_server:
   health_check_interval_seconds: 5
   graceful_shutdown_timeout_seconds: 30
   # Optimized for Intel i9 (24-32 threads) + 128GB RAM + NVIDIA RTX 6000 48GB VRAM (+ 64GB shared)
-  max_num_seqs: 256
+  # Hybrid Mamba Qwen3.5-9B forces block_size=576: disable prefix caching (halves Mamba state blocks, stops
+  # 100% KV preemptions), use FULL_DECODE_ONLY CUDA graphs without torch.compile overhead, and cap max_num_seqs=160.
+  max_num_seqs: 160
   swap_space_gb: 32
+  enable_prefix_caching: false
+  enforce_eager: false
+  cudagraph_mode: "FULL_DECODE_ONLY"
+  encoder_cache_size: 65536
+  max_num_batched_tokens: 8192
+  mm_processor_cache_gb: 2

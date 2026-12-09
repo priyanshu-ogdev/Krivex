@@ -49,7 +49,13 @@ _QUALITY_DOMAIN_CONTEXT: dict[str, str] = {
 class Tier1Engine:
     """High-level API for Tier-1 model inference tasks."""
 
-    def __init__(self, engine: ModelEngine, config: PipelineConfig) -> None:
+    def __init__(
+        self,
+        engine: ModelEngine,
+        config: PipelineConfig,
+        *,
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> None:
         self._engine = engine
         self._config = config
         self._client = InferenceClient(
@@ -57,6 +63,7 @@ class Tier1Engine:
             model_id=config.models["tier1"].model_id,
             max_concurrent=config.vllm_server.max_num_seqs,
             extra_body=config.models["tier1"].chat_template_kwargs,
+            semaphore=semaphore,
         )
 
     async def score_quality(

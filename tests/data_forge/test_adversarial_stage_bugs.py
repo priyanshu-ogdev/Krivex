@@ -936,7 +936,12 @@ async def test_dora_pillar_balance_figma_ar_android_tags_and_exif_dims(tmp_path:
     assert prod_cfg.datasets["os_atlas_desktop_windows"].resample_weight == 3
     assert prod_cfg.datasets["os_atlas_desktop_windows"].fetch_config["sample_size"] == 11769
     for st_name in ("s05_recaption", "s05_ocr_enrichment", "s06_structure"):
-        assert prod_cfg.get_stage(st_name).get("batch_size") == 192
+        assert prod_cfg.get_stage(st_name).get("batch_size") == 112
+    assert prod_cfg.vllm_server.max_num_seqs == 160
+    assert prod_cfg.vllm_server.enable_prefix_caching is False
+    assert prod_cfg.vllm_server.enforce_eager is False
+    assert prod_cfg.vllm_server.cudagraph_mode == "FULL_DECODE_ONLY"
+    assert prod_cfg.vllm_server.encoder_cache_size == 65536
     assert prod_cfg.get_stage("s05_recaption").get("ground_with_ocr") is True
     assert prod_cfg.get_stage("s04_5_escalation").enabled is False
     assert prod_cfg.get_stage("s11_registry_watcher").enabled is False

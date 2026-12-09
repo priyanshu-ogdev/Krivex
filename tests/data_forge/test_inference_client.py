@@ -153,3 +153,41 @@ async def test_complete_batch_passes_repetition_penalty_on_retry_when_supported(
 
     assert [r.value for r in results] == [1]
     assert seen_extra == [None, {"repetition_penalty": 1.08}]
+
+
+@pytest.mark.asyncio
+async def test_inference_client_uses_json_schema_and_downgrades_on_400() -> None:
+    import asyncio
+    import json
+    from pydantic import BaseModel, Field
+
+    class _Item(BaseModel):
+        label: str = Field(..., min_length=2, max_length=20)
+
+    seen_bodies: list[dict] = []
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if calls == 1:
+            return httpx.Response(400, text="json_schema is not supported by this backend")
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"label": "ok"}'}}]})
+
+    transport = httpx.MockTransport(handler)
+    shared_sem = asyncio.Semaphore(4)
+    async with httpx.AsyncClient(base_url="http://localhost:8000", transport=transport) as http_client:
+        client = InferenceClient(http_client, "test-schema-fallback-model", max_concurrent=8, semaphore=shared_sem)
+        assert client.semaphore is shared_sem
+        res = await client.complete("extract item", schema=_Item)
+        assert isinstance(res, _Item) and res.label == "ok"
+        res2 = await client.complete("extract item again", schema=_Item)
+        assert isinstance(res2, _Item) and res2.label == "ok"
+
+    assert seen_bodies[0]["response_format"]["type"] == "json_schema"
+    schema_dict = seen_bodies[0]["response_format"]["json_schema"]["schema"]
+    assert "minLength" not in json.dumps(schema_dict)
+    assert seen_bodies[1]["response_format"] == {"type": "json_object"}
+    assert seen_bodies[2]["response_format"] == {"type": "json_object"}

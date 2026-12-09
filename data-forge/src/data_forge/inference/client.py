@@ -292,12 +292,27 @@ def get_global_image_cache() -> ImagePayloadCache:
     return _GLOBAL_IMAGE_CACHE
 
 
-# Cache model multimodal capability globally across all client instances
+# Cache model multimodal and json_schema capability globally across all client instances
 _MODEL_MULTIMODAL_SUPPORT: dict[str, bool] = {}
+_MODEL_JSON_SCHEMA_SUPPORT: dict[str, bool] = {}
 _MM_PROBE_LOCK = asyncio.Lock()
 
 # Cache Pydantic model JSON schemas across requests
 _SCHEMA_CACHE: dict[type[BaseModel], dict[str, Any]] = {}
+_GRAMMAR_SCHEMA_CACHE: dict[type[BaseModel], dict[str, Any]] = {}
+
+
+def _strip_length_bounds(node: Any) -> Any:
+    """Return a copy of a JSON schema node without string length regex bounds."""
+    if isinstance(node, dict):
+        return {
+            k: _strip_length_bounds(v)
+            for k, v in node.items()
+            if k not in ("minLength", "maxLength")
+        }
+    if isinstance(node, list):
+        return [_strip_length_bounds(item) for item in node]
+    return node
 
 
 def _get_cached_schema(schema: type[T]) -> dict[str, Any]:
@@ -305,6 +320,15 @@ def _get_cached_schema(schema: type[T]) -> dict[str, Any]:
     if s is None:
         s = schema.model_json_schema()
         _SCHEMA_CACHE[schema] = s
+    return s
+
+
+def _get_grammar_schema(schema: type[T]) -> dict[str, Any]:
+    """Return cached JSON schema tuned for fast xgrammar compilation."""
+    s = _GRAMMAR_SCHEMA_CACHE.get(schema)
+    if s is None:
+        s = _strip_length_bounds(_get_cached_schema(schema))
+        _GRAMMAR_SCHEMA_CACHE[schema] = s
     return s
 
 
@@ -468,6 +492,7 @@ class InferenceClient:
         model_id: str,
         max_concurrent: int = _DEFAULT_CONCURRENCY,
         extra_body: dict[str, Any] | None = None,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be at least 1")
@@ -475,7 +500,12 @@ class InferenceClient:
         self._model_id = model_id
         self._max_concurrent = max_concurrent
         self._extra_body = dict(extra_body or {})
-        self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._semaphore = semaphore if semaphore is not None else asyncio.Semaphore(max_concurrent)
+
+    @property
+    def semaphore(self) -> asyncio.Semaphore:
+        """Return the concurrency semaphore guarding in-flight requests."""
+        return self._semaphore
 
     @property
     def is_local(self) -> bool:
@@ -572,9 +602,17 @@ class InferenceClient:
             "temperature": temperature,
         }
 
-        # DISABLE GUIDED DECODING FSM COMPILATION
         if schema is not None:
-            body["response_format"] = {"type": "json_object"}
+            if _MODEL_JSON_SCHEMA_SUPPORT.get(self._model_id, True):
+                body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": getattr(schema, "__name__", "ResponseSchema"),
+                        "schema": _get_grammar_schema(schema),
+                    },
+                }
+            else:
+                body["response_format"] = {"type": "json_object"}
         if self._extra_body:
             for k, v in self._extra_body.items():
                 body.setdefault(k, v)
@@ -881,6 +919,22 @@ class InferenceClient:
                         f"vLLM server rejected request: Model '{self._model_id}' is not a multimodal model. "
                         f"Cannot run visual pipeline stage without a vision-language model (e.g. Qwen/Qwen3.5-9B or Qwen/Qwen3.8-27B)."
                     ) from e
+
+                if (
+                    e.response.status_code == 400
+                    and isinstance(body.get("response_format"), dict)
+                    and body["response_format"].get("type") == "json_schema"
+                ):
+                    err_lower = e.response.text.lower()
+                    if any(tok in err_lower for tok in ("json_schema", "response_format", "grammar", "schema")):
+                        _MODEL_JSON_SCHEMA_SUPPORT[self._model_id] = False
+                        body = {**body, "response_format": {"type": "json_object"}}
+                        log.warning(
+                            "json_schema_unsupported_fallback",
+                            model=self._model_id,
+                            error=e.response.text[:300],
+                        )
+                        continue
 
                 if e.response.status_code < 500:
                     # Client error — don't retry

@@ -148,7 +148,8 @@ class VLMUnifiedPassCoordinator:
         if ocr_engine is not None:
             self.ocr = ocr_engine
         elif hasattr(tier1_engine, "_engine") and tier1_engine._engine is not None:
-            self.ocr = OCREngine(tier1_engine._engine, config)
+            shared_sem = getattr(getattr(tier1_engine, "_client", None), "_semaphore", None)
+            self.ocr = OCREngine(tier1_engine._engine, config, semaphore=shared_sem)
         else:
             self.ocr = None
         self.image_cache = image_cache or get_global_image_cache()
@@ -258,27 +259,38 @@ class VLMUnifiedPassCoordinator:
             max_native = max(nw, nh)
             ar_native = (max(nw, nh) / max(1, min(nw, nh))) if (nw > 0 and nh > 0) else 1.0
             try:
-                ctx.image_payload = await asyncio.to_thread(
-                    self.image_cache.get_or_encode, ctx.image_path, max_dimension=768
-                )
-                struct_payload = ctx.image_payload
-                ocr_payload = ctx.image_payload
-                if max_native > 768 and (run_structure or run_ocr):
-                    high_res_dim = (
-                        1024
-                        if (
-                            ar_native >= 2.0
-                            or ds in ("figma2code", "omniact", "os_atlas_desktop_windows", "os_atlas_desktop")
-                        )
-                        else 896
+                high_res_dim = (
+                    1024
+                    if (
+                        ar_native >= 2.0
+                        or ds in ("figma2code", "omniact", "os_atlas_desktop_windows", "os_atlas_desktop")
                     )
+                    else 896
+                )
+                if max_native > 768 and (run_structure or run_ocr):
                     shared_hi_res = await asyncio.to_thread(
                         self.image_cache.get_or_encode, ctx.image_path, max_dimension=high_res_dim
                     )
-                    if run_structure:
-                        struct_payload = shared_hi_res
-                    if run_ocr:
-                        ocr_payload = shared_hi_res
+                    struct_payload = shared_hi_res if run_structure else None
+                    ocr_payload = shared_hi_res if run_ocr else None
+                    # Reuse 896px hi-res payload for Caption too so CPU encoding halves and MM cache
+                    # hits across Structure/OCR/Caption on mobile/896px UIs; keep 768px for 1024px+ dense UIs.
+                    if high_res_dim <= 896:
+                        ctx.image_payload = shared_hi_res
+                    else:
+                        ctx.image_payload = (
+                            await asyncio.to_thread(
+                                self.image_cache.get_or_encode, ctx.image_path, max_dimension=768
+                            )
+                            if run_recaption
+                            else shared_hi_res
+                        )
+                else:
+                    ctx.image_payload = await asyncio.to_thread(
+                        self.image_cache.get_or_encode, ctx.image_path, max_dimension=768
+                    )
+                    struct_payload = ctx.image_payload
+                    ocr_payload = ctx.image_payload
             except Exception as e:
                 ctx.status = "excluded_failed"
                 ctx.failure_reason = f"Image read/encode failed: {e}"
@@ -322,7 +334,12 @@ class VLMUnifiedPassCoordinator:
         async def _structure_task() -> StructureOutput | None:
             if not run_structure:
                 return None
-            if not self.config.strict_vlm_no_fallback and isinstance(rec.source_structure, dict):
+            if (
+                not self.config.strict_vlm_no_fallback
+                and isinstance(rec.source_structure, dict)
+                and {"elements", "layout_type", "hierarchy_depth"}.issubset(rec.source_structure)
+                and isinstance(rec.source_structure.get("elements"), list)
+            ):
                 valid_source, source_errors = self.validator.validate_structure(rec.source_structure)
                 if valid_source:
                     try:

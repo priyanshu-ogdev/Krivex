@@ -568,3 +568,182 @@ async def test_vlm_coordinator_streams_incremental_flushes_without_duplicates(
     assert set(flushed_ids) == {f"rec_stream_{i}" for i in range(5)}
     assert len(flushed_ids) == 5
     assert [c.record_id for c in out] == [f"rec_stream_{i}" for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_vlm_coordinator_reuses_896_payload_for_caption_and_skips_non_canonical_validator(
+    tmp_path: Path,
+):
+    """896px datasets share one encoded payload across Structure/OCR/Caption and skip Draft7 on raw upstream dicts."""
+    mob_dir = tmp_path / "scrubbed" / "android_control"
+    mob_dir.mkdir(parents=True)
+    img_path = mob_dir / "mob.png"
+    Image.new("RGB", (1080, 1920), color="teal").save(img_path)
+
+    config = PipelineConfig()
+    config.data_root = tmp_path
+    config.stages["s05_recaption"] = StageConfig(params={"ground_with_ocr": True})
+    config.stages["s06_structure"] = StageConfig(params={"max_retries_on_schema_fail": 0})
+
+    seen_cap_payloads: list = []
+    seen_struct_payloads: list = []
+    seen_ocr_payloads: list = []
+
+    t1 = MagicMock()
+    t1._client = MagicMock(is_local=False)
+
+    async def _cap(_p, source_caption_hint=None, image_payload=None, **kw):
+        seen_cap_payloads.append(image_payload)
+        return CaptionOutput(
+            caption="An Android mobile settings screen listing Wi-Fi and Bluetooth options cleanly.",
+            ui_elements_mentioned=["list_item"],
+            confidence=0.95,
+        )
+
+    async def _struct(_p, image_payload=None, **kw):
+        seen_struct_payloads.append(image_payload)
+        return StructureOutput(
+            elements=[UIElement(type="list_item", bbox=[0.0, 0.1, 1.0, 0.25], label="Wi-Fi", children=[])],
+            layout_type="list",
+            hierarchy_depth=1,
+            background_style="solid_light",
+        )
+
+    t1.generate_caption = AsyncMock(side_effect=_cap)
+    t1.extract_structure = AsyncMock(side_effect=_struct)
+
+    ocr = MagicMock()
+
+    async def _ocr(_p, image_payload=None, **kw):
+        seen_ocr_payloads.append(image_payload)
+        return OCROutput(
+            text_regions=[TextRegion(text="Wi-Fi", bbox=[0.1, 0.12, 0.3, 0.18], role="body")],
+            primary_language="en",
+            total_text_regions=1,
+            confidence=0.95,
+        )
+
+    ocr.extract_text = AsyncMock(side_effect=_ocr)
+
+    coord = VLMUnifiedPassCoordinator(
+        config=config,
+        tier1_engine=t1,
+        ocr_engine=ocr,
+        image_cache=ImagePayloadCache(max_size=16),
+    )
+    coord.validator.validate_structure = MagicMock(return_value=(True, []))
+
+    rec = ManifestRecord(
+        id="rec_mob_896",
+        source_dataset="android_control",
+        scrubbed_image_path="scrubbed/android_control/mob.png",
+        image_width=1080,
+        image_height=1920,
+        source_structure={"raw_a11y_tree": [{"id": 1}]},
+        safety_tier="safe",
+        status="safety_classified",
+    )
+    out = await coord.process_record(
+        VLMRecordContext(record_id=rec.id, manifest_record=rec),
+        run_recaption=True,
+        run_structure=True,
+        run_ocr=True,
+    )
+    assert out.status == "structured"
+    assert coord.validator.validate_structure.call_count == 1
+    assert "raw_a11y_tree" not in coord.validator.validate_structure.call_args.args[0]
+    assert seen_struct_payloads[0] is not None
+    assert seen_struct_payloads[0] == seen_ocr_payloads[0]
+    assert seen_cap_payloads[0] == seen_struct_payloads[0]
+
+
+@pytest.mark.asyncio
+async def test_phase4_shared_semaphore_and_engine_vllm_flags(tmp_path: Path, monkeypatch) -> None:
+    """Tier1Engine/OCREngine share one bounded semaphore and ModelEngine emits tuned vLLM args."""
+    import json
+    from unittest.mock import patch
+    import httpx
+    from data_forge.config import ModelSpec, VLLMServerConfig
+    from data_forge.inference.engine import ModelEngine
+    from data_forge.inference.ocr import OCREngine
+    from data_forge.inference.tier1 import Tier1Engine
+
+    cfg = PipelineConfig()
+    cfg.data_root = tmp_path
+    cfg.models = {
+        "tier1": ModelSpec(
+            model_id="Qwen/Qwen3.5-9B",
+            gpu_memory_utilization=0.92,
+            max_model_len=8192,
+            capabilities=["text", "vision"],
+        ),
+        "ocr": ModelSpec(
+            model_id="Qwen/Qwen3.5-9B",
+            gpu_memory_utilization=0.92,
+            max_model_len=8192,
+            capabilities=["text", "vision"],
+        ),
+    }
+    cfg.vllm_server = VLLMServerConfig(
+        max_num_seqs=160,
+        enable_prefix_caching=False,
+        enforce_eager=False,
+        cudagraph_mode="FULL_DECODE_ONLY",
+        encoder_cache_size=65536,
+    )
+
+    eng = ModelEngine()
+    eng._client = httpx.AsyncClient(base_url="http://127.0.0.1:8000")
+    try:
+        shared_sem = asyncio.Semaphore(cfg.vllm_server.max_num_seqs)
+        t1 = Tier1Engine(eng, cfg, semaphore=shared_sem)
+        ocr = OCREngine(eng, cfg, semaphore=shared_sem)
+        assert t1._client.semaphore is ocr._client.semaphore
+        coord = VLMUnifiedPassCoordinator(cfg, t1)
+        assert coord.ocr is not None
+        assert coord.ocr._client.semaphore is t1._client.semaphore
+    finally:
+        await eng._client.aclose()
+
+    captured: dict = {}
+
+    class _DummyProc:
+        pid = 12345
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            return None
+
+    def fake_popen(cmd, stdout=None, stderr=None, env=None):
+        if "vllm.entrypoints.openai.api_server" in cmd:
+            captured["cmd"] = cmd
+            captured["env"] = env
+        return _DummyProc()
+
+    async def fake_wait(*args, **kwargs):
+        return None
+
+    import importlib.util as _imp_util
+    monkeypatch.setattr(_imp_util, "find_spec", lambda name: object() if name == "vllm" else None)
+    monkeypatch.setattr("data_forge.inference.engine.sys.platform", "linux")
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
+    with patch.object(eng, "_wait_for_health", side_effect=fake_wait):
+        async def _check_no_server(*args, **kwargs):
+            raise httpx.ConnectError("no server")
+        monkeypatch.setattr(httpx.AsyncClient, "get", _check_no_server)
+        await eng.start_vllm(cfg, "tier1")
+        eng._vllm_process = None
+        await eng.stop_vllm()
+
+    cmd = captured["cmd"]
+    assert "--no-enable-prefix-caching" in cmd
+    assert "--enable-prefix-caching" not in cmd
+    assert "--enforce-eager" not in cmd
+    cc_idx = cmd.index("--compilation-config")
+    assert json.loads(cmd[cc_idx + 1]) == {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}
+    ec_idx = cmd.index("--encoder-cache-size")
+    assert cmd[ec_idx + 1] == "65536"
+    assert captured["env"]["VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS"] == "300"
+    assert "VLLM_ENGINE_ITERATION_TIMEOUT_S" not in captured["env"]

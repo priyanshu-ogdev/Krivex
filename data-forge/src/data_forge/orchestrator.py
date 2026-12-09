@@ -535,13 +535,15 @@ class Orchestrator:
 
             coordinator = None
             if use_unified_coordinator:
+                import asyncio
                 from data_forge.inference.tier1 import Tier1Engine
                 from data_forge.inference.ocr import OCREngine
                 from data_forge.inference.vlm_batch import VLMUnifiedPassCoordinator
 
-                tier1_inst = Tier1Engine(engine, self.config)
+                shared_vlm_sem = asyncio.Semaphore(max(1, int(self.config.vllm_server.max_num_seqs)))
+                tier1_inst = Tier1Engine(engine, self.config, semaphore=shared_vlm_sem)
                 ocr_inst = (
-                    OCREngine(engine, self.config)
+                    OCREngine(engine, self.config, semaphore=shared_vlm_sem)
                     if "s05_ocr_enrichment" in stages_to_run
                     else None
                 )

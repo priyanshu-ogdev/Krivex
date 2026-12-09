@@ -74,6 +74,12 @@ class VLLMServerConfig:
     graceful_shutdown_timeout_seconds: int = 30
     max_num_seqs: int = 256
     swap_space_gb: int = 32
+    enable_prefix_caching: bool = True
+    enforce_eager: bool = True
+    cudagraph_mode: str | None = None
+    encoder_cache_size: int = 131072
+    max_num_batched_tokens: int = 8192
+    mm_processor_cache_gb: int = 2
 
 
 @dataclass
@@ -753,6 +759,12 @@ def load_config(
                 ),
                 max_num_seqs=vllm_data.get("max_num_seqs", 256),
                 swap_space_gb=vllm_data.get("swap_space_gb", 32),
+                enable_prefix_caching=bool(vllm_data.get("enable_prefix_caching", True)),
+                enforce_eager=bool(vllm_data.get("enforce_eager", True)),
+                cudagraph_mode=vllm_data.get("cudagraph_mode"),
+                encoder_cache_size=int(vllm_data.get("encoder_cache_size", 131072)),
+                max_num_batched_tokens=int(vllm_data.get("max_num_batched_tokens", 8192)),
+                mm_processor_cache_gb=int(vllm_data.get("mm_processor_cache_gb", 2)),
             )
 
     # --- datasets.yaml ---
