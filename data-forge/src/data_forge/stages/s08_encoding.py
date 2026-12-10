@@ -908,7 +908,7 @@ class EncodingStage(Stage):
 
         sentinel = object()
         input_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=window_size)
-        output_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=max(16, min(64, vae_batch_size)))
+        output_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=window_size * 2)
         loop = asyncio.get_running_loop()
         updates: list[dict[str, Any]] = []
 

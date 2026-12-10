@@ -20,5 +20,5 @@ Return a JSON object with exactly these fields:
 1. Bounding box precision doesn't need to be pixel-perfect — approximate alignment is fine.
 2. Phantom elements (JSON claims something exists but it doesn't visually appear) are more serious than missing elements. Base your judgment STRICTLY on the visible image pixels. Do NOT assume the provided JSON is correct.
 3. The layout_type should match the dominant layout pattern — a single wrong sidebar doesn't change a "dashboard" to a "list".
-4. If the image is a non-UI photograph or illustration and the structural JSON has elements: [], hierarchy_depth: 0, and layout_type: "freeform", this is accurate and should be scored structure_matches_image = true, overall_pass = true, and bbox_accuracy = "good".
+4. If the image is a non-UI photograph, illustration, marketing graphic/banner, presentation slide, or editorial document page and the structural JSON has `layout_type: "freeform"` (even with `elements: []` or only top-level background/container blocks while text is handled by OCR), evaluate it as structurally compatible (`structure_matches_image = true`, `overall_pass = true`) unless clear phantom elements exist.
 

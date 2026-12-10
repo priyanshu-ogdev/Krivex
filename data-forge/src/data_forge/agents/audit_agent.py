@@ -100,9 +100,14 @@ class AuditAgent:
             return None
 
         caption = record.caption or ""
-        structure_json = json.dumps(record.structure_output) if record.structure_output else "{}"
+        structure_json = (
+            json.dumps(record.structure_output, separators=(",", ":"))
+            if record.structure_output
+            else "{}"
+        )
 
         supports_payload = accepts_explicit_kwarg(tier1_engine.audit_record, "image_payload")
+        supports_source_ds = accepts_explicit_kwarg(tier1_engine.audit_record, "source_dataset")
         supports_retry_tuning = (
             accepts_explicit_kwarg(tier1_engine.audit_record, "temperature")
             and accepts_explicit_kwarg(tier1_engine.audit_record, "extra_body")
@@ -122,12 +127,25 @@ class AuditAgent:
                 "caption": caption,
                 "structure_json": structure_json,
             }
+            if supports_source_ds:
+                audit_kw["source_dataset"] = getattr(record, "source_dataset", None)
             if supports_payload and cached_payload is not None:
                 audit_kw["image_payload"] = cached_payload
             if attempt > 0 and supports_retry_tuning:
                 audit_kw["temperature"] = 0.0
                 audit_kw["extra_body"] = {"repetition_penalty": 1.08}
-            result = await tier1_engine.audit_record(**audit_kw)
+            try:
+                result = await tier1_engine.audit_record(**audit_kw)
+            except Exception as exc:
+                log.warning(
+                    "audit_attempt_failed",
+                    record_id=record.id,
+                    attempt=attempt,
+                    error=str(exc),
+                )
+                if attempt == 0:
+                    continue
+                raise
             if result is not None:
                 return result
         return None

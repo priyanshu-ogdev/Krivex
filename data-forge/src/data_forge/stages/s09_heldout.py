@@ -253,16 +253,19 @@ class HeldoutStage(Stage):
                 for rec in selected:
                     heldout_ids.add(rec.id)
 
-        # Update manifest via single atomic batch
+        # Update manifest only for records whose split assignment actually changed
+        # so re-running Stage 9 on already-split pools does not rewrite updated_at
+        # and invalidate Stage 10 audit training_pool_fingerprint.
         training = heldout = 0
         split_updates: list[dict[str, Any]] = []
         for rec in encoded:
-            if rec.id in heldout_ids:
-                split_updates.append({"id": rec.id, "new_status": "heldout"})
+            target_status = "heldout" if rec.id in heldout_ids else "training_pool"
+            if target_status == "heldout":
                 heldout += 1
             else:
-                split_updates.append({"id": rec.id, "new_status": "training_pool"})
                 training += 1
+            if rec.status != target_status:
+                split_updates.append({"id": rec.id, "new_status": target_status})
 
         if split_updates:
             manifest.bulk_update_records(split_updates, stage="heldout")

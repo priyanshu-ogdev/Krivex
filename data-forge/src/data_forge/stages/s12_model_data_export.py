@@ -59,6 +59,7 @@ import asyncio
 import concurrent.futures
 import json
 import multiprocessing
+import threading
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -368,6 +369,7 @@ class ModelDataExportStage(Stage):
             else:
                 by_source_train[rec.source_dataset].append(rec)
 
+        rep_to_base: dict[str, str] = {}
         balanced_pool: list[ManifestRecord] = []
         balance_log: dict[str, dict[str, Any]] = {}
         all_ds_keys = sorted(set(by_source_train) | set(by_source_heldout))
@@ -408,13 +410,17 @@ class ModelDataExportStage(Stage):
             # Apply resample_weight to train records only; preserve validation un-replicated
             resampled: list[ManifestRecord] = []
             for rec in ds_recs:
+                rep_to_base[rec.id] = rec.id
                 for rep in range(weight):
                     if rep == 0:
                         resampled.append(rec)
                     else:
                         dup = copy.copy(rec)
                         dup.id = f"{rec.id}_rep{rep}"
+                        rep_to_base[dup.id] = rec.id
                         resampled.append(dup)
+            for hrec in ds_heldout:
+                rep_to_base[hrec.id] = hrec.id
             balanced_pool.extend(resampled)
             balanced_pool.extend(ds_heldout)
             balance_log[ds_key] = {
@@ -450,43 +456,99 @@ class ModelDataExportStage(Stage):
         }
 
         sha_cache: dict[Path, str] = {}
+        verified_images: set[Path] = set()
+        cache_lock = threading.Lock()
 
         def _cached_sha256(path: Path) -> str:
             res_p = path.resolve()
-            digest = sha_cache.get(res_p)
+            with cache_lock:
+                digest = sha_cache.get(res_p)
             if digest is None:
                 digest = sha256_file(res_p)
-                sha_cache[res_p] = digest
+                with cache_lock:
+                    sha_cache[res_p] = digest
             return digest
 
-        for rec in records:
-            if not source_disjoint:
-                exclusions.append({
-                    "record_id": rec.id,
-                    "reason": "source_disjoint_split_not_configured",
-                })
-                continue
-            if source_split_identity(rec) in split_conflicts:
-                exclusions.append({
-                    "record_id": rec.id,
-                    "reason": "source_disjoint_split_violation",
-                })
-                continue
-            reason = self._qwen_pair_exclusion_reason(rec, config, sha_cache=sha_cache)
-            if reason is not None:
-                exclusions.append({"record_id": rec.id, "reason": reason})
-                continue
+        from data_forge.data.schema_validator import SchemaValidator
 
+        shared_validator = SchemaValidator(config.schemas_dir)
+        try:
+            shared_validator._get_validator("structure_output")
+        except (OSError, ValueError, FileNotFoundError):
+            pass
+
+        # Pre-validate and hash unique base records once (eliminating duplicate I/O across _rep* clones).
+        unique_base_records: dict[str, ManifestRecord] = {}
+        for rec in records:
+            base_id = rep_to_base.get(rec.id, rec.id)
+            if base_id not in unique_base_records:
+                unique_base_records[base_id] = rec
+
+        max_workers = min(32, max(4, multiprocessing.cpu_count() * 2))
+
+        def _validate_base(rec: ManifestRecord) -> tuple[str, str | None, dict[str, Any] | None]:
+            if not source_disjoint:
+                return rec.id, "source_disjoint_split_not_configured", None
+            if source_split_identity(rec) in split_conflicts:
+                return rec.id, "source_disjoint_split_violation", None
+            reason = self._qwen_pair_exclusion_reason(
+                rec,
+                config,
+                sha_cache=sha_cache,
+                schema_validator=shared_validator,
+                verified_images=verified_images,
+                cache_lock=cache_lock,
+            )
+            if reason is not None:
+                return rec.id, reason, None
             target = resolve_data_path(config.data_root, rec.scrubbed_image_path or "")
             condition_rel = (rec.encoding_paths or {}).get("condition_image")
-            # _qwen_pair_exclusion_reason verifies this is present, but keep the
-            # guard local so this method cannot ever fabricate a pair if its
-            # eligibility predicate changes later.
             if not condition_rel:
-                exclusions.append({"record_id": rec.id, "reason": "condition_renderer_unavailable"})
-                continue
+                return rec.id, "condition_renderer_unavailable", None
             condition = resolve_data_path(config.data_root, condition_rel)
+            target_sha = _cached_sha256(target)
+            condition_sha = _cached_sha256(condition)
+            qlat_src: Path | None = None
+            qwen_latent_sha: str | None = None
+            qwen_latent_rel = (rec.encoding_paths or {}).get("qwen_image_latent")
+            if qwen_latent_rel:
+                try:
+                    cand = resolve_data_path(config.data_root, qwen_latent_rel)
+                    if cand.is_file():
+                        qlat_src = cand
+                        qwen_latent_sha = _cached_sha256(cand)
+                except (OSError, ValueError):
+                    qlat_src = None
+                    qwen_latent_sha = None
+            return rec.id, None, {
+                "target": target,
+                "condition": condition,
+                "target_sha": target_sha,
+                "condition_sha": condition_sha,
+                "qlat_src": qlat_src,
+                "qwen_latent_sha": qwen_latent_sha,
+                "provenance": self._qwen_source_provenance(rec, config),
+                "boxes_and_texts": self._build_qwen_expected_signals(rec),
+            }
 
+        base_results: dict[str, tuple[str | None, dict[str, Any] | None]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for bid, breason, binfo in executor.map(_validate_base, unique_base_records.values()):
+                base_results[bid] = (breason, binfo)
+
+        def _materialize_one(rec: ManifestRecord) -> tuple[dict[str, Any] | None, dict[str, str] | None]:
+            if not source_disjoint:
+                return None, {"record_id": rec.id, "reason": "source_disjoint_split_not_configured"}
+            if source_split_identity(rec) in split_conflicts:
+                return None, {"record_id": rec.id, "reason": "source_disjoint_split_violation"}
+
+            base_id = rep_to_base.get(rec.id, rec.id)
+            reason, info = base_results.get(base_id, ("record_not_validated", None))
+            if reason is not None or info is None:
+                return None, {"record_id": rec.id, "reason": reason or "condition_renderer_unavailable"}
+
+            target: Path = info["target"]
+            condition: Path = info["condition"]
             target_name = f"{rec.id}{target.suffix.lower() or '.png'}"
             condition_name = f"{rec.id}{condition.suffix.lower() or '.png'}"
             target_dest = targets_dir / target_name
@@ -494,33 +556,29 @@ class ModelDataExportStage(Stage):
             try:
                 link_or_copy(target, target_dest)
                 link_or_copy(condition, condition_dest)
-                target_sha = _cached_sha256(target)
-                condition_sha = _cached_sha256(condition)
             except (OSError, ValueError) as exc:
-                exclusions.append({
+                return None, {
                     "record_id": rec.id,
                     "reason": f"pair_materialization_failed:{type(exc).__name__}",
-                })
-                continue
+                }
 
             qwen_latent_entry: str | None = None
             qwen_latent_sha: str | None = None
-            qwen_latent_rel = (rec.encoding_paths or {}).get("qwen_image_latent")
-            if qwen_latent_rel:
+            qlat_src: Path | None = info["qlat_src"]
+            if qlat_src is not None:
                 try:
-                    qlat_src = resolve_data_path(config.data_root, qwen_latent_rel)
                     qlat_dest = model_dir / "latents" / f"{rec.id}{qlat_src.suffix.lower() or '.safetensors'}"
                     link_or_copy(qlat_src, qlat_dest)
                     qwen_latent_entry = str(qlat_dest.relative_to(model_dir)).replace("\\", "/")
-                    qwen_latent_sha = _cached_sha256(qlat_src)
+                    qwen_latent_sha = info["qwen_latent_sha"]
                 except (OSError, ValueError):
                     qwen_latent_entry = None
                     qwen_latent_sha = None
 
-            provenance = self._qwen_source_provenance(rec, config)
+            provenance = info["provenance"]
             fallback_caption = resolve_caption_hint(rec.source_dataset, rec.source_caption) or "A polished production UI design layout."
             caption = clean_training_caption(rec.caption, fallback=fallback_caption)
-            entry = {
+            entry: dict[str, Any] = {
                 "record_id": rec.id,
                 "source_record_id": rec.source_record_id,
                 "source_group": source_split_identity(rec),
@@ -545,11 +603,11 @@ class ModelDataExportStage(Stage):
                     or provenance.get("commit")
                 ),
                 "source_provenance": provenance,
-                "condition_sha256": condition_sha,
-                "target_sha256": target_sha,
+                "condition_sha256": info["condition_sha"],
+                "target_sha256": info["target_sha"],
                 "content_hashes": {
-                    "condition_image": condition_sha,
-                    "target_image": target_sha,
+                    "condition_image": info["condition_sha"],
+                    "target_image": info["target_sha"],
                 },
             }
             if qwen_latent_entry is not None and qwen_latent_sha is not None:
@@ -557,66 +615,19 @@ class ModelDataExportStage(Stage):
                 entry["qwen_latent_sha256"] = qwen_latent_sha
             if getattr(rec, "pii_detections", None):
                 entry["pii_detections"] = list(rec.pii_detections)
-            ocr_out = getattr(rec, "ocr_output", None)
-            ocr_regions_raw = ocr_out.get("text_regions") if isinstance(ocr_out, dict) else None
-            if isinstance(ocr_regions_raw, list) and ocr_regions_raw:
-                texts = [
-                    clean_training_caption(str(r.get("text") or ""))
-                    for r in ocr_regions_raw
-                    if isinstance(r, dict)
-                ]
-                texts = [t for t in texts if t][:48]
-                if texts:
-                    entry["expected_texts"] = texts
+            expected_texts, expected_regions = info["boxes_and_texts"]
+            if expected_texts:
+                entry["expected_texts"] = expected_texts
+            if expected_regions:
+                entry["expected_regions"] = expected_regions
+            return entry, None
 
-            def _extract_region_box(raw_bbox: Any, region_type: str) -> dict[str, Any] | None:
-                if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
-                    return None
-                try:
-                    c = [float(v) for v in raw_bbox]
-                except (TypeError, ValueError):
-                    return None
-                if max(c) > 2.0:
-                    div = max(1000.0, max(c))
-                    c = [v / div for v in c]
-                x1, x2 = sorted((max(0.0, min(1.0, c[0])), max(0.0, min(1.0, c[2]))))
-                y1, y2 = sorted((max(0.0, min(1.0, c[1])), max(0.0, min(1.0, c[3]))))
-                bw = round(x2 - x1, 4)
-                bh = round(y2 - y1, 4)
-                if bw <= 0.0 or bh <= 0.0:
-                    return None
-                return {
-                    "bbox": [round(x1, 4), round(y1, 4), bw, bh],
-                    "coord_format": "xywh",
-                    "type": region_type,
-                }
-
-            boxes: list[dict[str, Any]] = []
-            struct_out = getattr(rec, "structure_output", None)
-            if isinstance(struct_out, dict):
-                stack = list(reversed(struct_out.get("elements") or []))
-                while stack and len(boxes) < 48:
-                    el = stack.pop()
-                    if not isinstance(el, dict):
-                        continue
-                    box_entry = _extract_region_box(el.get("bbox"), str(el.get("type") or "element"))
-                    if box_entry is not None:
-                        boxes.append(box_entry)
-                    children = el.get("children")
-                    if isinstance(children, list) and children:
-                        stack.extend(reversed(children))
-            if not boxes and isinstance(ocr_regions_raw, list):
-                for ocr_reg in ocr_regions_raw:
-                    if len(boxes) >= 48:
-                        break
-                    if not isinstance(ocr_reg, dict):
-                        continue
-                    box_entry = _extract_region_box(ocr_reg.get("bbox"), "text")
-                    if box_entry is not None:
-                        boxes.append(box_entry)
-            if boxes:
-                entry["expected_regions"] = boxes
-            entries.append(entry)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for entry, exclusion in executor.map(_materialize_one, records):
+                if entry is not None:
+                    entries.append(entry)
+                elif exclusion is not None:
+                    exclusions.append(exclusion)
 
         manifest_path = model_dir / "manifest.jsonl"
         with manifest_path.open("w", encoding="utf-8") as handle:
@@ -664,11 +675,77 @@ class ModelDataExportStage(Stage):
         return {"linked": len(entries), "records": len(records), **summary}
 
     @staticmethod
+    def _build_qwen_expected_signals(
+        rec: ManifestRecord,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        """Extract bounded expected OCR texts and normalized xywh layout regions."""
+        ocr_out = getattr(rec, "ocr_output", None)
+        ocr_regions_raw = ocr_out.get("text_regions") if isinstance(ocr_out, dict) else None
+        expected_texts: list[str] = []
+        if isinstance(ocr_regions_raw, list) and ocr_regions_raw:
+            texts = [
+                clean_training_caption(str(r.get("text") or ""))
+                for r in ocr_regions_raw
+                if isinstance(r, dict)
+            ]
+            expected_texts = [t for t in texts if t][:48]
+
+        def _extract_region_box(raw_bbox: Any, region_type: str) -> dict[str, Any] | None:
+            if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+                return None
+            try:
+                c = [float(v) for v in raw_bbox]
+            except (TypeError, ValueError):
+                return None
+            if max(c) > 2.0:
+                div = max(1000.0, max(c))
+                c = [v / div for v in c]
+            x1, x2 = sorted((max(0.0, min(1.0, c[0])), max(0.0, min(1.0, c[2]))))
+            y1, y2 = sorted((max(0.0, min(1.0, c[1])), max(0.0, min(1.0, c[3]))))
+            bw = round(x2 - x1, 4)
+            bh = round(y2 - y1, 4)
+            if bw <= 0.0 or bh <= 0.0:
+                return None
+            return {
+                "bbox": [round(x1, 4), round(y1, 4), bw, bh],
+                "coord_format": "xywh",
+                "type": region_type,
+            }
+
+        boxes: list[dict[str, Any]] = []
+        struct_out = getattr(rec, "structure_output", None)
+        if isinstance(struct_out, dict):
+            stack = list(reversed(struct_out.get("elements") or []))
+            while stack and len(boxes) < 48:
+                el = stack.pop()
+                if not isinstance(el, dict):
+                    continue
+                box_entry = _extract_region_box(el.get("bbox"), str(el.get("type") or "element"))
+                if box_entry is not None:
+                    boxes.append(box_entry)
+                children = el.get("children")
+                if isinstance(children, list) and children:
+                    stack.extend(reversed(children))
+        if not boxes and isinstance(ocr_regions_raw, list):
+            for ocr_reg in ocr_regions_raw:
+                if len(boxes) >= 48:
+                    break
+                if not isinstance(ocr_reg, dict):
+                    continue
+                box_entry = _extract_region_box(ocr_reg.get("bbox"), "text")
+                if box_entry is not None:
+                    boxes.append(box_entry)
+        return expected_texts, boxes
+
+    @staticmethod
     def _qwen_pair_exclusion_reason(
         rec: ManifestRecord,
         config: PipelineConfig,
         *,
         sha_cache: dict[Path, str] | None = None,
+        schema_validator: Any | None = None,
+        verified_images: set[Path] | None = None,
+        cache_lock: threading.Lock | None = None,
     ) -> str | None:
         """Return a stable exclusion reason for a Qwen pair candidate."""
         if rec.status not in ("training_pool", "audited", "heldout"):
@@ -714,10 +791,28 @@ class ModelDataExportStage(Stage):
             return "caption_missing"
         if not rec.scrubbed_image_path:
             return "scrubbed_target_missing"
+
+        def _verify_image(p: Path) -> None:
+            rp = p.resolve()
+            if verified_images is not None:
+                if cache_lock is not None:
+                    with cache_lock:
+                        if rp in verified_images:
+                            return
+                elif rp in verified_images:
+                    return
+            with Image.open(p) as image:
+                image.verify()
+            if verified_images is not None:
+                if cache_lock is not None:
+                    with cache_lock:
+                        verified_images.add(rp)
+                else:
+                    verified_images.add(rp)
+
         try:
             target = resolve_data_path(config.data_root, rec.scrubbed_image_path)
-            with Image.open(target) as image:
-                image.verify()
+            _verify_image(target)
             if not target.is_file():
                 return "scrubbed_target_missing"
         except (OSError, UnidentifiedImageError, ValueError):
@@ -752,7 +847,8 @@ class ModelDataExportStage(Stage):
             try:
                 from data_forge.data.schema_validator import SchemaValidator
 
-                valid, _errors = SchemaValidator(config.schemas_dir).validate_structure(structure)
+                validator = schema_validator or SchemaValidator(config.schemas_dir)
+                valid, _errors = validator.validate_structure(structure)
             except (OSError, ValueError, FileNotFoundError):
                 return "structure_schema_unavailable"
             if not valid:
@@ -766,17 +862,27 @@ class ModelDataExportStage(Stage):
             return "condition_renderer_unavailable"
         try:
             condition = resolve_data_path(config.data_root, condition_rel)
-            with Image.open(condition) as image:
-                image.verify()
+            _verify_image(condition)
             if not condition.is_file():
                 return "condition_image_missing"
+
             def _fast_sha(p: Path) -> str:
                 rp = p.resolve()
-                if sha_cache is not None and rp in sha_cache:
-                    return sha_cache[rp]
+                if sha_cache is not None:
+                    if cache_lock is not None:
+                        with cache_lock:
+                            cached = sha_cache.get(rp)
+                    else:
+                        cached = sha_cache.get(rp)
+                    if cached is not None:
+                        return cached
                 digest = sha256_file(rp)
                 if sha_cache is not None:
-                    sha_cache[rp] = digest
+                    if cache_lock is not None:
+                        with cache_lock:
+                            sha_cache[rp] = digest
+                    else:
+                        sha_cache[rp] = digest
                 return digest
 
             if (
@@ -934,17 +1040,22 @@ class ModelDataExportStage(Stage):
         """
         model_dir = root / "eval_external"
         eval_root = config.resolved_paths["heldout"] / "external_eval"
-        linked = 0
         found_sources = []
+        copy_pairs: list[tuple[Path, Path]] = []
         for source_key in _EVAL_ONLY_SOURCES:
             src_dir = eval_root / source_key
             if not src_dir.exists():
                 continue
             found_sources.append(source_key)
-            for f in src_dir.rglob("*"):
+            for f in sorted(src_dir.rglob("*")):
                 if f.is_file():
-                    link_or_copy(f, model_dir / source_key / f.relative_to(src_dir))
-                    linked += 1
+                    copy_pairs.append((f, model_dir / source_key / f.relative_to(src_dir)))
+
+        linked = 0
+        if copy_pairs:
+            max_workers = min(32, max(4, multiprocessing.cpu_count() * 2))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                linked = sum(1 for _ in executor.map(lambda p: link_or_copy(p[0], p[1]), copy_pairs))
 
         self._write_summary(model_dir, {
             "sources_found": found_sources,

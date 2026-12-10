@@ -7,6 +7,7 @@ safety classification (first pass), license text parsing, audit pass.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,51 @@ _QUALITY_DOMAIN_CONTEXT: dict[str, str] = {
         "and intentional whitespace; clean minimalist hero slides are intentional."
     ),
 }
+
+_AUDIT_STRUCTURE_DOMAIN_CONTEXT: dict[str, str] = {
+    "crello": (
+        "Domain note: Graphic/social banner design (`crello`). `layout_type: \"freeform\"` with sparse container "
+        "elements is intentional when text overlays are captured via OCR rather than interactive widget DOMs."
+    ),
+    "pku_poster": (
+        "Domain note: Promotional graphic poster. `layout_type: \"freeform\"` with minimal container nodes is valid."
+    ),
+    "doclaynet": (
+        "Domain note: Printed editorial/financial document page (`doclaynet`) — evaluate multi-column text/table/heading blocks cleanly."
+    ),
+    "figma_slides": (
+        "Domain note: Presentation slide layout (`figma_slides`) — evaluate slide regions cleanly without requiring interactive web chrome."
+    ),
+}
+
+
+def _compact_structure_for_audit(structure_json: str, max_chars: int = 9000) -> str:
+    """Keep dense structure trees compact and safely inside max_model_len."""
+    if len(structure_json) <= max_chars:
+        return structure_json
+    try:
+        parsed = json.loads(structure_json)
+    except Exception:
+        return structure_json[:max_chars]
+    if not isinstance(parsed, dict):
+        return structure_json[:max_chars]
+    compact = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
+    if len(compact) <= max_chars:
+        return compact
+    elems = parsed.get("elements")
+    if isinstance(elems, list) and len(elems) > 12:
+        total_elems = len(elems)
+        for keep in (48, 32, 20, 12, 6):
+            candidate_obj = {
+                **parsed,
+                "elements": elems[:keep],
+                "elements_truncated": True,
+                "total_elements": total_elems,
+            }
+            candidate = json.dumps(candidate_obj, separators=(",", ":"), ensure_ascii=False)
+            if len(candidate) <= max_chars:
+                return candidate
+    return compact[:max_chars]
 
 
 class Tier1Engine:
@@ -199,6 +245,7 @@ class Tier1Engine:
         image_payload: tuple[str, str] | None = None,
         temperature: float | None = None,
         extra_body: dict[str, Any] | None = None,
+        source_dataset: str | None = None,
     ) -> AuditOutput | None:
         from data_forge.inference.structured_output import AuditCaptionOutput, AuditStructureOutput
 
@@ -206,32 +253,44 @@ class Tier1Engine:
         caption_full_prompt = f"{caption_prompt}\n\n## Caption to Verify\n{caption}"
 
         structure_prompt = self._config.get_prompt("audit_structure")
-        structure_full_prompt = f"{structure_prompt}\n\n## Structure to Verify\n{structure_json}"
+        domain_note = _AUDIT_STRUCTURE_DOMAIN_CONTEXT.get(source_dataset or "")
+        if domain_note:
+            structure_prompt = f"{structure_prompt}\n\n{domain_note}"
+        bounded_structure = _compact_structure_for_audit(structure_json)
+        structure_full_prompt = f"{structure_prompt}\n\n## Structure to Verify\n{bounded_structure}"
 
-        extra_kw: dict[str, Any] = {}
+        merged_extra: dict[str, Any] = {"repetition_penalty": 1.03}
+        if extra_body is not None:
+            merged_extra.update(extra_body)
+
+        extra_kw: dict[str, Any] = {"extra_body": merged_extra}
         if image_payload is not None:
             extra_kw["image_payload"] = image_payload
         if temperature is not None:
             extra_kw["temperature"] = temperature
-        if extra_body is not None:
-            extra_kw["extra_body"] = extra_body
 
         caption_result, structure_result = await asyncio.gather(
             self._client.complete(
                 prompt=caption_full_prompt,
                 image_path=image_path,
                 schema=AuditCaptionOutput,
-                max_tokens=1024,
+                max_tokens=512,
                 **extra_kw,
             ),
             self._client.complete(
                 prompt=structure_full_prompt,
                 image_path=image_path,
                 schema=AuditStructureOutput,
-                max_tokens=1024,
+                max_tokens=512,
                 **extra_kw,
             ),
+            return_exceptions=True,
         )
+
+        if isinstance(caption_result, BaseException):
+            log.warning("audit_caption_subcall_failed", error=str(caption_result))
+        if isinstance(structure_result, BaseException):
+            log.warning("audit_structure_subcall_failed", error=str(structure_result))
 
         if not isinstance(caption_result, AuditCaptionOutput) or not isinstance(structure_result, AuditStructureOutput):
             return None

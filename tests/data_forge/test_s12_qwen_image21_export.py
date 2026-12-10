@@ -448,4 +448,64 @@ class TestQwenImage21Export:
         assert rows[ocr_only_rec.id]["expected_regions"][0]["type"] == "text"
         assert rows[ocr_only_rec.id]["expected_regions"][0]["bbox"] == [0.1, 0.2, 0.5, 0.15]
 
+    def test_s09_idempotency_preserves_updated_at_and_s12_dedupes_base_validation(
+        self, manifest, config, data_root, sample_image, monkeypatch
+    ):
+        import asyncio
+
+        from data_forge.stages.s09_heldout import HeldoutStage
+
+        _configure_test_source(config)
+        config.datasets["test_ui"].resample_weight = 4
+        cond = data_root / "processed" / "wireframes" / "idem_cond.png"
+        cond.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (512, 512), color=(230, 230, 230)).save(cond)
+        cond_rel = str(cond.relative_to(data_root))
+
+        recs = []
+        for idx in range(4):
+            r = _make_record(manifest, data_root, sample_image, condition=cond)
+            manifest.update_record(
+                r.id,
+                "s08",
+                new_status="encoded",
+                source_group_id=f"grp_{idx}",
+                encoding_paths={
+                    "z_image_latent": "z",
+                    "control_map": "c",
+                    "condition_image": cond_rel,
+                },
+            )
+            recs.append(manifest.get_record(r.id))
+        rec_ids = [r.id for r in recs]
+
+        config.stages["s09_heldout"] = StageConfig(
+            enabled=True, params={"heldout_fraction": 0.25, "source_disjoint": True, "random_seed": 7}
+        )
+        config.stages["s10_audit"] = StageConfig(enabled=False, params={})
+        config.stages["s12_model_data_export"] = StageConfig(
+            enabled=True, params={"active_targets": ["polish_qwen_image21", "eval_external"]}
+        )
+        res1 = asyncio.run(HeldoutStage().run(manifest, config, rec_ids))
+        assert res1.records_processed == 4
+        stamps_before = {r.id: r.updated_at for r in manifest.get_records_by_ids(rec_ids)}
+
+        res2 = asyncio.run(HeldoutStage().run(manifest, config, rec_ids))
+        assert res2.records_processed == 4
+        stamps_after = {r.id: r.updated_at for r in manifest.get_records_by_ids(rec_ids)}
+        assert stamps_after == stamps_before
+
+        # Verify base records are validated once across resample_weight=4 clones
+        calls = {"n": 0}
+        orig_excl = ModelDataExportStage._qwen_pair_exclusion_reason
+
+        @staticmethod
+        def _counting_excl(rec, cfg, **kwargs):
+            calls["n"] += 1
+            return orig_excl(rec, cfg, **kwargs)
+
+        monkeypatch.setattr(ModelDataExportStage, "_qwen_pair_exclusion_reason", _counting_excl)
+        asyncio.run(ModelDataExportStage().run(manifest, config, rec_ids))
+        assert calls["n"] == 4  # 3 train + 1 heldout unique base records, not 3*4 + 1 = 13
+
 
