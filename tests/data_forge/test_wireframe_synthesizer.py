@@ -499,3 +499,23 @@ class TestS12ExportWithSynthesizedWireframe:
         assert len(modal_nodes) == 1
         assert len(button_nodes) == 1
         assert len(wrapper_containers) == 0
+
+    def test_ocr_role_and_font_size_hierarchy_preserved_on_ocr_only_layout(self, tmp_path):
+        """OCR-only layouts (e.g. Crello/DocLayNet) retain role and font_size_class in style_tokens."""
+        structure = {"layout_type": "freeform", "hierarchy_depth": 0, "elements": []}
+        ocr = {
+            "text_regions": [
+                {"text": "CENTER HERO", "bbox": [0.1, 0.45, 0.9, 0.65], "role": "heading", "font_size_class": "xlarge"},
+                {"text": "Footnote caption", "bbox": [0.1, 0.85, 0.6, 0.92], "role": "caption", "font_size_class": "small"},
+            ]
+        }
+        layout = structure_to_layout_ir(structure, ocr, canvas_w=800, canvas_h=800, style="light")
+        txt_nodes = [n for n in layout.nodes if n.type == "text"]
+        assert len(txt_nodes) == 2
+        hero = next(n for n in txt_nodes if n.text == "CENTER HERO")
+        cap = next(n for n in txt_nodes if n.text == "Footnote caption")
+        assert hero.style_tokens["ocr_role"] == "heading"
+        assert hero.style_tokens["font_size_class"] == "xlarge"
+        assert cap.style_tokens["font_size_class"] == "small"
+        out = render_wireframe(layout, tmp_path / "ocr_hier.png", style="light")
+        assert out.is_file()

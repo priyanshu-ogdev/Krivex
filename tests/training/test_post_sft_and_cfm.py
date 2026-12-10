@@ -691,3 +691,77 @@ def test_rslora_manifest_roundtrip_exif_prompt_cfm_shift_and_sft_base_gate(tmp_p
     assert ok_gate["improved_over_base"] is True and ok_gate["delta_vs_base_fm"] < 0.0
     bad_gate = evaluate_base_regression_gate(0.4200, 0.4550)
     assert bad_gate["improved_over_base"] is False and bad_gate["delta_vs_base_fm"] > 0.0
+
+
+def test_stage8_sweet_spot_bucket_parity_peft_config_save_and_cfm_discovery(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from data_forge.stages.s08_encoding import _QWEN_ASPECT_BUCKETS, _pick_qwen_bucket
+    from krivex_training.polish.dora_sota import save_peft_adapter_config_if_missing
+    from krivex_training.polish.qwen_buckets import SWEET_SPOT_UI_BUCKETS, pick_bucket
+    from krivex_training.polish.train_cfm_distill import (
+        _DEFAULT_TEACHER_LORA_CANDIDATES,
+    )
+
+    # 1. Stage 8 encoding buckets & selection match training SWEET_SPOT_UI_BUCKETS 1:1
+    assert _QWEN_ASPECT_BUCKETS == SWEET_SPOT_UI_BUCKETS
+    for h, w in [(2400, 1080), (2160, 3840), (2600, 1000), (1754, 1240), (900, 1440)]:
+        assert _pick_qwen_bucket(h, w) == pick_bucket(h, w, SWEET_SPOT_UI_BUCKETS)
+
+    # 2. Shared helper writes PEFT adapter_config.json when absent and preserves existing files
+    fake_unwrapped = SimpleNamespace(
+        peft_config={
+            "default": SimpleNamespace(
+                r=128,
+                lora_alpha=24,
+                use_dora=True,
+                use_rslora=True,
+                target_modules={"to_q", "to_v"},
+            )
+        }
+    )
+    out_p = save_peft_adapter_config_if_missing(tmp_path, fake_unwrapped, adapter_name="default")
+    assert out_p is not None and out_p.is_file()
+    saved_cfg = json.loads(out_p.read_text(encoding="utf-8"))
+    assert (saved_cfg["r"], saved_cfg["lora_alpha"], saved_cfg["use_dora"], saved_cfg["use_rslora"]) == (128, 24, True, True)
+
+    # 3. Stage 3 auto-discovery prioritizes real Stage 2 output dirs before Stage 1
+    assert "./checkpoints/polish_qwen_image21_nft/final" in _DEFAULT_TEACHER_LORA_CANDIDATES
+    assert "./checkpoints/polish_qwen_image21_dpo/final" in _DEFAULT_TEACHER_LORA_CANDIDATES
+    assert _DEFAULT_TEACHER_LORA_CANDIDATES.index("./checkpoints/polish_qwen_image21_nft/final") < _DEFAULT_TEACHER_LORA_CANDIDATES.index("./checkpoints/qwen_image21_lora/final")
+
+
+def test_precompute_relocated_manifest_fallback_and_cfm_probe_shapes(tmp_path: Path) -> None:
+    from krivex_training.polish.precompute_qwen_shards import _load_receipt_and_db_annotations
+    from krivex_training.polish.train_cfm_distill import _build_cfm_img_shapes_and_mask
+
+    ds_dir = tmp_path / "relocated_pairs"
+    ds_dir.mkdir(parents=True)
+    # Receipt points to an unreachable mount path, while local dataset_dir/manifest.jsonl exists
+    (ds_dir / "dataset_receipt.json").write_text(
+        json.dumps({"manifest_path": "/unmounted/old/box/manifest.jsonl"}),
+        encoding="utf-8",
+    )
+    (ds_dir / "manifest.jsonl").write_text(
+        json.dumps(
+            {
+                "record_id": "rec-reloc-1",
+                "pii_detections": ["face_detected_at_10_10_50_50"],
+                "expected_texts": ["Pay Now"],
+                "expected_regions": [{"bbox": [0.1, 0.2, 0.3, 0.1], "coord_format": "xywh"}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ann = _load_receipt_and_db_annotations(ds_dir)
+    assert "rec-reloc-1" in ann
+    assert ann["rec-reloc-1"]["pii_detections"] == ["face_detected_at_10_10_50_50"]
+    assert ann["rec-reloc-1"]["expected_texts"] == ["Pay Now"]
+
+    # CFM shapes & mask helper matches Qwen-Image-2.1 2-image packed topology (lh=64, lw=64 -> 1024 slots)
+    cond_slots = 1024
+    ipm = torch.ones((2, cond_slots), dtype=torch.bool)
+    shapes, img_mask = _build_cfm_img_shapes_and_mask(64, 64, ipm)
+    assert shapes == [[(1, 64, 64), (1, 64, 64)], [(1, 64, 64), (1, 64, 64)]]
+    assert tuple(img_mask.shape) == (2, 2048)

@@ -598,16 +598,16 @@ class DatasetFetcher:
                             target_h = int(img.width * limit_ratio)
                             img = img.crop((0, 0, img.width, target_h))
 
-                        # Handle transparency cleanly
-                        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                            bg = Image.new("RGB", img.size, (255, 255, 255))
-                            alpha = img.convert("RGBA").split()[-1]
-                            bg.paste(img.convert("RGB"), mask=alpha)
-                            img = bg
-                        else:
-                            img = img.convert("RGB")
+                        # Handle transparency and 16-bit/float modes cleanly before saving
+                        from data_forge.utils.image_utils import atomic_replace_with_retry, to_normalized_rgb
 
-                        img.save(out_path, "PNG")
+                        img = to_normalized_rgb(img)
+                        tmp_out = out_path.with_name(f".{out_path.name}.tmp")
+                        try:
+                            img.save(tmp_out, "PNG")
+                            atomic_replace_with_retry(tmp_out, out_path)
+                        finally:
+                            tmp_out.unlink(missing_ok=True)
                         reused_w, reused_h = img.width, img.height
 
                     file_size = out_path.stat().st_size

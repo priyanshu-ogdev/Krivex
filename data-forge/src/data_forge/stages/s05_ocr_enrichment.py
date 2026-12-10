@@ -6,6 +6,7 @@ import asyncio
 from typing import Any, ClassVar
 
 from data_forge.config import PipelineConfig
+from data_forge.data.schema_validator import SchemaValidator
 from data_forge.inference.client import accepts_explicit_kwarg, get_global_image_cache
 from data_forge.inference.ocr import OCREngine
 from data_forge.logging_setup import get_logger
@@ -36,6 +37,28 @@ class OCREnrichmentStage(Stage):
         # By the time this phase runs, Stage 6 (Structure) has normally advanced records
         # to "structured" — or "recaptioned" if structure extraction was skipped/disabled.
         records = [r for r in records if r.status in ("structured", "recaptioned")]
+        if not records:
+            return result
+        if hasattr(manifest, "_conn") and manifest._conn is not None:
+            try:
+                already_redacted: set[str] = set()
+                id_list = [r.id for r in records]
+                for b_start in range(0, len(id_list), 900):
+                    batch = id_list[b_start : b_start + 900]
+                    q = (
+                        "SELECT record_id, "
+                        "MAX(CASE WHEN stage = 'pii_text_redact' THEN timestamp END) AS last_redact, "
+                        "MAX(CASE WHEN stage IN ('recaption', 'structure', 'ocr_enrichment', 'vlm_unified_phase4') THEN timestamp END) AS last_extract "
+                        f"FROM stage_history WHERE record_id IN ({','.join('?' for _ in batch)}) "
+                        "GROUP BY record_id "
+                        "HAVING last_redact IS NOT NULL AND (last_extract IS NULL OR last_redact >= last_extract)"
+                    )
+                    already_redacted.update(row[0] for row in manifest._conn.execute(q, batch).fetchall())
+                if already_redacted:
+                    records = [r for r in records if r.id not in already_redacted]
+                    log.info("ocr_skipped_already_pii_redacted", skipped=len(already_redacted), remaining=len(records))
+            except Exception as e:
+                log.warning("ocr_pii_history_check_failed", error=str(e))
         if not records:
             return result
         self.require_vlm_engine(config, engine)
@@ -140,6 +163,7 @@ class OCREnrichmentStage(Stage):
                     item = (rec.id, rec.status, None, f"OCR unexpected error: {exc}")
                 await done_queue.put(item)
 
+        validator = SchemaValidator(config.schemas_dir)
         FLUSH_SIZE = 128
         workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
         updates: list[dict[str, Any]] = []
@@ -157,12 +181,23 @@ class OCREnrichmentStage(Stage):
                     failed += 1
                 elif ocr_out is not None:
                     ocr_payload = ocr_out.model_dump() if hasattr(ocr_out, "model_dump") else ocr_out
-                    updates.append({
-                        "id": rec_id,
-                        "new_status": current_status,
-                        "ocr_output": ocr_payload,
-                    })
-                    processed += 1
+                    valid_ocr, ocr_errors = validator.validate_ocr(ocr_payload) if isinstance(ocr_payload, dict) else (False, ["Non-dict OCR payload"])
+                    if not valid_ocr:
+                        log.warning("ocr_schema_validation_failed", record_id=rec_id, errors=ocr_errors[:3])
+                        updates.append({
+                            "id": rec_id,
+                            "new_status": "excluded_failed",
+                            "reason": f"OCR schema invalid: {ocr_errors[:2]}",
+                            "exclusion_reason": "ocr_schema_invalid",
+                        })
+                        failed += 1
+                    else:
+                        updates.append({
+                            "id": rec_id,
+                            "new_status": current_status,
+                            "ocr_output": ocr_payload,
+                        })
+                        processed += 1
                 if len(updates) >= FLUSH_SIZE:
                     manifest.bulk_update_records(updates, stage="ocr_enrichment")
                     updates.clear()

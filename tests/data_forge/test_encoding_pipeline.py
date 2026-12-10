@@ -250,8 +250,8 @@ async def test_encoding_pipeline_dual_zimage_and_qwen_rgba_paired_latents(tmp_pa
     res = await EncodingStage().run(manifest, config, [rec.id], _DualEngine(z_vae, q_vae))
     assert res.records_processed == 1
 
-    # Qwen VAE receives 5D 4-channel RGBA at nearest 7-bucket 16:9 size (768, 1344) for both target & condition
-    assert q_vae.calls == [(1, 4, 1, 768, 1344), (1, 4, 1, 768, 1344)]
+    # Qwen VAE receives 5D 4-channel RGBA at nearest 12-bucket 16:9 sweet-spot size (768, 1376) for both target & condition
+    assert q_vae.calls == [(1, 4, 1, 768, 1376), (1, 4, 1, 768, 1376)]
     upd = next(u for u in manifest.updates if u.get("new_status") == "encoded")
     ep = upd["encoding_paths"]
     assert {"z_image_latent", "qwen_image_latent", "condition_image", "control_map"}.issubset(ep)
@@ -262,11 +262,11 @@ async def test_encoding_pipeline_dual_zimage_and_qwen_rgba_paired_latents(tmp_pa
         meta = sf.metadata()
         assert meta["z_dim"] == "64"
         assert meta["bucket_height"] == "768"
-        assert meta["bucket_width"] == "1344"
+        assert meta["bucket_width"] == "1376"
         t_lat = sf.get_tensor("target_latent")
         c_lat = sf.get_tensor("condition_latent")
-        assert tuple(t_lat.shape) == (1, 64, 1, 48, 84)
-        assert tuple(c_lat.shape) == (1, 64, 1, 48, 84)
+        assert tuple(t_lat.shape) == (1, 64, 1, 48, 86)
+        assert tuple(c_lat.shape) == (1, 64, 1, 48, 86)
         assert float(t_lat.mean()) == pytest.approx((2.5 - 0.5) / 2.0, rel=1e-4, abs=1e-4)
 
     # Re-running cleanly hits both Z-Image and Qwen caches with 0 extra forward calls
@@ -274,3 +274,64 @@ async def test_encoding_pipeline_dual_zimage_and_qwen_rgba_paired_latents(tmp_pa
     res2 = await EncodingStage().run(manifest, config, [rec.id], _DualEngine(z_vae, q_vae))
     assert res2.records_processed == 1
     assert len(q_vae.calls) == calls_before
+
+
+@pytest.mark.asyncio
+async def test_s08_encoding_preserves_rgba_alpha_and_skips_canny_when_zimage_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(StorageManager, "mid_flight_check", lambda self: {"safe": True})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    seen_corner_alphas = []
+
+    class _QwenOnlyVae:
+        def __init__(self):
+            self.config = SimpleNamespace(
+                z_dim=64,
+                scale_factor_spatial=16,
+                latents_mean=[0.0] * 64,
+                latents_std=[1.0] * 64,
+            )
+
+        def encode(self, batch):
+            seen_corner_alphas.append(float(batch[0, 3, 0, 0, 0].item()))
+            raw = torch.zeros((batch.shape[0], 64, 1, batch.shape[3] // 16, batch.shape[4] // 16), dtype=torch.float32)
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: raw))
+
+    class _QwenOnlyEngine:
+        def __init__(self, vae):
+            self.vae = vae
+
+        def get_encoder(self, name):
+            assert name == "qwen_image_vae"
+            return self.vae
+
+    config = PipelineConfig()
+    config.data_root = tmp_path
+    config.encoders = {
+        "qwen_image_vae": EncoderSpec(model_id="Qwen/Qwen-Image-2.1", revision="b" * 40, expected_channels=64, expected_downsample=16),
+    }
+    config.stages["s08_encoding"] = StageConfig(
+        enabled=True,
+        params={"vae_batch_size": 1, "encode_zimage_latents": False, "encode_qwen_latents": True},
+    )
+
+    img_path = tmp_path / "figma_rgba.png"
+    rgba_im = Image.new("RGBA", (1024, 1024), (240, 240, 240, 255))
+    rgba_im.putpixel((0, 0), (0, 0, 0, 0))
+    rgba_im.save(img_path)
+
+    rec = SimpleNamespace(
+        id="rec-rgba-0",
+        status="routed",
+        scrubbed_image_path=img_path.name,
+        domain="ui_first",
+        source_dataset="figma2code",
+        structure_output={"layout_type": "grid", "hierarchy_depth": 1, "elements": [{"type": "card", "bbox": [0.1, 0.1, 0.9, 0.9]}]},
+        ocr_output={"text_regions": [{"text": "Figma Card", "bbox": [0.2, 0.2, 0.6, 0.3]}]},
+    )
+    res = await EncodingStage().run(_Manifest([rec]), config, [rec.id], _QwenOnlyEngine(_QwenOnlyVae()))
+    assert res.records_processed == 1
+    assert not (tmp_path / "processed" / "control_tokens" / f"{rec.id}_edges.png").exists()
+    # Target (idx 0) preserves alpha=0 (-1.0) at (0, 0), while wireframe condition (idx 1) stays opaque (+1.0)
+    assert seen_corner_alphas[0] == pytest.approx(-1.0, abs=0.05)
+    assert seen_corner_alphas[1] == pytest.approx(1.0, abs=0.05)

@@ -21,6 +21,7 @@ from data_forge.manifest import Manifest
 from data_forge.orchestrator import register_stage
 from data_forge.stages.base import Stage, StageResult
 from data_forge.utils.hashing import perceptual_hash, sha256_file
+from data_forge.utils.path_safety import resolve_data_path
 
 log = get_logger("stages.s02")
 
@@ -283,11 +284,10 @@ def _cluster_dataset_groups(
         for i in range(n):
             comps.setdefault(_find(i), []).append(records[pos_list[i]].id)
 
-        fam_num = 0
         for members in comps.values():
             if len(members) > 1:
-                fam_num += 1
-                gid = f"{ds_name}_fam_{fam_num:05d}"
+                # Anchor on min(members) so multi-member IDs remain deterministic and collision-free across chunks
+                gid = f"{ds_name}_fam_{min(members)[:12]}"
             else:
                 gid = f"{ds_name}_sg_{members[0][:12]}"
             for rid in members:
@@ -377,8 +377,10 @@ class DedupStage(Stage):
                 err = None
                 need_phash = compute_phash and not phash
                 if (not sha or need_phash) and rec.image_path:
-                    p = Path(str(rec.image_path).replace("\\", "/"))
-                    img_path = p if p.is_absolute() else (config.data_root / p)
+                    try:
+                        img_path = resolve_data_path(config.data_root, rec.image_path)
+                    except (OSError, ValueError) as e:
+                        return rec, sha, phash, e
                     if img_path.is_file():
                         try:
                             if not sha:
@@ -507,8 +509,11 @@ class DedupStage(Stage):
             if not rec.image_path:
                 missing_ids.append(rec.id)
                 continue
-            p = Path(str(rec.image_path).replace("\\", "/"))
-            img_path = p if p.is_absolute() else (config.data_root / p)
+            try:
+                img_path = resolve_data_path(config.data_root, rec.image_path)
+            except (OSError, ValueError):
+                missing_ids.append(rec.id)
+                continue
             if not img_path.is_file():
                 missing_ids.append(rec.id)
                 continue
@@ -575,10 +580,26 @@ class DedupStage(Stage):
 
         candidate_records = [valid_records[i] for i in valid_indices]
         candidate_ids = [r.id for r in candidate_records]
+        def _resolve_aspect(rec: Any) -> float | None:
+            rw = getattr(rec, "image_width", None) or 0
+            rh = getattr(rec, "image_height", None) or 0
+            if rw > 0 and rh > 0:
+                return float(rw) / float(rh)
+            if getattr(rec, "image_path", None):
+                try:
+                    from PIL import Image
+
+                    ip = resolve_data_path(config.data_root, rec.image_path)
+                    with Image.open(ip) as im:
+                        iw, ih = im.size
+                    if iw > 0 and ih > 0:
+                        return float(iw) / float(ih)
+                except Exception:
+                    return None
+            return None
+
         candidate_aspects: list[float | None] = [
-            (float(r.image_width) / float(r.image_height))
-            if (getattr(r, "image_width", None) or 0) > 0 and (getattr(r, "image_height", None) or 0) > 0
-            else None
+            _resolve_aspect(r)
             for r in candidate_records
         ]
 

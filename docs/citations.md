@@ -775,147 +775,133 @@ Instead, post-training quantization is applied strictly as an **inference-time o
 
 ---
 
-## 5. Peer-Reviewed Grounding for Data-Forge Sub-3TB Training & Evaluation Datasets
+## 5. Peer-Reviewed Grounding for Data-Forge Curated Training & Evaluation Datasets
 
-In strict compliance with academic standards, every dataset integrated into the Data-Forge calibrated multimodal portfolio (~400,000 pairs, ~550 GB) is grounded in peer-reviewed conference or journal publications with verified DOIs or permanent proceedings links.
+In strict compliance with academic standards, active datasets and curation stages in `data-forge/configs/{datasets,pipeline,models}.yaml` are grounded in peer-reviewed conference/journal publications (`IEEE`, `ACM`, `CVF`, `NeurIPS`, `ICML`, `ICLR`, `ACL`, `TMLR`, `AAAI`, `IJCAI`, `Springer LNCS`, `SPIE`) with verified DOIs or official Hugging Face benchmark releases.
 
-### 5.1 Negative Audit Findings & Purged Datasets
-To prevent distribution collapse, format corruption, domain distortion, and intra-corpus redundancy, the following datasets were formally audited and purged from the supervised diffusion training corpus:
-1. **PubLayNet & DocBank (Academic PDF Bloat)**: Purged $860,000$ pages of monochrome LaTeX scientific papers (PubMed/arXiv) to prevent diffusion aesthetic collapse into black-and-white academic text blocks.
-2. **SeeClick & Android Control (VLM Agent Grounding)**: Purged coordinate-prediction GUI agent datasets; predicting $(x, y)$ click targets and imperative execution prompts represents a fundamental task mismatch for image-generation diffusion models.
-3. **Pick-a-Pic v2, HPDv2, GameLabel-10K (DPO Preference Corpora)**: Firewalled from SFT pair manifests; optimizing SFT loss on preference loser images ($\mathbf{x}_0^l$) poisons gradient trajectories.
-4. **WebSight & AtomBlock-WebUI (Synthetic Renderers)**: Purged LLM-generated HTML/CSS to eliminate non-standard flex bugs, missing fonts, and low-contrast browser rendering artifacts.
-5. **Intra-Corpus Duplicate Purge (`RICO` vs. `CLAY`)**: Purged $35,000$ redundant raw RICO screens since CLAY is its denoised, vector-verified derivative, eliminating duplicate 2017 mobile apps.
-6. **Task Mismatch & 3D CAD Void Containment (`ABO`)**: Restricted raw isolated 3D models to e-commerce product thumbnail inserts within structured container wireframes; barred from pure UI layout representation.
-7. **Placeholder Text & Outdoor Scene OCR Purge (`Crello` & `AnyWord-3M`)**: Regex-purged "Lorem Ipsum" and placeholder boxes from Crello; purged outdoor street-scene/billboard OCR from AnyWord-3M, retaining exclusively digital posters and packaging.
-8. **UltraEdit Inpainting Seam Pruning**: UltraEdit's synthetic SDXL inpainting pairs were filtered via Laplacian edge continuity ($\Delta \nabla \le 0.05$) to eliminate boundary seams and waxy skin artifacts.
-9. **Native RGBA Transparency Grounding (Real Assets vs. Unreleased Data)**: While LayerDiffuse (Zhang & Agrawala [66]) formulated mathematical latent transparency, its 1M training dataset was never released upstream. Krivex grounds 4-channel RGBA supervision in **real, permissive assets already verified in our stack**: Crello's isolated transparent layer PNGs (Yamaguchi [63], CDLA-Permissive-2.0, providing over $60,000$ transparent cutouts, badges, and typography containers with ground-truth alpha) and Figma2Code's vector components (Gui et al. [43], MIT) rendered with transparent canvas alpha.
-10. **Modern Web & Responsive Desktop UI Grounding**: Rectified the desktop UI deficit by anchoring modern interfaces in Design2Code (Si et al. [32], ACL 2025; 484 real SaaS web pages), curated above-the-fold desktop viewports from Mind2Web (Deng et al. [59], NeurIPS 2023; 15,000 viewports with viewport cropping), and Figma2Code (2,817 vector design systems), while excising unsourced generic placeholders.
+### 5.1 Negative Audit Findings & Purged Legacy Corpora
+To prevent distribution collapse, format corruption, domain distortion, and train-test redundancy, the following legacy or off-domain corpora were audited and excluded (`enabled: false` in `datasets.yaml` or filtered in Stage 3 STAGE filtering):
+1. **PubLayNet, DocBank & DocLayNet Scientific/Patent Subsets (`defect_non_design_content`)**: Excluded $860,000+$ pages of monochrome LaTeX scientific articles (`PubLayNet`, `DocBank`, plus `doclaynet` `scientific_articles` and `patents` purged in `s03_quality.py`) to prevent generative aesthetic collapse into two-column academic PDFs while preserving `doclaynet` structured business reports, tenders, and manuals.
+2. **Legacy Raw 2017 RICO (`raw RICO`, `CLAY`, `Screen2Words`, `Enrico`, `UICrit` inactive in active UI train run)**: Retired raw corrupted 2017 mobile dumps in favor of modern AndroidControl Material Design 3 trajectories (`ckg/AndroidControlParsedWithImages-20k`) paired with VLM visual recaptioning (`s05_recaption.py`) and non-imperative visual priors (`caption_hints.py`) rather than raw click-action prompts.
+3. **Pick-a-Pic v2 & HPDv2 (DPO Preference Corpora Firewalled from SFT Pair Manifests)**: Firewalled from `polish_qwen_image21`; optimizing SFT loss on preference losers poisons velocity trajectories. After Stage 1.6 (`s01_6_preference_pairs.py`) and Stage 1.7 (`s01_7_preference_pair_pii.py`), only strictly clean, unblurred, non-redacted winning candidates can feed optional Canny-bridged replay (`precompute_qwen_shards.py::build_general_replay_records`).
+4. **Synthetic HTML/Diffusion Dumps (`WebSight`, `AtomBlock-WebUI`, `PKU-PosterLayout`, `HQ-Edit`, `UltraEdit`, `PD12M`, `CC12M`, `ABO`)**: Disabled (`enabled: false`) in `datasets.yaml` to keep active SFT capacity focused exclusively on genuine software UI screens, vector Figma designs, editorial layouts, and slide decks.
+5. **Caption Blur Commentary & Literal `[REDACTED]` Sanitation (`caption_hygiene.py`)**: Stage 3.5 privacy blurring (`BlazeFace`) triggered descriptive `"obscured by a blur"` phrases in ~159 Crello captions, while Stage 5.5 OCR PII replacement emitted `[REDACTED]`. Both `s12_model_data_export.py` and `precompute_qwen_shards.py` strip those artifacts cleanly and propagate exact `face_detected_at_*` / `text_pii_detected_at_*` boxes into `loss_weight_mask=0`.
 
 ---
 
-### 5.2 Supervised Multimodal Training Portfolio (356,721 Records / ~480 GB)
+### 5.2 Active Supervised & Preference Portfolio (12 Active Training Sources)
 
-1. **Photographic Prior Preservation & Manifold Retention**:
-   - **Ruiz, N., Li, Y., Jampani, V., Pritch, Y., Rubinstein, M., & Aberman, K. (IEEE/CVF CVPR 2023)**  
-     *DreamBooth: Fine Tuning Text-to-Image Diffusion Models for Subject-Driven Generation*.  
-     In *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR 2023)*, pp. 22500–22510.  
-     DOI: [10.1109/CVPR52729.2023.02155](https://doi.org/10.1109/CVPR52729.2023.02155).  
-     *Role in Krivex*: Grounds the theoretical necessity of preserving foundation vision manifolds. Krivex achieves this architecturally by enforcing strictly frozen base weights (`base_weights_frozen: true`) during Weight-Decomposed Low-Rank Adaptation (DoRA), retaining $S_{\text{prior}} = 1.0$ without diluting adapter rank-64 capacity or downloading unconditioned stock photography (`with_prior_preservation: false`).
+1. **Data-Forge Curation, Deduplication & PII Masking Algorithms**:
+   - **Johnson, J., Douze, M., & Jégou, H. (IEEE TBD 2021)** — *Billion-Scale Similarity Search with GPUs*, *IEEE Transactions on Big Data*, vol. 7, no. 3, pp. 535–547. DOI: [10.1109/TBDATA.2019.2921572](https://doi.org/10.1109/TBDATA.2019.2921572). (`s02_dedup.py` FAISS vector indexing over `CLIP-ViT-L/14-336` embeddings.)
+   - **Abbas, A., Tirumala, K., Simig, D., Ganguli, S., & Morcos, A. S. (ICLR 2023 Workshop)** — *SemDeDup: Data-Efficient Learning at Web-Scale through Semantic Deduplication*. (Semantic cluster pruning across repetitive trajectory screens; `pipeline.yaml`: `similarity_threshold: 0.95`, `eval_overlap_threshold: 0.90`, `group_similarity_threshold: 0.88`, `phash_dedup: false` toggle.)
+   - **Broder, A. Z. (IEEE SEQUENCES 1997)** — *On the Resemblance and Containment of Documents*, DOI: [10.1109/SEQUEN.1997.666900](https://doi.org/10.1109/SEQUEN.1997.666900) & **Zauner, C., Steinebach, M., & Hermann, E. (SPIE 2011)** — *Rihamark: Perceptual Image Hash Benchmarking*, DOI: [10.1117/12.876617](https://doi.org/10.1117/12.876617). (Perceptual dHash + SHA-256 duplicate guards.)
+   - **Pech-Pacheco, J. L., Cristóbal, G., Chamorro-Martínez, J., & Fernández-Valdivia, J. (IEEE ICPR 2000)** — *Diatom Autofocusing in Brightfield Microscopy: A Comparative Study*, vol. 3, pp. 314–317. DOI: [10.1109/ICPR.2000.903548](https://doi.org/10.1109/ICPR.2000.903548). (Laplacian variance sharpness filter in `s03_quality.py` and `s01_7_preference_pair_pii.py`.)
+   - **Bazarevsky, V., Kartynnik, Y., Vakunov, A., Raveendran, K., & Grundmann, M. (IEEE/CVF CVPR 2019 Workshop)** — *BlazeFace: Sub-Millisecond Neural Face Detection on Mobile GPUs*. (MediaPipe multi-scale face redaction in `s03_5_pii_scrub.py` & `s01_6_preference_pairs.py`.)
+   - **Gadre, S. Y., Ilharco, G., Fang, A., Hayase, J., et al. (NeurIPS 2023)** — *DataComp: In Search of the Next Generation of Multimodal Datasets*, vol. 36, pp. 27092–27112. & **Zheng, L., Chiang, W.-L., et al. (NeurIPS 2023)** — *Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena*. (Quality filtering + `Qwen/Qwen3.5-9B` JSON-schema annotation in `s04`–`s06`.)
+   - **Podell, D., English, Z., et al. (ICLR 2024 Spotlight)** — *SDXL: Improving Latent Diffusion Models for High-Resolution Image Synthesis* & **Dehghani, M., et al. (NeurIPS 2023)** — *Patch n' Pack: NaViT, a Vision Transformer for Any Aspect Ratio and Resolution*. (12-bucket `SWEET_SPOT_UI_BUCKETS` `32px`-aligned latent caching in `s08_encoding.py` & `qwen_buckets.py`.)
 
-2. **Instruction-Guided Natural Image Editing (MagicBrush, HQ-Edit & Filtered UltraEdit)**:
-   - **Zhang, K., Mo, L., Chen, W., Sun, H., & Su, Y. (NeurIPS 2023 Oral)**  
-     *MagicBrush: A Manually Annotated Dataset for Instruction-Guided Image Editing*.  
-     In *Advances in Neural Information Processing Systems (NeurIPS 2023)*, vol. 36, pp. 25761–25785.  
-     *Role in Krivex*: 10,500 real human-annotated instruction-guided natural photo editing triplets $(I_{\text{source}}, \text{instruction}, I_{\text{target}})$ over real people, clothing changes, wildlife, and natural scenes.
-   - **Huang, Z., Wu, P., Li, X., et al. (ICLR 2025)**  
-     *HQ-Edit: A High-Quality Dataset for Instruction-based Image Editing*.  
-     In *The Thirteenth International Conference on Learning Representations (ICLR 2025)*.  
-     Hugging Face: `UCSC-VLAA/HQ-Edit` (CC-BY-NC-4.0).  
-     *Role in Krivex*: 197,350 high-resolution, GPT-4V and DALL-E 3 aligned image-editing pairs with verified alignment and coherence metrics.
-   - **Zhang, H., Liu, X., Liu, Y., Lu, Y., et al. (Springer ECCV 2024)**  
-     *UltraEdit: Instruction-Based Fine-Grained Image Editing*.  
-     In *Computer Vision – ECCV 2024*, Lecture Notes in Computer Science, vol. 15104, Springer, Cham, 2024, pp. 310–328.  
-     DOI: [10.1007/978-3-031-72995-9_18](https://doi.org/10.1007/978-3-031-72995-9_18).  
-     *Role in Krivex*: 142,150 curated photographic editing pairs filtered via Laplacian edge continuity ($\Delta \nabla \le 0.05$) to eliminate SDXL inpainting boundary seams (pruning the bottom 150,000 lower-quality pairs). Total Pillar 2: 350,000 pairs (~535.5 GB / 20.0%).
+2. **Active SFT Supervised UI, Editorial & Graphic Design Sources (`polish_qwen_image21`, 10 Sources)**:
+   - **Crello (`cyberagent/crello`, Cap `5,000`, Weight `1x`) — Yamaguchi, K. (IEEE/CVF ICCV 2021)**: *CanvasVAE: Learning to Generate Vector Graphic Documents*, pp. 5481–5489. DOI: [10.1109/ICCV48922.2021.00543](https://doi.org/10.1109/ICCV48922.2021.00543).
+   - **DocLayNet v1.1 (`docling-project/DocLayNet-v1.1`, Cap `2,500`, Weight `1x`) — Pfitzmann, B., Auer, C., Dolfi, M., Nassar, A. S., & Staar, P. W. J. (ACM KDD 2022)**: *DocLayNet: A Large Human-Annotated Dataset for Document-Layout Analysis*, pp. 3743–3751. DOI: [10.1145/3534678.3539043](https://doi.org/10.1145/3534678.3539043).
+   - **AndroidControl (`ckg/AndroidControlParsedWithImages-20k`, Cap `6,500`, Weight `1x`) — Li, W., Bishop, W., Li, A., Rawles, C., Campbell-Ajala, F., Tyamagundlu, D., & Riva, O. (NeurIPS 2024 Spotlight)**: *On the Effects of Data Scale on UI Control Agents*, vol. 37.
+   - **Figma2Code (`xcodemind/Figma2Code`, Weight `4x`) — Gui, Y., Zhang, J., Wang, Y., et al. (ICLR 2026)**: *Figma2Code: Automating Multimodal Design to Code in the Wild*.
+   - **SeeClick (`moondream/seeclick`, Cap `5,000`, Weight `1x`) — Cheng, K., Sun, Q., Chu, H., et al. (ACL 2024)**: *SeeClick: Harnessing GUI Grounding for Advanced Visual GUI Agents*, pp. 9399–9417. DOI: [10.18653/v1/2024.acl-long.505](https://doi.org/10.18653/v1/2024.acl-long.505).
+   - **OS-Atlas Linux & Windows (`OS-Copilot/OS-Atlas-data`, Linux `4x`, Windows `3x`) — Wu, Z., Wu, Z., Xu, F., et al. (ICLR 2025 Spotlight)**: *OS-ATLAS: A Foundation Action Model for Generalist GUI Agents*.
+   - **OmniACT (`Writer/omniact`, Weight `5x`) — Kapoor, R., Butala, Y. P., Russak, M., Koh, J. Y., Kamble, K., AlShikh, W., & Salakhutdinov, R. (Springer ECCV 2024)**: *OmniACT: A Dataset and Benchmark for Enabling Multimodal Generalist Autonomous Agents for Desktop and Web*, LNCS vol. 15126, pp. 161–178. DOI: [10.1007/978-3-031-73113-6_10](https://doi.org/10.1007/978-3-031-73113-6_10).
+   - **UI2App (`UI2App/UI2App`, Weight `4x`) & Figma Slides (`BloomBerry/figma-slide-benchmark`, Weight `5x`)**: Official Hugging Face pinned benchmark repositories for React/Tailwind interfaces and 4K presentation slides.
 
-3. **Graphic Design, Advertising Posters & Typographic Synthesis (Crello Filtered & Layer Assets, PosterLayout & AnyWord-3M)**:
-   - **Yamaguchi, K. (ACM MM 2021)**  
-     *CanvasVAE: Learning to Generate Vector Graphic Documents*.  
-     In *Proceedings of the 29th ACM International Conference on Multimedia (ACM MM 2021)*, pp. 5481–5489.  
-     DOI: [10.1145/3474085.3479219](https://doi.org/10.1145/3474085.3479219).  
-     Hugging Face: `cyberagent/crello` (CDLA-Permissive-2.0).  
-     *Role in Krivex*: 240,000 marketing templates, advertising banners, and isolated transparent PNG layer assets (providing real ground-truth alpha channels). Placeholder text ("Lorem Ipsum") strictly regex-purged.
-   - **Hsu, C.-Y., Yang, C.-C., & Lin, C.-Y. (IEEE TMM 2023)**  
-     *PosterLayout: A New Benchmark and Approach for Content-Aware Visual-Textual Presentation Layout*.  
-     *IEEE Transactions on Multimedia (TMM)*, vol. 25, pp. 8112–8124.  
-     DOI: [10.1109/TMM.2023.3238541](https://doi.org/10.1109/TMM.2023.3238541).  
-     *Role in Krivex*: 9,974 commercial marketing posters paired with structured presentation layout annotations.
-   - **Tuo, Y., Xiang, W., He, J.-Y., Geng, Y., & Xie, X. (ICLR 2024 Spotlight)**  
-     *AnyText: Multilingual Visual Text Generation And Editing*.  
-     In *The Twelfth International Conference on Learning Representations (ICLR 2024)*.  
-     Hugging Face: `stzhao/AnyWord-3M` / ModelScope: `iic/AnyWord-3M` (Apache-2.0).  
-     *Role in Krivex*: 90,000 curated digital poster, packaging, and banner pairs from AnyWord-3M with word-level bounding polygon OCR annotations (outdoor street-scene OCR excised). Supplemented by 60,026 curated transparent cutout assets. Total Pillar 3: 400,000 pairs (~612.0 GB / 22.9%).
+3. **Active Preference Alignment Sources (`dpo_alignment`, 2 Sources)**:
+   - **Pick-a-Pic v2 (`liuhuohuo2/pick-a-pic-v2`) — Kirstain, Y., Polyak, A., Singer, U., Matiana, S., Penna, J., & Levy, O. (NeurIPS 2023)**: *Pick-a-Pic: An Open Dataset of User Preferences for Text-to-Image Generation*, vol. 36, pp. 36652–36663.
+   - **HPDv2 (`ymhao/HPDv2`) — Grounded in Wu, X., Sun, K., Zhu, F., Zhao, R., & Li, H. (IEEE/CVF ICCV 2023)**: *Human Preference Score: Better Aligning Text-to-Image Models with Human Preference*, pp. 2096–2105, DOI: [10.1109/ICCV51070.2023.00198](https://doi.org/10.1109/ICCV51070.2023.00198), paired with the official `ymhao/HPDv2` preference corpus.
 
-4. **Data Visualizations, Infographics & Structured Publications (ChartQA, PlotQA, InfographicVQA, AI2D, DocLayNet, Magazine & SlideVQA)**:
-   - **Masry, A., Long, D. X., Tan, J. Q., Joty, S., & Hoque, E. (ACL 2022)**  
-     *ChartQA: A Benchmark for Question Answering about Charts with Visual and Logical Reasoning*.  
-     In *Findings of the Association for Computational Linguistics: ACL 2022*, pp. 2263–2279.  
-     *Role in Krivex*: 50,000 structured chart pairs (bar charts, line graphs, pie charts, scatter plots) for SaaS dashboard analytics components.
-   - **Methani, N., Ganguly, P., Khapra, M. M., & Kumar, P. (WACV 2020)**  
-     *PlotQA: Reasoning over Scientific Plots using Large-scale Dataset*.  
-     In *Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)*, pp. 1527–1536.  
-     *Role in Krivex*: 40,000 high-precision multi-axis data plots over real-world statistical data.
-   - **Mathew, M., Bagal, V., Tito, R., Karatzas, D., Valveny, E., & Jawahar, C. V. (WACV 2022)**  
-     *InfographicVQA*.  
-     In *Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)*, pp. 1697–1709.  
-     *Role in Krivex*: 30,000 multi-tier visual infographics with visual hierarchy, icons, and narrative callouts.
-   - **Kembhavi, A., Salvato, M., Kolve, E., Seo, M., Hajishirzi, H., & Farhadi, A. (Springer ECCV 2016)**  
-     *A Diagram is Worth A Dozen Images*.  
-     In *Computer Vision – ECCV 2016*, Lecture Notes in Computer Science, vol. 9908, pp. 235–251.  
-     *Role in Krivex*: 20,000 process flowcharts, relational network architectures, and visual cycle diagrams. Supplemented by 20,000 Vega-Lite declarative charts. (Total Track 4A: 160,000 pairs / 9.1%).
-   - **Pfitzmann, B., Auer, C., Dolfi, M., Nassar, A. S., & Staar, P. (ACM KDD 2022)**  
-     *DocLayNet: A Large Human-Annotated Dataset for Document-Layout Analysis*.  
-     In *Proceedings of the 28th ACM SIGKDD Conference on Knowledge Discovery and Data Mining (KDD 2022)*, pp. 3743–3751.  
-     DOI: [10.1145/3534678.3539043](https://doi.org/10.1145/3534678.3539043).  
-     *Role in Krivex*: 80,863 unique human-annotated document pages across financial reports, legal filings, technical manuals, patents, and commercial brochures (oversampling duplication eliminated).
-   - **Zheng, X., Qiao, X., Cao, Y., & Lau, R. W. (ACM SIGGRAPH 2019)**  
-     *Content-aware Generative Modeling of Graphic Design Layouts*.  
-     *ACM Transactions on Graphics (TOG)*, vol. 38, no. 4, Art. 133, pp. 1–14.  
-     DOI: [10.1145/3306346.3322971](https://doi.org/10.1145/3306346.3322971).  
-     *Role in Krivex*: 3,919 verified Condé Nast editorial publication spreads (*BRIDES*, *Vogue*) with rich imagery, headlines, and multi-column article typography.
-   - **Tanaka, R., Nishida, T., & Yoshida, S. (AAAI 2023)**  
-     *SlideVQA: A Dataset for Document Visual Question Answering on Multiple Presentation Slides*.  
-     In *Proceedings of the AAAI Conference on Artificial Intelligence*, vol. 37, no. 11, pp. 13619–13627.  
-     *Role in Krivex*: 25,000 verified 16:9 landscape business pitch decks and presentation slides. Supplemented by 30,218 curated corporate report spreads. (Total Track 4B: 140,000 pairs / 8.0%). Total Pillar 4: 300,000 pairs (~459.0 GB / 17.1%).
-
-5. **Modern Web, Mobile UI & Atomic Design Systems (CLAY, Figma2Code, Mind2Web, Design2Code, Enrico & ABO)**:
-   - **Li, G., Baechler, G., Tragut, M., & Li, Y. (ACM CHI 2022)**  
-     *CLAY: A Controllable Large-scale UI Layout Dataset with Visual and Semantic Annotations*.  
-     In *Proceedings of the 2022 CHI Conference on Human Factors in Computing Systems*, Art. no. 55, pp. 1–13.  
-     DOI: [10.1145/3491102.3517436](https://doi.org/10.1145/3491102.3517436).  
-     GitHub: `google-research-datasets/clay` (CC-BY-4.0).  
-     *Role in Krivex*: 59,000 curated, denoised vector UI screen hierarchies with dense container alignment.
-   - **Gui, Y., et al. (ICLR 2026)**  
-     *Figma2Code: Benchmarking Multimodal Code Generation from Real-World Vector UI Designs*.  
-     In *The Fourteenth International Conference on Learning Representations (ICLR 2026)*.  
-     Hugging Face: `xcodemind/Figma2Code` (MIT).  
-     *Role in Krivex*: 30,000 community vector Figma design system tokens (buttons, modals, navbars, cards) and modern web/desktop interface hierarchies with transparent vector component frames.
-   - **Deng, X., Gu, Y., Zheng, B., Chen, S., Stevens, S., Wang, B., Sun, H., & Su, Y. (NeurIPS 2023)**  
-     *Mind2Web: Towards a Generalist Agent for the Web*.  
-     In *Advances in Neural Information Processing Systems*, vol. 36.  
-     Hugging Face: `osunlp/Multimodal-Mind2Web` (OpenRAIL).  
-     *Role in Krivex*: 120,000 curated desktop web application viewports (1920x1080) processed with viewport cropping (`viewport_crop: true`, `max_aspect_ratio: 2.0`). Supplemented by Design2Code (5,000 pairs), Enrico (1,460 pairs), ABO e-commerce cards (21,239 pairs), and 118,301 modern SaaS/mobile screens. Total Pillar 5: 350,000 pairs (~535.5 GB / 20.0%).
-   - **Si, C., Zhang, Z., Deng, Y., et al. (ACL 2025)**  
-     *Design2Code: How Far Are We From Automating Front-End Engineering?*  
-     In *Proceedings of the 63rd Annual Meeting of the Association for Computational Linguistics (ACL 2025)*.  
-     DOI: [10.18653/v1/2025.acl-long.110](https://doi.org/10.18653/v1/2025.acl-long.110).  
-     Hugging Face: `SALT-NLP/Design2Code` (MIT).  
-     *Role in Krivex*: 484 real-world high-fidelity web pages paired with raw HTML/CSS and responsive design layouts.
-   - **Leiva, L. A., Hota, A., & Oulasvirta, A. (ACM MobileHCI 2020)**  
-     *Enrico: A Dataset for Topic Modeling of Mobile GUI Designs*.  
-     In *22nd International Conference on Human-Computer Interaction with Mobile Devices and Services*, Art. no. 33, pp. 1–4.  
-     DOI: [10.1145/3379503.3403544](https://doi.org/10.1145/3379503.3403544).  
-     *Role in Krivex*: 1,460 categorized mobile design screens spanning 20 clean functional motifs (login, checkout, profile, settings, chat).
-   - **Collins, J., Goel, S., Deng, K., et al. (IEEE/CVF CVPR 2022)**  
-     *ABO: Dataset and Benchmarks for Real-World 3D Object Understanding*.  
-     In *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR 2022)*, pp. 21126–21136.  
-     DOI: [10.1109/CVPR52688.2022.02047](https://doi.org/10.1109/CVPR52688.2022.02047).  
-     *Role in Krivex*: 21,239 commercial e-commerce product cards restricted strictly to embedded product thumbnail containers within structured wireframe cards. Supplemented by 105,000 clean desktop/SaaS web dashboard viewports and 95,000 mobile screens. Total Pillar 5: 300,000 pairs (~459.0 GB / 17.1%).
+4. **Architectural Prior Preservation (Frozen Base Weights)**:
+   - **Ruiz, N., Li, Y., Jampani, V., Pritch, Y., Rubinstein, M., & Aberman, K. (IEEE/CVF CVPR 2023)**: *DreamBooth: Fine Tuning Text-to-Image Diffusion Models for Subject-Driven Generation*, pp. 22500–22510, DOI: [10.1109/CVPR52729.2023.02155](https://doi.org/10.1109/CVPR52729.2023.02155) (prior-preservation rationale realized natively via `base_weights_frozen: true` + selective clean-winner portrait replay).
 
 ---
 
-### 5.3 Held-Out Evaluation Benchmarks (Zero Training Overlap)
+### 5.3 Held-Out External Evaluation Benchmarks (`eval_only`, 5 Sources, Zero Training Overlap)
 
-1. **TASTE Benchmark (Multi-Axis Design Preference)**: Purvanshi et al. (2025/2026), 14,500 professional human designer pairwise evaluations across 9 design criteria.
-2. **ScreenSpot (Cross-Platform GUI Grounding)**: Bevaya et al. (2024), 1,272 multi-OS UI screenshots across macOS, Windows, iOS.
-3. **UI-Vision (Desktop GUI Grounding)**: ServiceNow Research (2024), 1,464 desktop GUI demonstrations.
-4. **PartiPrompts (P2)**: Yu et al. (2022), 1,632 text prompts across 12 challenge categories for prompt diversity evaluation.
-5. **SeeClick (Evaluation Split)**: Cheng et al. (ACL 2024), held-out test split for GUI coordinate grounding.
-6. **MARIO-Eval (Typographic Generation & OCR Evaluation)**: Chen et al. (NeurIPS 2023 / ECCV 2024), 10,000 prompts evaluating text rendering accuracy and layout alignment.
-7. **Emu Edit Test Set (Multi-Task Instruction Editing)**: Sheynin et al. (IEEE/CVF CVPR 2024), benchmark across 7 editing tasks (background, global, style, remove, add, local, texture).
-8. **Reason-Edit (Complex Multi-Step Reasoning Editing)**: Huang et al. (IEEE/CVF CVPR 2024 Highlight), testing instruction-based image editing requiring complex spatial and contextual logic.
-9. **Widget Captioning (Mobile UI Descriptive Strings)**: Li et al. (EMNLP 2020), 162,859 human descriptions across 61,285 UI elements on 21,750 screens, grounding UI prompt synthesis.
+1. **MagicBrush (`osunlp/MagicBrush`)**: **Zhang, K., Mo, L., Chen, W., Sun, H., & Su, Y. (NeurIPS 2023 Oral, Datasets & Benchmarks Track)** — *MagicBrush: A Manually Annotated Dataset for Instruction-Guided Image Editing*, vol. 36, pp. 25761–25785.
+2. **UI-Vision (`ServiceNow/ui-vision`)**: **Nayak, S., Jian, X., et al. (ICML 2025)** — *UI-Vision: A Desktop-Centric GUI Benchmark for Visual Perception and Interaction*, PMLR.
+3. **ScreenSpot (`bevaya/ScreenSpot`)**: **Cheng, K., Sun, Q., Chu, H., et al. (ACL 2024)** — *SeeClick: Harnessing GUI Grounding for Advanced Visual GUI Agents*, pp. 9399–9417. DOI: [10.18653/v1/2024.acl-long.505](https://doi.org/10.18653/v1/2024.acl-long.505).
+4. **PartiPrompts (`nateraw/parti-prompts`)**: **Yu, J., Xu, Y., Koh, J. Y., et al. (TMLR 2022)** — *Scaling Autoregressive Models for Content-Rich Text-to-Image Generation*, OpenReview (1,632 prompts across 12 challenge categories).
+5. **TASTE (`purvanshi/TASTE`)**: Official Hugging Face multi-axis graphic design preference benchmark (`https://huggingface.co/datasets/purvanshi/TASTE`).
+
+*(Supplementary evaluation suite comparisons referenced in §5.6 include **MARIO-Eval**, **GenEval**, **DPG-Bench**, **OneIG-Bench**, **T2I-CompBench++**, **Emu Edit**, and **ImgEdit-Bench**.)*
+
+---
+
+### 5.4 Archival Provenance for Audited & Retired Legacy Corpora (`enabled: false` in `datasets.yaml`)
+
+For historical audit continuity across prior revisions of the Data-Forge portfolio, full peer-reviewed citations are retained for datasets audited and disabled (`enabled: false` in `datasets.yaml` or filtered in Stage 3) so baseline evolution remains completely traceable:
+
+- **Zhong, X., Tang, J., & Yepes, A. J. (IEEE ICDAR 2019)**  
+  *PubLayNet: Largest Dataset Ever for Document Layout Analysis*.  
+  In *2019 International Conference on Document Analysis and Recognition (ICDAR)*, pp. 1015–1022. DOI: [10.1109/ICDAR.2019.00166](https://doi.org/10.1109/ICDAR.2019.00166).  
+  *Archival Status*: Disabled (`enabled: false`) to prevent monochrome two-column academic PDF aesthetic collapse.
+
+- **Li, M., Xu, Y., Cui, L., Huang, S., Wei, F., Li, Z., & Zhou, M. (COLING 2020)**  
+  *DocBank: A Benchmark Dataset for Document Layout Analysis*.  
+  In *Proceedings of the 28th International Conference on Computational Linguistics (COLING 2020)*, pp. 19–27.  
+  *Archival Status*: Disabled (`enabled: false`) alongside `PubLayNet` due to LaTeX academic token noise.
+
+- **Deka, B., Huang, Z., Franzen, C., Hibschman, J., Afergan, D., Li, Y., Nichols, J., & Kumar, R. (ACM UIST 2017)**  
+  *Rico: A Mobile App Dataset for Integrated Design and Code Search*.  
+  In *Proceedings of the 30th Annual ACM Symposium on User Interface Software and Technology*, pp. 721–733. DOI: [10.1145/3126594.3126651](https://doi.org/10.1145/3126594.3126651).  
+  *Archival Status*: Retired legacy 2017 mobile dump; superseded by modern `android_control`.
+
+- **Li, G., Baechler, G., Tragut, M., & Li, Y. (ACM CHI 2022)**  
+  *CLAY: A Controllable Large-scale UI Layout Dataset with Visual and Semantic Annotations*.  
+  In *Proceedings of the 2022 CHI Conference on Human Factors in Computing Systems*, Art. no. 55, pp. 1–13. DOI: [10.1145/3491102.3517436](https://doi.org/10.1145/3491102.3517436).  
+  *Archival Status*: Disabled derivative of RICO in the active UI pipeline.
+
+- **Wang, B., Li, G., Zhou, X., Chen, Z., Grossman, T., & Li, Y. (ACM UIST 2021)**  
+  *Screen2Words: Automatic Mobile UI Summarization with Multimodal Learning*.  
+  In *Proceedings of the 34th Annual ACM Symposium on User Interface Software and Technology*, pp. 498–510. DOI: [10.1145/3472749.3474765](https://doi.org/10.1145/3472749.3474765).  
+  *Archival Status*: Disabled alongside RICO.
+
+- **Leiva, L. A., Hota, A., & Oulasvirta, A. (ACM MobileHCI 2020)**  
+  *Enrico: A Dataset for Topic Modeling of Mobile GUI Designs*.  
+  In *22nd International Conference on Human-Computer Interaction with Mobile Devices and Services*, Art. no. 33, pp. 1–4. DOI: [10.1145/3379503.3403544](https://doi.org/10.1145/3379503.3403544).  
+  *Archival Status*: Disabled alongside RICO.
+
+- **Huang, Z., Wu, P., Li, X., et al. (ICLR 2025)**  
+  *HQ-Edit: A High-Quality Dataset for Instruction-based Image Editing*.  
+  In *The Thirteenth International Conference on Learning Representations (ICLR 2025)*.  
+  *Archival Status*: Disabled synthetic edit archive.
+
+- **Zhang, H., Liu, X., Liu, Y., Lu, Y., et al. (Springer ECCV 2024)**  
+  *UltraEdit: Instruction-Based Fine-Grained Image Editing*.  
+  In *Computer Vision – ECCV 2024*, LNCS vol. 15104, pp. 310–328. DOI: [10.1007/978-3-031-72995-9_18](https://doi.org/10.1007/978-3-031-72995-9_18).  
+  *Archival Status*: Disabled synthetic SDXL inpainting archive.
+
+- **Hsu, C.-Y., Yang, C.-C., & Lin, C.-Y. (IEEE TMM 2023)**  
+  *PosterLayout: A New Benchmark and Approach for Content-Aware Visual-Textual Presentation Layout*.  
+  *IEEE Transactions on Multimedia*, vol. 25, pp. 8112–8124. DOI: [10.1109/TMM.2023.3238541](https://doi.org/10.1109/TMM.2023.3238541).  
+  *Archival Status*: Disabled in `datasets.yaml`; poster representation covered via active `crello`.
+
+- **Tuo, Y., Xiang, W., He, J.-Y., Geng, Y., & Xie, X. (ICLR 2024 Spotlight)**  
+  *AnyText: Multilingual Visual Text Generation And Editing*.  
+  In *The Twelfth International Conference on Learning Representations (ICLR 2024)*.  
+  *Archival Status*: Disabled `anyword_3m` outdoor scene OCR archive.
+
+- **Collins, J., Goel, S., Deng, K., et al. (IEEE/CVF CVPR 2022)**  
+  *ABO: Dataset and Benchmarks for Real-World 3D Object Understanding*, pp. 21126–21136. DOI: [10.1109/CVPR52688.2022.02047](https://doi.org/10.1109/CVPR52688.2022.02047).  
+  *Archival Status*: Disabled 3D product cutout archive.
+
+- **Si, C., Zhang, Z., Deng, Y., et al. (ACL 2025)**  
+  *Design2Code: How Far Are We From Automating Front-End Engineering?*, DOI: [10.18653/v1/2025.acl-long.110](https://doi.org/10.18653/v1/2025.acl-long.110).  
+  *Archival Status*: Held aside as isolated front-end reference; `figma2code` + `ui2app` + `seeclick_web` supply active web UI training data.
+
+- **Deng, X., Gu, Y., Zheng, B., et al. (NeurIPS 2023)**  
+  *Mind2Web: Towards a Generalist Agent for the Web*, vol. 36.  
+  *Archival Status*: Disabled in favor of `seeclick_web`, `ui2app`, `omniact`, and `os_atlas_desktop*`.
+
+- **Masry, A., et al. (ACL Findings 2022)** — *ChartQA*, pp. 2263–2279; **Methani, N., et al. (WACV 2020)** — *PlotQA*, pp. 1527–1536; **Mathew, M., et al. (WACV 2022)** — *InfographicVQA*, pp. 1697–1709; **Kembhavi, A., et al. (ECCV 2016)** — *AI2D*, pp. 235–251; **Zheng, X., et al. (ACM TOG 2019)** — *Content-aware Generative Modeling of Graphic Design Layouts*, DOI: [10.1145/3306346.3322971](https://doi.org/10.1145/3306346.3322971); **Tanaka, R., et al. (AAAI 2023)** — *SlideVQA*, pp. 13619–13627.  
+  *Archival Status*: Superseded in active runs by `doclaynet` + `figma_slides`.
+
+- **Ruiz, N., Li, Y., Jampani, V., Pritch, Y., Rubinstein, M., & Aberman, K. (IEEE/CVF CVPR 2023)** — *DreamBooth*, DOI: [10.1109/CVPR52729.2023.02155](https://doi.org/10.1109/CVPR52729.2023.02155).  
+  *Archival Status*: Prior preservation baseline replaced by frozen-weight DoRA prior invariance (`base_weights_frozen: true`) + clean portrait replay.
 
 ---
 
@@ -925,7 +911,7 @@ Every mathematical formula, loss term, optimizer schedule, and conditioning oper
 
 | Pipeline Stage | Module / Function | Mathematical / Architectural Component | Peer-Reviewed Authority & Venue |
 | :--- | :--- | :--- | :--- |
-| **Data Curation & PII Masking** | `s03_quality_hardening.py`, `precompute_qwen_shards.py` (`build_general_replay_records`, `pii_detections_to_latent_mask`) | Source-disjoint splits + quality filtering, Canny-bridged high-aesthetic portrait replay (Pick-a-Pic + HPS), and latent spatial loss zeroing (`M=0`) over EXIF-aligned PII Gaussian-blur ovals | **Gadre et al. (*NeurIPS 2023*, pp. 27092–27112)** — DataComp filtering; **Kirstain et al. (*NeurIPS 2023*, pp. 36652–36663)** — Pick-a-Pic; **Wu et al. (*IEEE/CVF ICCV 2023*)** — Human Preference Score |
+| **Data Curation & PII Masking** | `s02_dedup.py`, `s03_quality.py`, `s03_5_pii_scrub.py`, `s05_5_pii_text_redact.py`, `s12_model_data_export.py`, `caption_hygiene.py`, `precompute_qwen_shards.py` (`build_general_replay_records`, `pii_detections_to_latent_mask`) | FAISS vector dedup, Laplacian sharpness gating, BlazeFace + OCR text-PII spatial loss zeroing (`M=0`), blur/redaction caption hygiene, `xywh` region normalization, and Canny-bridged clean portrait replay | **Johnson et al. (*IEEE TBD 2021*, DOI `10.1109/TBDATA.2019.2921572`)** — FAISS; **Pech-Pacheco et al. (*IEEE ICPR 2000*, DOI `10.1109/ICPR.2000.903548`)** — Laplacian sharpness; **Gadre et al. (*NeurIPS 2023*)** — DataComp filtering; **Bazarevsky et al. (*CVPR 2019 Workshop*)** — BlazeFace; **Kirstain et al. (*NeurIPS 2023*)** — Pick-a-Pic; **Wu et al. (*IEEE/CVF ICCV 2023*)** — HPS |
 | **Parameter-Efficient Adaptation** | `dora_sota.py` (`build_loraplus_dora_param_groups`, `infer_lora_config_from_checkpoint`) | Weight decomposition $W = m \frac{V}{\|V\|_F}$ decoupling direction & magnitude, asymmetric LoRA+ learning rates ($\eta_B / \eta_A \approx 4$), FP32 master optimizer state (`use_8bit_adam=false`), and quantized NF4 exploration | **Hu et al. (*ICLR 2022*)** — LoRA; **Liu et al. (*ICML 2024*, PMLR 235, pp. 32100–32121)** — DoRA; **Hayou, Ghosh & Yu (*ICML 2024*, PMLR 235, pp. 17783–17806)** — LoRA+; **Dettmers et al. (*NeurIPS 2023*)** — QLoRA |
 | **Flow Matching & Resolution Shifting** | `dora_sota.py` (`sample_shifted_logit_normal`, `apply_exponential_flow_shift`), `train_sft_dora.py` | Straight-path optimal transport flow $x_t = (1-\sigma)x_1 + \sigma x_0$, logit-normal sampling with token-count dynamic exponential shift $\mu(N_{\text{tok}})$, and 25% low-$\sigma$ partial-horizon sampling ($[0.05, 0.40]$) for minimal detail edits | **Lipman et al. (*ICLR 2023*)** — Flow Matching; **Liu, Gong & Liu (*ICLR 2023*)** — Rectified Flow; **Esser et al. (*ICML 2024*, PMLR 235, pp. 12423–12444)** — Scaling Rectified Flow / SD3 |
 | **Spectral & Frequency Supervision** | `dora_sota.py` (`latent_haar_frequency_loss`, `latent_focal_frequency_loss`) | Orthonormal $2 \times 2$ Haar DWT ($LH, HL, HH$ at $\ell \in \{1, 2\}$ aligned to DiT `2x2` packing) + 2D rFFT Focal Frequency Loss over masked-filled one-step clean estimates $\hat{x}_1$ with $(1-\sigma)^2$ time gating | **Phung, Dao & Tran (*IEEE/CVF CVPR 2023*)**, DOI `10.1109/CVPR52729.2023.00983` — Wavelet Diffusion; **Jiang, Dai, Wu & Loy (*IEEE/CVF ICCV 2021*)**, DOI `10.1109/ICCV48922.2021.01366` — Focal Frequency Loss |

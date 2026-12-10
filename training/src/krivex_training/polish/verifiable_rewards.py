@@ -43,6 +43,23 @@ def _box_iou(a: list[float], b: list[float]) -> float:
     return float(inter / union) if union > 0.0 else 0.0
 
 
+def _region_to_xywh(reg: Any) -> list[float] | None:
+    """Extract normalized `[x, y, w, h]` box from `expected_regions` entry."""
+    if not isinstance(reg, dict):
+        return None
+    bbox = reg.get("bbox")
+    if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+        vals = [float(v) for v in bbox[:4]]
+        fmt = str(reg.get("coord_format") or "xywh").strip().lower()
+        if fmt == "xyxy":
+            x1, y1, x2, y2 = vals
+            return [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)]
+        return vals
+    if all(k in reg for k in ("x", "y", "w", "h")):
+        return [float(reg["x"]), float(reg["y"]), float(reg["w"]), float(reg["h"])]
+    return None
+
+
 def build_default_ocr_callable() -> Callable[[np.ndarray], list[tuple[str, float]]] | None:
     """Initialize RapidOCR (`rapidocr_onnxruntime`) cleanly when available."""
     try:
@@ -144,10 +161,9 @@ def score_layout_and_wireframe_adherence(
         else:
             ious: list[float] = []
             for reg in expected_regions:
-                bbox = reg.get("bbox") if isinstance(reg, dict) else None
-                if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+                exp = _region_to_xywh(reg)
+                if exp is None:
                     continue
-                exp = [float(v) for v in bbox[:4]]
                 ious.append(max((_box_iou(exp, d) for d in detected), default=0.0))
             iou_score = sum(ious) / len(ious) if ious else 1.0
 

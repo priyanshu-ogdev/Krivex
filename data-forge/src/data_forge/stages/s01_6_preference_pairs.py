@@ -282,7 +282,22 @@ class PreferencePairsStage(Stage):
                         )
                         os.replace(temp_path, img_b_path)
                         hash_b = hashlib.sha256(img_b.tobytes()).hexdigest()
-                    faces_blurred = len(det_a) + len(det_b)
+                    det_a_list = [str(d) for d in (det_a or [])]
+                    det_b_list = [str(d) for d in (det_b or [])]
+                    faces_blurred = len(det_a_list) + len(det_b_list)
+                    meta["face_detections_a"] = det_a_list
+                    meta["face_detections_b"] = det_b_list
+                    meta["faces_blurred_a"] = len(det_a_list)
+                    meta["faces_blurred_b"] = len(det_b_list)
+                    pref_side = meta.get("preferred")
+                    chosen_dets = (
+                        det_a_list
+                        if pref_side == "a"
+                        else (det_b_list if pref_side == "b" else det_a_list + det_b_list)
+                    )
+                    if chosen_dets:
+                        existing_pii = [str(x) for x in (meta.get("pii_detections") or []) if str(x)]
+                        meta["pii_detections"] = sorted(set(existing_pii + chosen_dets))
 
                 # Pre-populate the shared in-memory JPEG cache from the already-decoded RGB PIL
                 # buffers so Tier-1 safety and Stage 1.7 OCR avoid re-opening 9p files / sending huge PNGs.

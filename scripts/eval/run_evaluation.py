@@ -54,6 +54,8 @@ class EvalConfig(NamedTuple):
     generate: bool = False
     baseline_checkpoint: Path | None = None
     baseline_json: Path | None = None
+    benchmark: str | None = None
+    benchmark_dir: Path | None = None
 
 
 def compute_bootstrap_ci(
@@ -133,7 +135,7 @@ def load_heldout_manifest_records(
             if not cond_p.is_file() or not tgt_p.is_file():
                 continue
 
-            rec_id = str(rec.get("pair_id") or rec.get("id") or cond_p.stem)
+            rec_id = str(rec.get("record_id") or rec.get("pair_id") or rec.get("id") or cond_p.stem)
             regs: list[dict[str, Any]] = list(rec.get("expected_regions") or [])
             txts: list[str] = [str(t) for t in (rec.get("expected_texts") or []) if str(t).strip()]
             locks: list[dict[str, Any]] = list(rec.get("locked_regions") or [])
@@ -142,12 +144,25 @@ def load_heldout_manifest_records(
             if (not regs or not txts) and ct_file.is_file():
                 try:
                     ct_data = json.loads(ct_file.read_text(encoding="utf-8"))
-                    for elem in ct_data.get("elements", ct_data.get("nodes", [])):
+                    elems = ct_data.get("elements", ct_data.get("nodes"))
+                    from_s08_layout = False
+                    if not isinstance(elems, list) and isinstance(ct_data.get("layout"), dict):
+                        elems = ct_data["layout"].get("elements", [])
+                        from_s08_layout = True
+                    for elem in elems or []:
                         if not isinstance(elem, dict):
                             continue
                         bbox = elem.get("bbox")
                         if bbox and len(bbox) >= 4:
-                            regs.append({"bbox": [float(v) for v in bbox[:4]]})
+                            vals = [float(v) for v in bbox[:4]]
+                            if from_s08_layout:
+                                x1, x2 = sorted((max(0.0, min(1.0, vals[0])), max(0.0, min(1.0, vals[2]))))
+                                y1, y2 = sorted((max(0.0, min(1.0, vals[1])), max(0.0, min(1.0, vals[3]))))
+                                bw, bh = round(x2 - x1, 4), round(y2 - y1, 4)
+                                if bw > 0.0 and bh > 0.0:
+                                    regs.append({"bbox": [round(x1, 4), round(y1, 4), bw, bh], "coord_format": "xywh"})
+                            else:
+                                regs.append({"bbox": vals})
                         label = elem.get("text") or elem.get("label") or elem.get("content")
                         if label and str(label).strip():
                             txts.append(str(label).strip())
@@ -162,6 +177,142 @@ def load_heldout_manifest_records(
             locked_regions.append(locks)
             if len(prompts) >= limit:
                 break
+
+    return {
+        "prompts": prompts,
+        "wireframes": wireframes,
+        "targets": targets,
+        "expected_regions": expected_regions,
+        "expected_texts": expected_texts,
+        "locked_regions": locked_regions,
+    }
+
+
+def _materialize_parquet_image(cell: Any, out_path: Path) -> Path | None:
+    """Persist bytes from a HuggingFace Parquet image dict `{bytes, path}` cleanly to disk."""
+    if isinstance(cell, dict):
+        raw = cell.get("bytes")
+        if isinstance(raw, (bytes, bytearray)) and raw:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if not out_path.is_file():
+                out_path.write_bytes(bytes(raw))
+            return out_path
+    elif isinstance(cell, (bytes, bytearray)) and cell:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if not out_path.is_file():
+            out_path.write_bytes(bytes(cell))
+        return out_path
+    return None
+
+
+def load_external_benchmark_records(
+    benchmark_name: str,
+    benchmark_dir: Path,
+    limit: int = 200,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Load standardized 2026 external benchmarks (`partiprompts`, `taste`, `screenspot`, `ui_vision`, `magicbrush`)."""
+    import csv
+
+    suite_dir = benchmark_dir / benchmark_name if (benchmark_dir / benchmark_name).is_dir() else benchmark_dir
+    if not suite_dir.is_dir():
+        raise FileNotFoundError(f"External benchmark directory not found: {suite_dir}")
+
+    prompts: list[str] = []
+    wireframes: list[Path] = []
+    targets: list[Path] = []
+    expected_regions: list[list[dict[str, Any]]] = []
+    expected_texts: list[list[str]] = []
+    locked_regions: list[list[dict[str, Any]]] = []
+    asset_cache = work_dir or (suite_dir / ".eval_materialized")
+
+    if benchmark_name == "partiprompts":
+        tsv_files = sorted(suite_dir.glob("*.tsv"))
+        if not tsv_files:
+            raise FileNotFoundError(f"No .tsv prompt file found under {suite_dir}")
+        with tsv_files[0].open("r", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh, delimiter="\t"):
+                prompt = str(row.get("Prompt") or row.get("prompt") or "").strip()
+                if not prompt:
+                    continue
+                prompts.append(prompt)
+                expected_regions.append([])
+                expected_texts.append([])
+                locked_regions.append([])
+                if len(prompts) >= limit:
+                    break
+    elif benchmark_name == "taste":
+        import pyarrow.parquet as pq
+
+        pq_file = suite_dir / "prompts.parquet"
+        if not pq_file.is_file():
+            cands = sorted(suite_dir.glob("*.parquet"))
+            if not cands:
+                raise FileNotFoundError(f"No .parquet file found under {suite_dir}")
+            pq_file = cands[0]
+        table = pq.read_table(pq_file)
+        for row in table.to_pylist():
+            prompt = str(row.get("prompt_text") or row.get("prompt") or "").strip()
+            if not prompt:
+                continue
+            prompts.append(prompt)
+            expected_regions.append([])
+            expected_texts.append([])
+            locked_regions.append([])
+            if len(prompts) >= limit:
+                break
+    elif benchmark_name in {"screenspot", "magicbrush"}:
+        import pyarrow.parquet as pq
+
+        split_cands = sorted((suite_dir / "data").glob("test-*.parquet")) if (suite_dir / "data").is_dir() else []
+        if not split_cands:
+            split_cands = sorted(suite_dir.rglob("*.parquet"))
+        if not split_cands:
+            raise FileNotFoundError(f"No .parquet shards found under {suite_dir}")
+        for pq_path in split_cands:
+            table = pq.read_table(pq_path)
+            for idx, row in enumerate(table.to_pylist()):
+                if benchmark_name == "magicbrush":
+                    prompt = str(row.get("instruction") or "").strip()
+                    src_p = _materialize_parquet_image(
+                        row.get("source_img"), asset_cache / f"mb_{pq_path.stem}_{idx:04d}_src.png"
+                    )
+                    tgt_p = _materialize_parquet_image(
+                        row.get("target_img"), asset_cache / f"mb_{pq_path.stem}_{idx:04d}_tgt.png"
+                    )
+                    if not prompt or src_p is None or tgt_p is None:
+                        continue
+                    prompts.append(prompt)
+                    wireframes.append(src_p)
+                    targets.append(tgt_p)
+                else:
+                    prompt = str(row.get("instruction") or "").strip()
+                    tgt_p = _materialize_parquet_image(
+                        row.get("image"), asset_cache / f"ss_{pq_path.stem}_{idx:04d}.png"
+                    )
+                    if not prompt or tgt_p is None:
+                        continue
+                    prompts.append(prompt)
+                    targets.append(tgt_p)
+                expected_regions.append([])
+                expected_texts.append([])
+                locked_regions.append([])
+                if len(prompts) >= limit:
+                    break
+            if len(prompts) >= limit:
+                break
+    elif benchmark_name == "ui_vision":
+        img_root = (suite_dir / "images") if (suite_dir / "images").is_dir() else suite_dir
+        pngs = sorted(p for p in img_root.rglob("*.png") if ".cache" not in str(p))
+        for p in pngs[:limit]:
+            category = p.parent.name.replace("_", " ")
+            prompts.append(f"High quality desktop UI screen matching {category} ({p.stem[:16]})")
+            targets.append(p)
+            expected_regions.append([])
+            expected_texts.append([])
+            locked_regions.append([])
+    else:
+        raise ValueError(f"Unsupported external benchmark: {benchmark_name}")
 
     return {
         "prompts": prompts,
@@ -298,6 +449,8 @@ def compute_exterior_preservation(
     generated_paths: list[Path],
     reference_paths: list[Path],
     region_boxes_list: list[list[list[float]] | None] | None = None,
+    *,
+    coord_format: str = "xywh",
 ) -> dict[str, Any]:
     """Measure unmasked exterior PSNR, SSIM-like luminance structure, and Sobel HF edge retention."""
     try:
@@ -318,7 +471,11 @@ def compute_exterior_preservation(
                 for box in region_boxes_list[idx] or []:
                     if len(box) < 4:
                         continue
-                    bx, by, bw, bh = [float(v) for v in box[:4]]
+                    bx, by, b3, b4 = [float(v) for v in box[:4]]
+                    if coord_format == "xyxy":
+                        bw, bh = max(0.0, b3 - bx), max(0.0, b4 - by)
+                    else:
+                        bw, bh = b3, b4
                     x0 = max(0, min(w, round(bx * w if bx <= 1.0 else bx)))
                     y0 = max(0, min(h, round(by * h if by <= 1.0 else by)))
                     x1 = max(x0, min(w, round((bx + bw) * w if bx <= 1.0 and bw <= 1.0 else bx + bw)))
@@ -1045,6 +1202,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Optional baseline checkpoint directory or 'base' for zero-shot Qwen/Qwen-Image-2.1 comparison.")
     p.add_argument("--baseline-json", type=Path, default=None,
                    help="Optional precomputed baseline eval_<profile>.json for paired delta and regression gate calculation.")
+    p.add_argument("--benchmark", choices=["heldout", "partiprompts", "taste", "screenspot", "ui_vision", "magicbrush"], default=None,
+                   help="Optional benchmark suite selector for external or heldout evaluation.")
+    p.add_argument("--benchmark-dir", type=Path, default=Path("data_krivex/heldout/external_eval"),
+                   help="Root directory of Data-Forge external_eval benchmark suites.")
     return p
 
 
@@ -1069,6 +1230,8 @@ def main() -> None:
         generate=args.generate,
         baseline_checkpoint=args.baseline_checkpoint,
         baseline_json=args.baseline_json,
+        benchmark=args.benchmark,
+        benchmark_dir=args.benchmark_dir,
     )
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1084,6 +1247,16 @@ def main() -> None:
         expected_regions_list = loaded_m["expected_regions"]
         expected_texts_list = loaded_m["expected_texts"]
         locked_regions_list = loaded_m["locked_regions"]
+    elif cfg.benchmark and cfg.benchmark != "heldout" and cfg.benchmark_dir is not None:
+        loaded_b = load_external_benchmark_records(
+            cfg.benchmark, cfg.benchmark_dir, limit=cfg.n_generate, work_dir=cfg.output_dir / f"bench_{cfg.benchmark}"
+        )
+        prompts = loaded_b["prompts"]
+        wireframe_paths = loaded_b["wireframes"]
+        reference_paths = loaded_b["targets"]
+        expected_regions_list = loaded_b["expected_regions"]
+        expected_texts_list = loaded_b["expected_texts"]
+        locked_regions_list = loaded_b["locked_regions"]
     else:
         prompts = json.loads(cfg.prompt_list.read_text(encoding="utf-8")) if cfg.prompt_list.exists() else [
             "Executive SaaS analytics dashboard with dark theme and KPI metric cards.",

@@ -298,7 +298,7 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
         node_type = str(node.type).lower()
 
         # 0. Modal / Dialog / Floating Overlay with Ambient Scrim & Strong Elevation
-        if node_type in ("modal", "dialog", "popup", "overlay") or int(getattr(node, "z_index", 0)) >= 20:
+        if node_type in ("modal", "dialog", "popup", "overlay"):
             if not is_transparent:
                 scrim = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 75))
                 image.paste(Image.alpha_composite(image.convert("RGBA"), scrim).convert("RGB"))
@@ -313,7 +313,7 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
         elif node_type in ("card", "container", "list", "table", "region"):
             # Multi-layer ambient and directional drop shadows in RGB luminance scaled by z_index
             if w > 16 and h > 16:
-                elevation = max(1, min(5, int(getattr(node, "z_index", 0)) + 1))
+                elevation = max(1, min(5, int(getattr(node, "z_index", 0)) // 10 + 1))
                 shadow_offset_y = 2 + elevation * 2
                 shadow_radius = 8 + elevation * 2
                 draw.rounded_rectangle((x1 + 1, y1 + shadow_offset_y, x2 + 1, y2 + shadow_offset_y + 2), radius=shadow_radius, fill=shadow_color)
@@ -400,11 +400,18 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
         label = (node.text or node.content_ref or "").strip()
         if label and node_type not in ("container", "card", "list", "table", "region", "modal"):
             avail_w = max(16, w - 16)
-            if node.id == "title" or node_type in ("headline", "title") or y1 < int(0.22 * canvas_h):
+            node_tokens = getattr(node, "style_tokens", None) or {}
+            font_cls = str(node_tokens.get("font_size_class") or "").lower()
+            ocr_role = str(node_tokens.get("ocr_role") or "").lower()
+            if font_cls == "xlarge":
                 font_candidates = [fonts["display"], fonts["title"], fonts["header"]]
-            elif node_type in ("card", "container", "subhead", "region"):
+            elif font_cls == "large" or ocr_role == "heading" or node.id == "title" or node_type in ("headline", "title") or y1 < int(0.22 * canvas_h):
+                font_candidates = [fonts["display"], fonts["title"], fonts["header"]]
+            elif node_type in ("card", "container", "subhead", "region") or ocr_role == "menu_item":
                 font_candidates = [fonts["header"], fonts["body"]]
-            elif node_type in ("badge", "caption"):
+            elif ocr_role == "button_label":
+                font_candidates = [fonts["button"], fonts["body"]]
+            elif font_cls == "small" or node_type in ("badge", "caption") or ocr_role in ("caption", "status_text", "tooltip"):
                 font_candidates = [fonts["caption"], fonts["badge"]]
             else:
                 font_candidates = [fonts["body"], fonts["caption"]]

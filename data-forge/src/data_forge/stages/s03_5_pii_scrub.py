@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import multiprocessing
-import os
 from pathlib import Path
 import threading
 from typing import Any, ClassVar
@@ -25,6 +24,12 @@ from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
 from data_forge.orchestrator import register_stage
 from data_forge.stages.base import Stage, StageResult
+from data_forge.utils.image_utils import (
+    atomic_replace_with_retry,
+    extract_non_opaque_alpha,
+    reattach_alpha_band,
+    to_normalized_rgb,
+)
 from data_forge.utils.link_or_copy import link_or_copy
 from data_forge.utils.path_safety import resolve_data_path
 from data_forge.utils.pii_faces import blur_faces, load_face_detector
@@ -124,22 +129,16 @@ class PIIScrubStage(Stage):
                 if not img_path.is_file():
                     return {"id": rec.id, "status": "excluded_failed", "reason": "Image not found", "exclusion_reason": "image_missing"}
                 
-                scrubbed_path = scrubbed_dir / rec.source_dataset / f"{rec.id}{img_path.suffix.lower()}"
+                suffix = img_path.suffix.lower() or ".png"
+                scrubbed_path = scrubbed_dir / rec.source_dataset / f"{rec.id}{suffix}"
+                alpha_band = None
                 with Image.open(img_path) as source_image:
                     image_format = source_image.format
                     exif_orientation = source_image.getexif().get(274, 1)
                     transposed = ImageOps.exif_transpose(source_image)
                     exif_rotated = exif_orientation not in (None, 1)
-                    if transposed.mode in ("RGBA", "LA") or (transposed.mode == "P" and "transparency" in transposed.info):
-                        rgba = transposed.convert("RGBA")
-                        white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                        comp = Image.alpha_composite(white_bg, rgba)
-                        img = comp.convert("RGB")
-                        rgba.close()
-                        white_bg.close()
-                        comp.close()
-                    else:
-                        img = transposed.convert("RGB")
+                    alpha_band = extract_non_opaque_alpha(transposed)
+                    img = to_normalized_rgb(transposed)
                 detector = _get_detector()
                 if detector is None:
                     raise RuntimeError("Face detector failed to initialize in worker")
@@ -150,22 +149,30 @@ class PIIScrubStage(Stage):
                 from data_forge.inference.client import get_global_image_cache
 
                 cache = get_global_image_cache()
-                norm_raw = Path(str(rec.image_path).replace("\\", "/"))
-                scrubbed_cache_path = norm_raw if norm_raw.is_absolute() else (config.data_root / norm_raw)
+                scrubbed_cache_path = resolve_data_path(config.data_root, rec.image_path)
                 dst_cache_path = scrubbed_path if _rel(scrubbed_path) == scrubbed_path.as_posix() else (config.data_root / _rel(scrubbed_path))
-                if modified or exif_rotated:
-                    if image_format not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
-                        raise ValueError(f"Unsupported image format for face redaction: {image_format}")
-                    save_options = {"quality": 95} if image_format == "JPEG" else {}
-                    img.save(temp_path, format=image_format, **save_options)
-                    os.replace(temp_path, scrubbed_path)
-                    mime, b64 = cache.encode_pil_rgb(img, max_dimension=768)
-                    cache.put_if_absent(dst_cache_path, max_dimension=768, mime=mime, b64_str=b64)
-                else:
-                    link_or_copy(img_path, temp_path)
-                    os.replace(temp_path, scrubbed_path)
-                    if not cache.alias_if_present(scrubbed_cache_path, dst_cache_path, max_dimension=768):
-                        cache.alias_if_present(img_path, dst_cache_path, max_dimension=768)
+                try:
+                    if modified or exif_rotated:
+                        save_format = "JPEG" if image_format == "MPO" else image_format
+                        if save_format not in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"}:
+                            raise ValueError(f"Unsupported image format for face redaction: {image_format}")
+                        img_to_save = reattach_alpha_band(img, alpha_band, save_format)
+                        save_options = {"quality": 95} if save_format == "JPEG" else {}
+                        img_to_save.save(temp_path, format=save_format, **save_options)
+                        if img_to_save is not img:
+                            img_to_save.close()
+                        atomic_replace_with_retry(temp_path, scrubbed_path)
+                        mime, b64 = cache.encode_pil_rgb(img, max_dimension=768)
+                        cache.put_if_absent(dst_cache_path, max_dimension=768, mime=mime, b64_str=b64)
+                    else:
+                        link_or_copy(img_path, temp_path)
+                        atomic_replace_with_retry(temp_path, scrubbed_path)
+                        if not cache.alias_if_present(scrubbed_cache_path, dst_cache_path, max_dimension=768):
+                            cache.alias_if_present(img_path, dst_cache_path, max_dimension=768)
+                finally:
+                    temp_path.unlink(missing_ok=True)
+                    if alpha_band is not None:
+                        alpha_band.close()
                 
                 return {
                     "id": rec.id,

@@ -77,6 +77,11 @@ from data_forge.utils.audit_gate import (
     pipeline_config_fingerprint,
     training_pool_fingerprint,
 )
+from data_forge.utils.caption_hints import resolve_caption_hint
+from data_forge.utils.caption_hygiene import (
+    clean_training_caption,
+    has_privacy_blur_commentary,
+)
 from data_forge.utils.completeness import is_encoding_complete
 from data_forge.utils.hashing import sha256_file
 from data_forge.utils.link_or_copy import link_or_copy
@@ -92,7 +97,7 @@ log = get_logger("stages.s12")
 # edit to this file too.
 _GENERAL_DPO_SOURCES = ("pickapic_v2", "hpdv2", "gamelabel_10k")
 _DOMAIN_DPO_SOURCES = ()
-_EVAL_ONLY_SOURCES = ("taste", "partiprompts")
+_EVAL_ONLY_SOURCES = ("taste", "partiprompts", "screenspot", "ui_vision", "magicbrush")
 
 
 @register_stage("s12_model_data_export")
@@ -379,20 +384,26 @@ class ModelDataExportStage(Stage):
             weight = max(1, weight)
 
             raw_train_cnt = len(ds_recs)
-            # Apply export_sample_cap: rank by aesthetic_score DESC, breaking ties with native_sharpness DESC
+            # Apply export_sample_cap: prioritize clean unblurred records within 0.05 aesthetic tiers,
+            # then break ties by exact aesthetic_score DESC and native_sharpness DESC.
             if cap and len(ds_recs) > cap:
-                ds_recs = sorted(
-                    ds_recs,
-                    key=lambda r: (
-                        float(r.aesthetic_score or 0.0),
-                        float(
-                            (getattr(r, "quality_output", None) or {}).get("native_sharpness", 0.0)
-                            if isinstance(getattr(r, "quality_output", None), dict)
-                            else 0.0
-                        ),
-                    ),
-                    reverse=True,
-                )[:cap]
+                def _cap_rank_key(r: ManifestRecord) -> tuple[float, int, float, float]:
+                    aes = float(r.aesthetic_score or 0.0)
+                    pii_list = getattr(r, "pii_detections", None) or []
+                    has_blur_artifact = bool(
+                        any("face" in str(d) for d in pii_list)
+                        or has_privacy_blur_commentary(r.caption)
+                    )
+                    q_out = getattr(r, "quality_output", None)
+                    sharp = float(q_out.get("native_sharpness", 0.0)) if isinstance(q_out, dict) else 0.0
+                    return (
+                        round(aes * 20.0) / 20.0,
+                        0 if has_blur_artifact else 1,
+                        aes,
+                        sharp,
+                    )
+
+                ds_recs = sorted(ds_recs, key=_cap_rank_key, reverse=True)[:cap]
 
             # Apply resample_weight to train records only; preserve validation un-replicated
             resampled: list[ManifestRecord] = []
@@ -507,7 +518,8 @@ class ModelDataExportStage(Stage):
                     qwen_latent_sha = None
 
             provenance = self._qwen_source_provenance(rec, config)
-            caption = (rec.caption or "").strip()
+            fallback_caption = resolve_caption_hint(rec.source_dataset, rec.source_caption) or "A polished production UI design layout."
+            caption = clean_training_caption(rec.caption, fallback=fallback_caption)
             entry = {
                 "record_id": rec.id,
                 "source_record_id": rec.source_record_id,
@@ -550,21 +562,41 @@ class ModelDataExportStage(Stage):
                 raw_regions = ocr_out.get("text_regions")
                 if isinstance(raw_regions, list) and raw_regions:
                     texts = [
-                        str(r.get("text") or "").strip()
+                        clean_training_caption(str(r.get("text") or ""))
                         for r in raw_regions
-                        if isinstance(r, dict) and str(r.get("text") or "").strip()
+                        if isinstance(r, dict)
                     ]
+                    texts = [t for t in texts if t]
                     if texts:
                         entry["expected_texts"] = texts
             struct_out = getattr(rec, "structure_output", None)
             if isinstance(struct_out, dict):
                 raw_elems = struct_out.get("elements")
                 if isinstance(raw_elems, list) and raw_elems:
-                    boxes = [
-                        {"bbox": el["bbox"], "type": str(el.get("type") or "element")}
-                        for el in raw_elems
-                        if isinstance(el, dict) and isinstance(el.get("bbox"), list) and len(el["bbox"]) == 4
-                    ]
+                    boxes: list[dict[str, Any]] = []
+                    for el in raw_elems:
+                        if not isinstance(el, dict):
+                            continue
+                        raw_bbox = el.get("bbox")
+                        if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
+                            continue
+                        try:
+                            c = [float(v) for v in raw_bbox]
+                        except (TypeError, ValueError):
+                            continue
+                        if max(c) > 2.0:
+                            div = max(1000.0, max(c))
+                            c = [v / div for v in c]
+                        x1, x2 = sorted((max(0.0, min(1.0, c[0])), max(0.0, min(1.0, c[2]))))
+                        y1, y2 = sorted((max(0.0, min(1.0, c[1])), max(0.0, min(1.0, c[3]))))
+                        bw = round(x2 - x1, 4)
+                        bh = round(y2 - y1, 4)
+                        if bw > 0.0 and bh > 0.0:
+                            boxes.append({
+                                "bbox": [round(x1, 4), round(y1, 4), bw, bh],
+                                "coord_format": "xywh",
+                                "type": str(el.get("type") or "element"),
+                            })
                     if boxes:
                         entry["expected_regions"] = boxes
             entries.append(entry)

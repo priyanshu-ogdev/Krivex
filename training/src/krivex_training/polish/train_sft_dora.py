@@ -45,6 +45,7 @@ from .dora_sota import (
     latent_sobel_edge_loss,
     resolve_lora_target_modules,
     sample_shifted_logit_normal,
+    save_peft_adapter_config_if_missing,
 )
 from .qwen_buckets import SWEET_SPOT_UI_BUCKETS, format_buckets_string
 from .qwen_manifest import write_manifest
@@ -766,6 +767,15 @@ def main(argv: list[str] | None = None) -> int:
             QwenImage21Pipeline.save_lora_weights(
                 save_directory=str(dest_dir),
                 transformer_lora_layers=lora_state,
+            )
+            save_peft_adapter_config_if_missing(
+                dest_dir,
+                unwrapped,
+                adapter_name="default",
+                fallback_rank=int(args.rank),
+                fallback_alpha=int(args.lora_alpha),
+                fallback_use_dora=bool(args.use_dora),
+                fallback_use_rslora=bool(args.use_rslora),
             )
             diffusers_ver = getattr(diffusers, "__version__", None)
             write_manifest(

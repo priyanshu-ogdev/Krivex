@@ -16,7 +16,7 @@ anything that calls this verifier.
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 
 class LayoutIoUVerifier:
@@ -39,7 +39,12 @@ class LayoutIoUVerifier:
         for expected in expected_regions:
             if isinstance(expected, dict):
                 if "bbox" in expected:
-                    exp_box = expected["bbox"]
+                    raw_box = [float(v) for v in expected["bbox"][:4]]
+                    if str(expected.get("coord_format") or "xywh").strip().lower() == "xyxy" and len(raw_box) == 4:
+                        x1, y1, x2, y2 = raw_box
+                        exp_box = [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)]
+                    else:
+                        exp_box = raw_box
                 elif "x" in expected and "y" in expected and "w" in expected and "h" in expected:
                     exp_box = [expected["x"], expected["y"], expected["w"], expected["h"]]
                 else:

@@ -370,6 +370,7 @@ def latent_focal_frequency_loss(
 
 
 _FACE_BOX_RE = re.compile(r"face_detected_at_(\d+)_(\d+)(?:_(\d+)_(\d+))?")
+_TEXT_PII_BOX_RE = re.compile(r"(?:text_)?pii_detected_at_(\d+)_(\d+)_(\d+)_(\d+)")
 
 
 def parse_pii_detection_boxes(
@@ -378,7 +379,7 @@ def parse_pii_detection_boxes(
     *,
     target_image: Any | None = None,
 ) -> list[tuple[int, int, int, int]]:
-    """Parse 4-coord or legacy 2-coord `pii_detections` into source-space `[x1, y1, x2, y2]` boxes."""
+    """Parse 4-coord face/text PII markers or legacy 2-coord face markers into `[x1, y1, x2, y2]` boxes."""
     if not detections:
         return []
     w_img, h_img = max(1, int(img_size_wh[0])), max(1, int(img_size_wh[1]))
@@ -386,23 +387,33 @@ def parse_pii_detection_boxes(
     for det in detections:
         if isinstance(det, (list, tuple)) and len(det) >= 4:
             x1, y1, x2, y2 = (int(det[0]), int(det[1]), int(det[2]), int(det[3]))
+            pad = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
         elif isinstance(det, dict) and all(k in det for k in ("x1", "y1", "x2", "y2")):
             x1, y1, x2, y2 = (int(det["x1"]), int(det["y1"]), int(det["x2"]), int(det["y2"]))
+            pad = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
         else:
-            match = _FACE_BOX_RE.search(str(det))
-            if not match:
-                continue
-            x1, y1 = int(match.group(1)), int(match.group(2))
-            if match.group(3) is not None and match.group(4) is not None:
-                x2, y2 = int(match.group(3)), int(match.group(4))
+            det_str = str(det)
+            text_match = _TEXT_PII_BOX_RE.search(det_str)
+            if text_match:
+                x1, y1 = int(text_match.group(1)), int(text_match.group(2))
+                x2, y2 = int(text_match.group(3)), int(text_match.group(4))
+                # Text PII surface fills carry only a 1px ring margin, so keep padding tight (4px).
+                pad = 4
             else:
-                # Legacy 2-coord marker (`face_detected_at_x1_y1`): measure blurred ROI extent if image given,
-                # otherwise cover a conservative avatar/portrait footprint anchored at (x1, y1).
-                est = max(48, min(w_img, h_img) // 6)
-                if target_image is not None:
-                    est = estimate_blur_extent_around_point(target_image, x1, y1, default_size=est)
-                x2, y2 = x1 + est, y1 + est
-        pad = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
+                match = _FACE_BOX_RE.search(det_str)
+                if not match:
+                    continue
+                x1, y1 = int(match.group(1)), int(match.group(2))
+                if match.group(3) is not None and match.group(4) is not None:
+                    x2, y2 = int(match.group(3)), int(match.group(4))
+                else:
+                    # Legacy 2-coord marker (`face_detected_at_x1_y1`): measure blurred ROI extent if image given,
+                    # otherwise cover a conservative avatar/portrait footprint anchored at (x1, y1).
+                    est = max(48, min(w_img, h_img) // 6)
+                    if target_image is not None:
+                        est = estimate_blur_extent_around_point(target_image, x1, y1, default_size=est)
+                    x2, y2 = x1 + est, y1 + est
+                pad = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
         boxes.append((max(0, x1 - pad), max(0, y1 - pad), min(w_img, x2 + pad), min(h_img, y2 + pad)))
     return [(a, b, c, d) for (a, b, c, d) in boxes if c > a and d > b]
 
@@ -762,5 +773,43 @@ def infer_lora_config_from_checkpoint(
         alpha = max(1, rank // 2)
 
     return rank, alpha, use_dora, use_rslora, state
+
+
+def save_peft_adapter_config_if_missing(
+    save_dir: str | Path,
+    unwrapped_model: Any,
+    adapter_name: str = "default",
+    *,
+    fallback_rank: int = 64,
+    fallback_alpha: int = 32,
+    fallback_use_dora: bool = True,
+    fallback_use_rslora: bool = True,
+) -> Path | None:
+    """Persist PEFT ``adapter_config.json`` (rank, alpha, use_dora, use_rslora) if Diffusers omitted it."""
+    import json
+
+    out_dir = Path(save_dir)
+    cfg_file = out_dir / "adapter_config.json"
+    if cfg_file.is_file():
+        return cfg_file
+    peft_map = getattr(unwrapped_model, "peft_config", None) or {}
+    cfg_obj = peft_map.get(adapter_name) or peft_map.get("default")
+    if cfg_obj is None and len(peft_map) == 1:
+        cfg_obj = next(iter(peft_map.values()))
+    if cfg_obj is None:
+        return None
+    raw_targets = getattr(cfg_obj, "target_modules", []) or []
+    targets = [raw_targets] if isinstance(raw_targets, str) else sorted(raw_targets)
+    payload = {
+        "peft_type": "LORA",
+        "r": int(getattr(cfg_obj, "r", fallback_rank)),
+        "lora_alpha": int(getattr(cfg_obj, "lora_alpha", fallback_alpha)),
+        "use_dora": bool(getattr(cfg_obj, "use_dora", fallback_use_dora)),
+        "use_rslora": bool(getattr(cfg_obj, "use_rslora", fallback_use_rslora)),
+        "target_modules": targets,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return cfg_file
 
 

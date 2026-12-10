@@ -8,7 +8,6 @@ disk I/O, base64 encoding cycles, and Vision Transformer prefill recomputations.
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,23 +27,21 @@ from data_forge.inference.tier1 import Tier1Engine
 from data_forge.logging_setup import get_logger
 from data_forge.manifest import ManifestRecord
 from data_forge.stages.s05_5_pii_text_redact import contains_sensitive_pii
+from data_forge.utils.caption_hygiene import (
+    clean_training_caption,
+    has_privacy_blur_commentary,
+    is_degenerate_or_refusal_caption,
+)
 from data_forge.utils.caption_hints import resolve_caption_hint
 from data_forge.utils.path_safety import resolve_data_path
 
 log = get_logger("inference.vlm_batch")
 
-_REFUSAL_CAPTION_RE = re.compile(
-    r"^\s*(?:i(?:'m| am)?\s+(?:sorry|unable|cannot|can't)|as an ai|unable to view|no image provided|cannot determine)\b",
-    re.IGNORECASE,
-)
-
 
 def is_refusal_caption(text: str | None) -> bool:
-    """Reject boilerplate VLM refusals so recaption retries rather than exporting junk."""
-    if not isinstance(text, str):
-        return True
-    cleaned = text.strip()
-    return len(cleaned) < 20 or bool(_REFUSAL_CAPTION_RE.match(cleaned))
+    """Reject boilerplate VLM refusals and repetition collapse so recaption retries."""
+    rejected, _reason = is_degenerate_or_refusal_caption(text)
+    return rejected
 
 
 def _build_ocr_layout_hint(
@@ -323,13 +320,39 @@ class VLMUnifiedPassCoordinator:
                         ctx.image_path,  # type: ignore[arg-type]
                         **cap_kw,
                     )
-                    if res is not None and not is_refusal_caption(getattr(res, "caption", None)):
-                        return res
+                    if res is not None:
+                        raw_cap = getattr(res, "caption", None)
+                        if has_privacy_blur_commentary(raw_cap):
+                            if attempt == 0 and cap_retry_tuning:
+                                log.info("caption_retry_blur_commentary", record_id=ctx.record_id)
+                                continue
+                            cleaned_cap = clean_training_caption(raw_cap)
+                            if cleaned_cap and not is_refusal_caption(cleaned_cap):
+                                res = res.model_copy(update={"caption": cleaned_cap})
+                                return res
+                        if not is_refusal_caption(raw_cap):
+                            return res
                 except Exception as e:
                     log.warning("caption_task_failed", record_id=ctx.record_id, attempt=attempt, error=str(e))
                 if attempt < 2:
                     await asyncio.sleep(0.3 * (attempt + 1))
             return None
+
+        def _source_structure_orientation_ok() -> bool:
+            rw = int(getattr(rec, "image_width", 0) or 0)
+            rh = int(getattr(rec, "image_height", 0) or 0)
+            if rw <= 0 or rh <= 0 or rw == rh or ctx.image_path is None:
+                return True
+            try:
+                from PIL import Image as _PILImage
+
+                with _PILImage.open(ctx.image_path) as _im:
+                    aw, ah = _im.size
+                if aw > 0 and ah > 0 and (rw > rh) != (aw > ah):
+                    return False
+            except Exception:
+                return True
+            return True
 
         async def _structure_task() -> StructureOutput | None:
             if not run_structure:
@@ -339,6 +362,8 @@ class VLMUnifiedPassCoordinator:
                 and isinstance(rec.source_structure, dict)
                 and {"elements", "layout_type", "hierarchy_depth"}.issubset(rec.source_structure)
                 and isinstance(rec.source_structure.get("elements"), list)
+                and bool(rec.source_structure.get("elements"))
+                and _source_structure_orientation_ok()
             ):
                 valid_source, source_errors = self.validator.validate_structure(rec.source_structure)
                 if valid_source:

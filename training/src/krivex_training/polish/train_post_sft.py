@@ -39,6 +39,7 @@ from .dora_sota import (
     infer_lora_config_from_checkpoint,
     resolve_lora_target_modules,
     sample_shifted_logit_normal,
+    save_peft_adapter_config_if_missing,
 )
 from .dpo_loss import flow_matching_dpo_loss
 from .post_sft_algs import (
@@ -717,7 +718,8 @@ def _run_optimization_round(args: argparse.Namespace, rollout_dir: Path, round_i
                 if args.mode == "dpo_rollout":
                     ch = batch["chosen_latents"].to(device=accelerator.device, dtype=weight_dtype)
                     rj = batch["rejected_latents"].to(device=accelerator.device, dtype=weight_dtype)
-                    nc, nr = torch.randn_like(ch), torch.randn_like(rj)
+                    nc = torch.randn_like(ch)
+                    nr = nc if ch.shape == rj.shape else torch.randn_like(rj)
                     x_c, x_r = (1.0 - sigs) * ch + sigs * nc, (1.0 - sigs) * rj + sigs * nr
                     v_tc, v_tr = nc - ch, nr - rj
                     ref_vc = _forward_post_sft_pred(**fwd_kw, latent_5d=x_c, adapter="sft_ref", no_grad=True)
@@ -779,6 +781,15 @@ def _run_optimization_round(args: argparse.Namespace, rollout_dir: Path, round_i
             shutil.rmtree(dest)
         dest.mkdir(parents=True, exist_ok=True)
         QwenImage21Pipeline.save_lora_weights(save_directory=str(dest), transformer_lora_layers=lora_state)
+        save_peft_adapter_config_if_missing(
+            dest,
+            unwrapped,
+            adapter_name="policy",
+            fallback_rank=int(args.rank),
+            fallback_alpha=int(args.lora_alpha),
+            fallback_use_dora=bool(args.use_dora),
+            fallback_use_rslora=bool(args.use_rslora),
+        )
         final_dir = output_dir / "final"
         if final_dir.exists():
             shutil.rmtree(final_dir)
@@ -799,6 +810,12 @@ def _run_optimization_round(args: argparse.Namespace, rollout_dir: Path, round_i
             prompt_template_version="krivex.polish_prompt.v3.pe_prose",
             seed=args.seed,
         )
+        for sf in final_dir.glob("*.safetensors"):
+            shutil.copy2(sf, output_dir / sf.name)
+        for meta_name in ("manifest.json", "adapter_config.json"):
+            mp = final_dir / meta_name
+            if mp.is_file():
+                shutil.copy2(mp, output_dir / meta_name)
     finally:
         ema.restore()
 

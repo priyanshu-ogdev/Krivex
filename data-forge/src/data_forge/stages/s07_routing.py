@@ -47,6 +47,9 @@ class RoutingStage(Stage):
             except Exception:
                 target_ids = record_ids
 
+        pii_stage_enabled = bool(config.get_stage("s03_5_pii_scrub").enabled)
+        enforce_pii_scrubbed = bool(getattr(config, "strict_vlm_no_fallback", False) and pii_stage_enabled)
+
         eligible_records = []
         for start in range(0, len(target_ids), 5000):
             batch = manifest.get_records_by_ids(target_ids[start : start + 5000])
@@ -54,16 +57,23 @@ class RoutingStage(Stage):
                 r for r in batch
                 if r.status in ("structured", "recaptioned")
                 and getattr(r, "safety_tier", None) not in ("unsafe", "borderline")
+                and (not enforce_pii_scrubbed or getattr(r, "pii_scrubbed", None) is True)
             )
 
         existing_routed = 0
         if hasattr(manifest, "_conn") and manifest._conn is not None:
             try:
-                existing_routed = int(
-                    manifest._conn.execute(
-                        "SELECT COUNT(*) FROM records WHERE status = 'routed'"
-                    ).fetchone()[0]
-                )
+                max_row = manifest._conn.execute(
+                    "SELECT MAX(CAST(SUBSTR(shard_id, 7) AS INTEGER)) FROM records WHERE shard_id LIKE 'shard_%'"
+                ).fetchone()
+                if max_row and max_row[0] is not None:
+                    existing_routed = int(max_row[0]) + 1
+                else:
+                    existing_routed = int(
+                        manifest._conn.execute(
+                            "SELECT COUNT(*) FROM records WHERE shard_id IS NOT NULL AND shard_id != ''"
+                        ).fetchone()[0]
+                    )
             except Exception:
                 existing_routed = 0
 

@@ -34,6 +34,11 @@ from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
 from data_forge.orchestrator import register_stage
 from data_forge.stages.base import Stage, StageResult
+from data_forge.utils.image_utils import (
+    extract_non_opaque_alpha,
+    reattach_alpha_band,
+    to_normalized_rgb,
+)
 from data_forge.utils.path_safety import resolve_data_path
 
 log = get_logger("stages.s05_5")
@@ -101,6 +106,9 @@ _DEFAULT_TEXT_PII_PATTERNS: dict[str, re.Pattern[str]] = {
     "github_token": re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
     "api_bearer_key": re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
     "slack_token": re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b"),
+    "google_api_key": re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    "jwt_token": re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    "pem_private_key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
 }
 
 
@@ -323,6 +331,7 @@ class PIITextRedactStage(Stage):
                             "new_detections": new_detections,
                         }
                     img = None
+                    alpha_band = None
                     try:
                         with Image.open(source_img_path) as source_image:
                             image_format = source_image.format or "PNG"
@@ -330,7 +339,10 @@ class PIITextRedactStage(Stage):
                                 "exif" in source_image.info or source_image.format in ("JPEG", "TIFF", "WEBP", "MPO")
                             ) else 1
                             transposed = ImageOps.exif_transpose(source_image) if exif_orient not in (None, 1) else source_image
-                            img = transposed.convert("RGB")
+                            alpha_band = extract_non_opaque_alpha(transposed)
+                            img = to_normalized_rgb(transposed)
+                            if img is source_image:
+                                img = img.copy()
                             if transposed is not source_image:
                                 transposed.close()
 
@@ -361,6 +373,7 @@ class PIITextRedactStage(Stage):
                             return (int(rs[mid]), int(gs[mid]), int(bs[mid]))
 
                         drawn_boxes = 0
+                        redacted_box_tags: list[str] = []
                         for bbox in boxes_to_redact:
                             x1, y1, x2, y2 = bbox
                             if all(0.0 <= coordinate <= 1.0 for coordinate in bbox):
@@ -380,6 +393,10 @@ class PIITextRedactStage(Stage):
                             pad_py2 = min(h, py2 + 1)
                             fill_rgb = _sample_surface_fill(pad_px1, pad_py1, pad_px2, pad_py2)
                             draw.rectangle([pad_px1, pad_py1, pad_px2, pad_py2], fill=fill_rgb)
+                            redacted_box_tags.append(
+                                f"text_pii_detected_at_{int(math.floor(pad_px1))}_{int(math.floor(pad_py1))}_"
+                                f"{int(math.ceil(pad_px2))}_{int(math.ceil(pad_py2))}"
+                            )
                             drawn_boxes += 1
 
                         if drawn_boxes == 0:
@@ -403,8 +420,13 @@ class PIITextRedactStage(Stage):
                         temp_path = target_dest.with_name(f".{target_dest.name}.redacting")
                         save_fmt = image_format if image_format in {"JPEG", "PNG", "WEBP", "BMP", "TIFF"} else "PNG"
                         save_options = {"quality": 95} if save_fmt == "JPEG" else {}
-                        img.save(temp_path, format=save_fmt, **save_options)
                         del draw
+                        img_to_save = reattach_alpha_band(img, alpha_band, save_fmt)
+                        try:
+                            img_to_save.save(temp_path, format=save_fmt, **save_options)
+                        finally:
+                            if img_to_save is not img:
+                                img_to_save.close()
 
                         # Windows NTFS shared file handle retry loop (up to 10 attempts)
                         for replace_attempt in range(10):
@@ -446,8 +468,13 @@ class PIITextRedactStage(Stage):
                             "new_detections": new_detections,
                         }
                     finally:
+                        if alpha_band is not None:
+                            alpha_band.close()
                         if img is not None:
                             img.close()
+
+                    if visual_redaction_applied and redacted_box_tags:
+                        new_detections.extend(redacted_box_tags)
 
                 return {
                     "id": rec.id,

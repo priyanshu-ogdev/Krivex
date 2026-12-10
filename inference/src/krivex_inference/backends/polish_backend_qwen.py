@@ -303,6 +303,7 @@ class QwenImage21Backend(ModelBackend):
         adapter_dir = Path(adapter_path)
         if not adapter_dir.is_dir():
             raise FileNotFoundError(f"Qwen LoRA adapter directory not found: {adapter_dir}")
+        manifest_meta: dict[str, Any] = {}
         manifest_path = adapter_dir / "manifest.json"
         if self.strict and not manifest_path.is_file():
             raise RuntimeError(f"Invalid Qwen LoRA adapter manifest: {manifest_path} is required")
@@ -311,6 +312,7 @@ class QwenImage21Backend(ModelBackend):
                 manifest = json.loads(manifest_path.read_text())
                 if not isinstance(manifest, dict):
                     raise TypeError("manifest must be a JSON object")
+                manifest_meta = manifest
                 if manifest.get("base_model") != self.model_id:
                     raise ValueError(
                         f"adapter base model must be exactly {self.model_id!r}"
@@ -355,6 +357,70 @@ class QwenImage21Backend(ModelBackend):
                 if self.strict:
                     raise RuntimeError(f"Invalid Qwen LoRA adapter manifest: {manifest_path}") from e
                 log.warning("LoRA manifest verification warning: %s", e)
+
+        adapter_cfg_path = adapter_dir / "adapter_config.json"
+        meta_sources: dict[str, Any] = dict(manifest_meta)
+        if adapter_cfg_path.is_file():
+            try:
+                acfg = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(acfg, dict):
+                    meta_sources.update({k: v for k, v in acfg.items() if v is not None})
+            except (OSError, ValueError, TypeError):
+                pass
+
+        wants_explicit_peft = (
+            hasattr(pipe, "transformer")
+            and hasattr(pipe.transformer, "add_adapter")
+            and any(k in meta_sources for k in ("use_rslora", "use_dora", "r", "rank", "lora_alpha"))
+        )
+        if wants_explicit_peft:
+            try:
+                from peft import LoraConfig, set_peft_model_state_dict
+                from safetensors.torch import load_file
+
+                weight_files = sorted(adapter_dir.glob("*.safetensors"))
+                if weight_files:
+                    raw_state = load_file(str(weight_files[0]))
+                    cleaned_state: dict[str, Any] = {}
+                    rank = int(meta_sources.get("r") or meta_sources.get("rank") or 64)
+                    for k, v in raw_state.items():
+                        ck = k.removeprefix("transformer.").removeprefix("diffusion_model.")
+                        if ck.endswith("lora_A.weight") and getattr(v, "ndim", 0) == 2:
+                            rank = int(v.shape[0])
+                        cleaned_state[ck] = v
+                    alpha = int(meta_sources.get("lora_alpha") or max(1, rank // 2))
+                    has_mag = any("lora_magnitude_vector" in k.lower() for k in cleaned_state)
+                    use_dora = bool(meta_sources.get("use_dora", has_mag))
+                    use_rslora = bool(meta_sources.get("use_rslora", False))
+                    module_prefixes = {k.split(".lora_", 1)[0] for k in cleaned_state if ".lora_" in k}
+                    known_mod_names = [n for n, _ in pipe.transformer.named_modules()]
+                    resolved_targets = [
+                        n for n in known_mod_names
+                        if any(n == mp or n.endswith(f".{mp}") or mp.endswith(f".{n}") for mp in module_prefixes)
+                    ]
+                    if not resolved_targets:
+                        raw_mods = meta_sources.get("target_modules") or meta_sources.get("lora_target_modules") or []
+                        resolved_targets = [raw_mods] if isinstance(raw_mods, str) else list(raw_mods)
+                    if resolved_targets:
+                        lora_cfg = LoraConfig(
+                            r=rank,
+                            lora_alpha=alpha,
+                            init_lora_weights="gaussian",
+                            use_dora=use_dora,
+                            use_rslora=use_rslora,
+                            target_modules=resolved_targets,
+                        )
+                        pipe.transformer.add_adapter(lora_cfg, adapter_name="default")
+                        set_peft_model_state_dict(pipe.transformer, cleaned_state, adapter_name="default")
+                        if hasattr(pipe.transformer, "set_adapter"):
+                            pipe.transformer.set_adapter("default")
+                        log.info(
+                            "Loaded Polish LoRA/DoRA adapter via PEFT (rank=%s, alpha=%s, dora=%s, rslora=%s) from %s",
+                            rank, alpha, use_dora, use_rslora, adapter_path,
+                        )
+                        return
+            except (ImportError, OSError, RuntimeError, TypeError, ValueError) as peft_exc:
+                log.warning("Direct PEFT adapter load fell back to diffusers load_lora_weights: %s", peft_exc)
 
         pipe.load_lora_weights(str(adapter_dir))
         log.info("Loaded Polish LoRA adapter from %s", adapter_path)

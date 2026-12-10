@@ -276,13 +276,18 @@ class ManifestPlanningStage(Stage):
                     error=str(e),
                     note="Dry-run continuing to validate stages and config despite storage quota limit.",
                 )
+            elif getattr(config, "strict_vlm_no_fallback", False):
+                log.error(
+                    "storage_preflight_failed_strict",
+                    error=str(e),
+                )
+                raise
             else:
                 log.warning(
                     "storage_preflight_bypassed_for_testing",
                     error=str(e),
                     note="Continuing despite storage quota for local device testing.",
                 )
-                # raise
 
         # 3. Generate dataset version
         version_num = 1

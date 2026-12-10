@@ -39,21 +39,31 @@ from pathlib import Path
 
 import yaml
 
+from krivex_training.polish.qwen_manifest import validate_manifest
+
 config = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))
-receipt = json.loads((Path(config["dataset_name"]) / "dataset_receipt.json").read_text(encoding="utf-8"))
-args = [
-    sys.executable, "scripts/training/write_qwen_image21_manifest.py",
-    config["output_dir"], "--dataset-dir", config["dataset_name"],
-    "--base-revision", config["pretrained_model_revision"],
-    "--resolution", str(config.get("resolution", 1024)),
-    "--inference-steps", str(config.get("validation_num_inference_steps", 40)),
-    "--rank", str(config["rank"]), "--lora-alpha", str(config["lora_alpha"]),
-    "--lora-target-modules", config.get("lora_layers", ""),
-    "--adaptation", "dora" if config.get("use_dora", True) else "lora",
-    "--dataset-manifest-sha256", receipt["manifest_sha256"],
-    "--split-counts-json", json.dumps(receipt["split_counts"], sort_keys=True),
-]
-subprocess.run(args, check=True)
+manifest_file = Path(config["output_dir"]) / "manifest.json"
+if config.get("trainer_backend") == "krivex_sft_dora" and manifest_file.is_file():
+    existing_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    validate_manifest(existing_manifest, strict=True)
+    print(f"Verified trainer manifest (use_rslora={existing_manifest.get('use_rslora')}): {manifest_file}")
+else:
+    receipt = json.loads((Path(config["dataset_name"]) / "dataset_receipt.json").read_text(encoding="utf-8"))
+    args = [
+        sys.executable, "scripts/training/write_qwen_image21_manifest.py",
+        config["output_dir"], "--dataset-dir", config["dataset_name"],
+        "--base-revision", config["pretrained_model_revision"],
+        "--resolution", str(config.get("resolution", 1024)),
+        "--inference-steps", str(config.get("validation_num_inference_steps", 40)),
+        "--rank", str(config["rank"]), "--lora-alpha", str(config["lora_alpha"]),
+        "--lora-target-modules", config.get("lora_layers", ""),
+        "--adaptation", "dora" if config.get("use_dora", True) else "lora",
+        "--dataset-manifest-sha256", receipt["manifest_sha256"],
+        "--split-counts-json", json.dumps(receipt["split_counts"], sort_keys=True),
+    ]
+    if "use_rslora" in config and config["use_rslora"] is not None:
+        args.append("--use-rslora" if bool(config["use_rslora"]) else "--no-use-rslora")
+    subprocess.run(args, check=True)
 PYEOF
 
 echo -e "\033[1;32mDone. SFT DoRA adapter ready at the output_dir in $CONFIG.\033[0m"

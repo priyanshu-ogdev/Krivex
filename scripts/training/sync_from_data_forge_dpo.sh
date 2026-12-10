@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DATA_FORGE_DATA_ROOT="${1:?Usage: sync_from_data_forge_dpo.sh <data_forge_data_root> [preference_pairs.db]}"
-PREF_DB="${2:-krivex_preference_pairs.db}"
+DATA_FORGE_DATA_ROOT="${1:?Usage: sync_from_data_forge_dpo.sh <data_forge_data_root> [data/krivex_preference_pairs.db]}"
+PREF_DB="${2:-data/krivex_preference_pairs.db}"
 
 echo -e "\033[1;36mSyncing preference pairs from data-forge ($DATA_FORGE_DATA_ROOT) -> $PREF_DB...\033[0m"
-source .venv/bin/activate
+for venv_candidate in "/opt/krivex-venv" ".venv" ".venv-forge"; do
+    if [ -f "$venv_candidate/bin/activate" ]; then
+        # shellcheck disable=SC1090
+        source "$venv_candidate/bin/activate"
+        break
+    fi
+done
 
 python3 - "$DATA_FORGE_DATA_ROOT" "$PREF_DB" <<'PYEOF'
 import sys

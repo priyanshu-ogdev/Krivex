@@ -17,7 +17,7 @@ product paths, and one separate preprocessing-only VLM:
 
 | Component | Code-selected model | Trainability | Current source status | Decision |
 |---|---|---:|---|---|
-| Preprocessing VLM | `Qwen/Qwen3.8-27B` FP8, pinned revision `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` | Not trained by Krivex | Strict local Data-Forge VLM bundle and stage runtime | Annotation/quality/structure tool only; never a final trained model or training signal authority |
+| Preprocessing VLM | `Qwen/Qwen3.5-9B`, pinned revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a` | Not trained by Krivex | Active Data-Forge vLLM runtime (`s01_6`, `s01_7`, `s04`–`s06`; `Qwen/Qwen3.8-27B` disabled fallback) | Annotation/quality/OCR/structure tool only; never a final trained model |
 | Planner | `Qwen3.5-9B`; official revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a` | Frozen | `PlannerBackendLlama` plus UICrit RAG; image-grounded review contract is now wired, but real GGUF/mmproj smoke validation remains required | Keep frozen for the main system; no Planner LoRA unless the predeclared visual/JSON gates fail |
 | Structure / Sketch | `krivex.layout.v1` deterministic neuro-symbolic engine | Deterministic (0 MB VRAM, <5ms CPU) | `LayoutBackend`, `layout_baseline.py`, and `layout_renderer.py` are production-locked; legacy neural LayoutFlow ablation retired | Production uses deterministic Cassowary solver and DualStreamSketch; 0 MB VRAM and 0% overlap guarantee. |
 | Polish Default | `Qwen/Qwen-Image-2.1`, official revision `d26bb61231c349cf6b7896fa83353113880e1ba3` | DoRA only (`use_dora: true`); base must remain frozen | Enterprise Max ($r=128, \alpha=64$, FP32 AdamW, 45GB peak), Enterprise Standard ($r=64, \alpha=32$), and Consumer Desktop ($r=64$, NF4) profiles wired | Primary trainable generative model artifact. |
@@ -34,8 +34,7 @@ not two or three independently trained models. The accurate answer is:
 4. **Polish Quality:** frozen comparison path using the same Qwen-Image-2.1
    base without the Default adapter.
 
-5. **Data-Forge VLM:** Qwen3.8-27B is a preprocessing dependency, not a model
-   trained by this project.
+5. **Data-Forge VLM:** `Qwen/Qwen3.5-9B` is the active Tier-1 preprocessing/annotation dependency (`Qwen/Qwen3.8-27B` disabled in active UI stages), not a model trained by this project.
 
 ### Direct source evidence
 
@@ -88,9 +87,7 @@ Data-Forge source records
 
 ### 2.1 Data-forge is not the pair corpus
 
-RICO and CLAY are structure/screenshot sources. They are not automatically
-`condition_image -> target_image` pairs. A valid Polish pair must be materialized
-by rendering a condition from structure and joining it to the original target.
+The active UI, document, and design sources in `data-forge/configs/datasets.yaml` (`crello`, `doclaynet`, `android_control`, `figma2code`, `seeclick_web`, `ui2app`, `omniact`, `os_atlas_desktop`, `os_atlas_desktop_windows`, `figma_slides`) are raw visual/metadata captures, not automatically `condition_image -> target_image` pairs. A valid Polish pair must be materialized in Stage 8 by rendering a deterministic wireframe (`wireframe_renderer.py`) from structure/OCR and joining it to the PII-scrubbed original target in Stage 12 (`s12_model_data_export.py`).
 
 The minimum pair record is:
 
@@ -166,7 +163,7 @@ For DoRA on continuous flow-matching pixel diffusion models, **FP32 AdamW is str
 
 ### 2.5 Latent Pre-Caching & Enterprise RTX A6000 48GB VRAM Ledger
 
-- **Latent Caching (`cache_latents: true`)**: Pre-encodes 218,791 pairs into $\sim 32\text{ GB}$ pinned host RAM, freeing $\sim 3.0\text{ GB}$ VRAM by unloading the VAE and accelerating throughput by $1.4\times$–$1.8\times$.
+- **Latent & Embedding Precomputation (`cache_latents: true`, `precompute_qwen_shards.py`)**: Deduplicates weighted `s12` pairs across the ~31,090-record active UI/design corpus (~36.3k–36.7k effective weighted pairs + <=2,500 optional clean replay shards) onto content-addressed `.safetensors` NVMe shards over the 12-bucket `SWEET_SPOT_UI_BUCKETS` manifold, unloading the VAE and Qwen3-VL encoder before optimization to eliminate runtime VAE/VLM overhead (~32 GB host RAM peak eliminated in favor of ~2–4 GB mmap reads).
 - **VRAM Utilization on 48GB GDDR6**:
   - Frozen base (7B bf16): 14.0 GB
   - DoRA adapter (rank 128 bf16): 0.9 GB

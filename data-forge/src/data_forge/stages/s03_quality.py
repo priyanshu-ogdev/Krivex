@@ -18,6 +18,8 @@ from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
 from data_forge.orchestrator import register_stage
 from data_forge.stages.base import Stage, StageResult
+from data_forge.utils.image_utils import to_normalized_rgb
+from data_forge.utils.path_safety import resolve_data_path
 
 log = get_logger("stages.s03")
 
@@ -31,17 +33,8 @@ def _read_image_size(path: Path) -> tuple[int, int]:
 
 
 def _composite_rgb(im: Image.Image) -> Image.Image:
-    """Convert image to RGB, compositing any alpha channel cleanly onto white instead of black."""
-    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-        rgba = im.convert("RGBA")
-        white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        comp = Image.alpha_composite(white_bg, rgba)
-        rgb = comp.convert("RGB")
-        rgba.close()
-        white_bg.close()
-        comp.close()
-        return rgb
-    return im.convert("RGB")
+    """Convert image to 8-bit RGB, compositing alpha onto white and normalizing HDR/16-bit modes."""
+    return to_normalized_rgb(im)
 
 
 _SOFTWARE_UI_DATASETS = frozenset({
@@ -261,8 +254,10 @@ class QualityStage(Stage):
             nonlocal supports_domain_hint, supports_payload_arg
             if not rec.image_path:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
-            p = Path(str(rec.image_path).replace("\\", "/"))
-            img_path = p if p.is_absolute() else (config.data_root / p)
+            try:
+                img_path = resolve_data_path(config.data_root, rec.image_path)
+            except (OSError, ValueError):
+                return {"id": rec.id, "status": "excluded_failed", "reason": "Invalid or unsafe image path", "exclusion_reason": "image_missing"}
             ds_max_aspect = max(max_aspect_ratio, 4.0) if rec.source_dataset in _VERTICAL_WEB_UI_DATASETS else max_aspect_ratio
             is_doclaynet_banned = (
                 rec.source_dataset == "doclaynet"
@@ -286,6 +281,8 @@ class QualityStage(Stage):
                     payload_out=payload_holder if supports_payload_arg else None,
                 )
             except Exception:
+                if img_path.is_file() and img_path.stat().st_size > 0:
+                    return {"id": rec.id, "status": "excluded_failed", "reason": "Corrupt or unreadable image file", "exclusion_reason": "image_corrupt"}
                 return {"id": rec.id, "status": "excluded_failed", "reason": "Image file not found", "exclusion_reason": "image_missing"}
 
             if pre_excl == "image_missing":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING, Any
 
 from PIL import Image
@@ -15,8 +16,88 @@ from data_forge.logging_setup import get_logger
 log = get_logger("utils.image_utils")
 
 
-def load_image(path: Path | str) -> Image.Image:
-    """Load an image file, verify data integrity, handle EXIF orientation, and convert to RGB.
+def to_normalized_rgb(im: Image.Image) -> Image.Image:
+    """Convert any PIL image safely to 8-bit RGB without clipping 16-bit HDR or blackened alpha."""
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+
+    if im.mode in ("I", "I;16", "I;16B", "I;16L", "F"):
+        import numpy as np
+
+        arr = np.asarray(im, dtype=np.float32)
+        if arr.size == 0:
+            return Image.new("RGB", im.size, (0, 0, 0))
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+        lo = float(arr.min())
+        hi = float(arr.max())
+        if hi > lo:
+            scaled = ((arr - lo) / (hi - lo) * 255.0).clip(0.0, 255.0).astype(np.uint8)
+        else:
+            scaled = np.zeros(arr.shape, dtype=np.uint8)
+        return Image.fromarray(scaled, mode="L").convert("RGB")
+
+    return im if im.mode == "RGB" else im.convert("RGB")
+
+
+def atomic_replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, base_delay_s: float = 0.05) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows file locks cleanly."""
+    import os
+
+    last_err: OSError | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as err:
+            last_err = err
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(base_delay_s * (attempt + 1))
+        except OSError as err:
+            last_err = err
+            if os.name == "nt" and attempt + 1 < attempts:
+                time.sleep(base_delay_s * (attempt + 1))
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+
+
+def extract_non_opaque_alpha(im: Image.Image) -> Image.Image | None:
+    """Return a copy of the alpha band if the image has partial/full transparency (`alpha < 255`)."""
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        try:
+            alpha = rgba.split()[-1]
+            a_min, _ = alpha.getextrema()
+            if a_min < 255:
+                return alpha.copy()
+        finally:
+            rgba.close()
+    return None
+
+
+def reattach_alpha_band(
+    rgb_img: Image.Image,
+    alpha_band: Image.Image | None,
+    save_format: str | None,
+) -> Image.Image:
+    """Re-attach preserved alpha channel when saving to an alpha-capable format (`PNG`/`WEBP`)."""
+    if alpha_band is not None and save_format in {"PNG", "WEBP"}:
+        rgba = rgb_img.convert("RGBA")
+        rgba.putalpha(alpha_band)
+        return rgba
+    return rgb_img
+
+
+def load_image(path: Path | str, *, preserve_alpha: bool = False) -> Image.Image:
+    """Load an image file, verify data integrity, handle EXIF orientation, and normalize mode.
+
+    Args:
+        preserve_alpha: If True, keep transparent images in ``RGBA`` instead of flattening to ``RGB``.
 
     Raises:
         ValueError: If file is missing or 0 bytes.
@@ -30,6 +111,10 @@ def load_image(path: Path | str) -> Image.Image:
     with Image.open(p) as raw_img:
         img = ImageOps.exif_transpose(raw_img)
         img.load()  # Force reading all image chunks to detect truncation or byte corruption immediately
+        if preserve_alpha and (
+            img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+        ):
+            return img.convert("RGBA")
         return img.convert("RGB")
 
 

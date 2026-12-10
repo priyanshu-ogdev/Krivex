@@ -423,6 +423,7 @@ def main() -> int:
         encode_vae_latents_qwen_or_standard,
         infer_lora_config_from_checkpoint,
         resolve_lora_target_modules,
+        save_peft_adapter_config_if_missing,
     )
     from krivex_training.polish.dpo_loss import (
         apply_exponential_dpo_shift,
@@ -821,21 +822,15 @@ def main() -> int:
             save_fn = getattr(type(policy_pipe), "save_lora_weights", None)
             if callable(save_fn):
                 save_fn(save_directory=save_dir, transformer_lora_layers=transformer_lora_layers)
-                # Persist PEFT metadata (rank, alpha, use_dora, use_rslora) alongside Diffusers weights
-                # so downstream loaders and Stage 3 distillation never suffer rslora scale collapse.
-                cfg_obj = (unwrapped.peft_config or {}).get(adapter_name) if hasattr(unwrapped, "peft_config") else None
-                adapter_cfg_file = Path(save_dir) / "adapter_config.json"
-                if cfg_obj is not None and not adapter_cfg_file.is_file():
-                    cfg_payload = {
-                        "peft_type": "LORA",
-                        "r": int(getattr(cfg_obj, "r", args.lora_rank)),
-                        "lora_alpha": int(getattr(cfg_obj, "lora_alpha", _alpha)),
-                        "use_dora": bool(getattr(cfg_obj, "use_dora", args.use_dora)),
-                        "use_rslora": bool(getattr(cfg_obj, "use_rslora", args.use_rslora)),
-                        "target_modules": sorted(getattr(cfg_obj, "target_modules", []) or []),
-                    }
-                    Path(save_dir).mkdir(parents=True, exist_ok=True)
-                    adapter_cfg_file.write_text(json.dumps(cfg_payload, indent=2) + "\n", encoding="utf-8")
+                save_peft_adapter_config_if_missing(
+                    save_dir,
+                    unwrapped,
+                    adapter_name=adapter_name,
+                    fallback_rank=int(args.lora_rank),
+                    fallback_alpha=int(_alpha),
+                    fallback_use_dora=bool(args.use_dora),
+                    fallback_use_rslora=bool(args.use_rslora),
+                )
             else:
                 unwrapped.save_pretrained(save_dir)
 

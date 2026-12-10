@@ -1,132 +1,81 @@
-# data-forge ↔ training Sync Design
+# Data-Forge <-> Training <-> Evaluation Sync Architecture
 
-> **Scope correction (2026-10-13).** This file documents data-field and
-> directory contracts; it does not establish that the workspace currently
-> contains a nonzero paired wireframe→screenshot corpus. RICO/CLAY structure
-> records and Polish image pairs are separate products. The pair manifest,
-> source-disjoint split, hashes, and count receipt required before training
-> are specified in [`docs/research/FINAL_ARCHITECTURE_VERDICT.md`](../research/FINAL_ARCHITECTURE_VERDICT.md).
+> **Status:** Active production bridge specification (`polish_qwen_image21`, `dpo_alignment`, `eval_external`).
 
-This is the verified contract between `data-forge`'s export stage
-(`data_forge.stages.s12_model_data_export.ModelDataExportStage`) and
-`krivex_training.data_forge_bridge`'s three sync scripts. Every field and
-path below was checked against real, running code on both sides in the
-same session this doc was written — not just cross-referenced as text.
+## 1. Authoritative Dataflow Boundary
 
-## Directory contract
+Data-Forge produces self-contained, immutable artifacts inside `DATA_ROOT/model_data/` and `DATA_ROOT/preference_pairs/`:
 
-`data-forge` writes to `<DATA_ROOT>/model_data/`:
+1. **Supervised Fine-Tuning (`model_data/polish_qwen_image21/` -> `training/src/krivex_training/polish/precompute_qwen_shards.py`):**
+   - `scripts/data-forge/sync_to_training.py` and `krivex_training/data_forge_bridge/sync_polish_qwen.py` link `model_data/polish_qwen_image21/` into `./data/qwen_image21_pairs/` and generate split-isolated Parquet shards via `prepare_qwen_pairs_from_manifest(...)` (`split == "train"` vs `"validation"`, strictly enforcing Stage 9 `source_disjoint` `source_group` separation).
+   - `precompute_qwen_shards.py` packs each unique `(condition_sha256, target_sha256, caption, bucket)` into `.safetensors` NVMe cache shards over the **12-bucket `SWEET_SPOT_UI_BUCKETS`** manifold (`qwen_buckets.py`), reusing Stage 8 `latents` when bucket dimensions match and computing Qwen3-VL prompt embeddings with exact `(text_start, text_end)` spans for post-encoding CFG text dropout without breaking `<image1>` batch slots.
+   - Clean unblurred preference winners (`<=2,500` train-only records from `preference_pairs/{pickapic_v2,hpdv2}`) are optionally Canny-bridged by `build_general_replay_records(...)` while strictly excluding `safety_rejected`, `quality_rejected`, `faces_blurred_* > 0`, `pii_detections`, redacted prompts, and `(0,0,0)` synthetic bars.
+2. **Spatial Loss-Masking & Caption Hygiene:**
+   - Stage 3.5 (`face_detected_at_x1_y1_x2_y2`) and Stage 5.5 (`text_pii_detected_at_x1_y1_x2_y2`) emit explicit pixel coordinates propagated through `manifest.jsonl` (`pii_detections`) and `manifest.db` into `dora_sota.py::pii_detections_to_latent_mask(...)`, zeroing out blurred face regions (with Gaussian halo margin) and repainted text-PII strips (with tight `4px` margin) in `loss_weight_mask` (`0=masked`, `1=clean`).
+   - `caption_hygiene.clean_training_caption(...)` and `precompute_qwen_shards.py::_clean_caption_for_training(...)` strip Stage 3.5 `"obscured by a blur"` phrases and literal `[REDACTED]` markers from prompts and `expected_texts` without mutating clean UI descriptions.
+3. **Verifiable Rewards & Evaluation (`xywh` Coordinate Sync):**
+   - Stage 6 `StructureOutput` stores `[x1, y1, x2, y2]` (`xyxy`), which Stage 12 (`s12_model_data_export.py`), `precompute_qwen_shards.py` (`_xyxy_to_xywh_box`), and `run_evaluation.py` normalize to `[x, y, w, h]` with `"coord_format": "xywh"`.
+   - Both `training/src/krivex_training/polish/verifiable_rewards.py` (`_region_to_xywh`) and `inference/src/krivex_inference/verifiers/layout_iou.py` honor `"coord_format": "xyxy"` if encountered on legacy manifests while defaulting cleanly to `"xywh"`.
+4. **DPO Preference Alignment (`preference_pairs/{pickapic_v2,hpdv2}/`):**
+   - `train_dpo.py` reads Stage 1.6 + Stage 1.7 screened preference pair JSONs + images directly (`dedup_status="unique"`, `safety_tier="safe"`, `pii_scrubbed=true`, `text_pii_scrubbed=true`), using Stage 1.6 `face_detections_{a,b}` and Stage 1.7 `text_pii_detections_{a,b}` / `pii_detections` for spatial loss masking without requiring Stage 8.5 pre-encoded latents.
+5. **External Benchmark Suites (`model_data/eval_external/` & `heldout/external_eval/`):**
+   - `scripts/eval/run_evaluation.py` consumes held-out `polish_qwen_image21/manifest.jsonl` (`validation` split only) plus `eval_external/` (`magicbrush`, `taste`, `screenspot`, `ui_vision`, `partiprompts`). Note: if `ui_vision` lacks JSON/Parquet metadata annotations on disk, `run_evaluation.py` restricts `ui_vision` to reference-free/distributional metrics.
 
-```
-model_data/
-├── sketch_tier_maskgit/
-│   ├── images/                 <- scrubbed images, linked
-│   ├── vq_tokens/               <- data-forge's own VQ tokens (NOT consumed —
-│   │                                see "Why re-tokenize" below)
-│   ├── captions.jsonl           <- {record_id, caption, image_filename}
-│   └── manifest_summary.json
-├── polish_zimage_turbo/
-│   ├── images/
-│   ├── latents/                 <- data-forge's own Z-Image latents (NOT
-│   │                                consumed — official training script
-│   │                                computes its own)
-│   ├── captions.jsonl           <- same shape as above
-│   └── manifest_summary.json
-├── dpo_alignment/
-│   ├── general/{pickapic_v2,hpdv2}/
-│   └── domain/{designsense_10k,designpref}/
-├── planner_rag_corpus/
-│   └── uicrit_critiques.jsonl   <- {record_id, image_path, critique_output}
-└── eval_external/
-```
+---
 
-`data-forge` also writes to `<DATA_ROOT>/preference_pairs/<source>/` —
-this is what `sync_dpo_pairs.py` actually reads (NOT `dpo_alignment/`,
-which is data-forge's own already-encoded-latent export for its own
-Diffusion-DPO training; the sync bridge re-derives everything from the
-raw pair JSON + images instead, for the same "re-encode rather than trust
-a possibly-mismatched pre-encoding" reason as the sketch/polish sync
-below).
+## 2. Synchronized Schema & Artifact Contracts
 
-## Field 1: `image_filename` — the actual join key
+### 2.1 `model_data/polish_qwen_image21/manifest.jsonl` Row Contract
 
-**The bug this fixes, and why it matters**: `record_id` in `captions.jsonl`
-is a random `uuid4` (see `data_forge.manifest.Manifest.create_record`),
-completely unrelated to the linked image's on-disk filename (named after
-the original fetch-time file, e.g. `rico_core_0000042.png`). An earlier
-revision of both `sync_sketch_tier.py` and `sync_polish_default.py`
-assumed `image_filename.stem == record_id` — true of neither in a real
-export. That produced **empty captions for 100% of synced records**, with
-no error anywhere, because the lookup just silently missed.
+| Field | Producer (`s12`) | Consumer Usage & Validation |
+|---|---|---|
+| `record_id`, `source_record_id`, `source_group` | `s12_model_data_export.py` | Enforces Stage 9 `source_disjoint` split identity (no `_rep*` in `validation`) |
+| `condition_image`, `target_image`, `image` | `s12_model_data_export.py` | Relative paths (`conditions/<id>.png`, `targets/<id>.png`); target & condition SHA-256 verified distinct |
+| `caption`, `prompt` | `clean_training_caption(...)` | Sanitized prompt with Stage 3.5 blur phrases & `[REDACTED]` stripped |
+| `qwen_image_latent`, `qwen_latent_sha256` | `s08` + `s12` | `[1, 64, 1, H/16, W/16]` pre-encoded target latents reused when matching `SWEET_SPOT_UI_BUCKETS` |
+| `pii_detections` | `s03_5`, `s05_5` | Spatial `face_detected_at_*` & `text_pii_detected_at_*` tags projected into `loss_weight_mask` (`0=masked, 1=clean`) |
+| `expected_texts` | `s12` (cleaned `ocr_output`) | Non-redacted legible text strings checked by DBNet/SVTR `verifiable_rewards.py` & `run_evaluation.py` |
+| `expected_regions` | `s12` (converted `structure_output`) | List of `{"bbox": [x, y, w, h], "coord_format": "xywh", "type": "..."}` aligned to `LayoutIoUVerifier` |
 
-Fixed on both sides: data-forge's `captions.jsonl` entries now carry the
-real linked filename directly (`image_filename`), and both sync scripts
-join on that field instead of guessing. Verified end-to-end: a real
-`ModelDataExportStage.run()` call producing a record with `record_id =
-"e397461e-f3d3-42b9-bd0d-b39ba90addd2"` and `image_filename =
-"rico_core_0000042.png"` was fed directly into real `sync_sketch_tier.py`/
-`sync_polish_default.py` code, and the caption came through correctly.
+### 2.2 NVMe Precomputation Shard Schema (`precompute_qwen_shards.py`)
 
-Both sync scripts still handle a pre-fix (`image_filename`-less)
-data-forge export gracefully — falls back to the old stem-matching
-behavior with a loud warning, rather than crashing.
+Each `.safetensors` file under `cache/tensors/<prefix>/<cache_key>.safetensors` stores:
+- `target_latent`, `condition_latent`: `[64, 1, H/16, W/16]` `bfloat16` latents in `SWEET_SPOT_UI_BUCKETS` (`(1024,1024)` through `(672,1536)` / `(1664,640)`).
+- `prompt_embeds`, `prompt_embeds_mask`, `text_start`, `text_end`: exact post-encoding Qwen3-VL embeddings and CFG dropout boundaries.
+- `loss_weight_mask`: optional `[1, H/16, W/16]` `uint8` keep-mask (omitted when all spatial pixels are clean -> `0` bytes overhead).
 
-## Field 2: preference-pair metadata
+### 2.3 Cross-Layer Training <-> Inference <-> Eval Parity Matrix
 
-`preference_pairs/<source>/<pair_id>.json`:
-```json
-{
-  "pair_id": "pickapic_v2_0000001",
-  "prompt": "a red button",
-  "image_a": "pickapic_v2_0000001_a.png",
-  "image_b": "pickapic_v2_0000001_b.png",
-  "preferred": "a",
-  "origin": "pickapic_v2",
-  "label_source": "human",
-  "dedup_status": "unique",
-  "pii_scrubbed": false,
-  "safety_tier": "safe"
-}
-```
+| Layer Boundary | Synchronized Contract | Enforcing Modules & Guards |
+|---|---|---|
+| **DoRA + rsLoRA Adapter Geometry** | `use_dora=True`, `use_rslora=True`, `rank`/`lora_alpha` persisted verbatim in `adapter_config.json`, auto-resolved by checkpoint inspector | `dora_sota.py` (`infer_lora_config_from_checkpoint`), `polish_backend_qwen.py`, `train_sft_dora.py`, `train_post_sft.py`, `train_dpo.py`, `train_cfm_distill.py` |
+| **Qwen-Image-2.1 5D VAE & Transformer Call** | 5D `[B, C, 1, H, W]` RGBA tensors, per-channel `latents_mean` / `latents_std`, `img_shapes`, `img_mask` | `precompute_qwen_shards.py`, `train_sft_dora.py`, `train_post_sft.py`, `train_dpo.py`, `train_cfm_distill.py`, `polish_backend_qwen.py` |
+| **Dual-Adapter Memory Sharing** | Single `QwenImage21Transformer2DModel` holding frozen `"sft_ref"` + trainable `"policy"` adapters (saves ~14 GB VRAM vs dual transformers) | `train_post_sft.py`, `train_dpo.py` |
+| **Minimal Edit & Lock Preservation** | 25% partial-horizon low-$\sigma$ sampling (`[0.05, 0.40]`), masked Haar DWT + FFL, crisp binary pixel locks + optional Jacobi Poisson exterior harmony | `dora_sota.py`, `polish_backend_qwen.py`, `lock_preservation.py`, `run_evaluation.py` (`compute_exterior_preservation`) |
+| **Deterministic Reward & Benchmark Eval** | Non-VLM DBNet + SVTR (`rapidocr_onnxruntime`) OCR CER/NED, `xywh` Layout IoU, Laplacian/Haar edge sharpness, `CMMD` + `DINOv2` + `LPIPS` + bootstrap 95% CIs | `verifiable_rewards.py`, `layout_iou.py`, `run_evaluation.py` |
 
-`sync_dpo_pairs.py` only imports pairs with `dedup_status == "unique"` —
-matches `s01_6_preference_pairs.py`'s guarantee that this field is only
-set after dedup + face-blur + NSFW safety classification all pass.
-`origin` maps directly to `krivex_training.dpo.preference_store.
-VALID_SOURCES` — verified to contain the exact same four keys
-(`pickapic_v2`, `hpdv2`, `designsense_10k`, `designpref`) data-forge's
-`datasets.yaml` uses for its `preference_pair`/`hpdv2_ranked_list`
-download modes.
+### 2.4 Clean Portrait Replay & Contamination Guards (`build_general_replay_records`)
 
-## Field 3: RAG corpus
+When `--replay-preference-dir` is enabled for SFT DoRA (`precompute_qwen_shards.py`), up to `max_records=2500` winners from `preference_pairs/{pickapic_v2,hpdv2}` are curated into `split: "train"` pairs with Canny white-canvas wireframes (`_synthesize_canny_wireframe`):
+- **Metadata Gates:** requires `dedup_status == "unique"`, `safety_tier == "safe"`, `pii_scrubbed is True`, `text_pii_scrubbed is True`, `preferred in ("a", "b")`, and no `safety_rejected` / `quality_rejected`.
+- **Blur & Redaction Guards:** rejects any winner where `faces_blurred_{pref} > 0`, `face_detections_{pref}` is non-empty, `text_pii_detections_{pref}` is non-empty, `pii_detections` is populated, the prompt contains `[REDACTED]` or privacy-blur commentary (`_has_blur_commentary_or_redaction`), or `_has_pure_black_redaction_bar` detects localized `(0, 0, 0)` Stage 1.7 strips.
 
-`planner_rag_corpus/uicrit_critiques.jsonl` — `{record_id, image_path,
-critique_output}`, where `critique_output` has `critique_source`,
-`overall_score`, four `<dimension>_score`/`<dimension>_note` pairs (all
-four `_note` fields are identical duplicates of the same truncated
-`critique_text` — UICrit's real rubric doesn't map 1:1 onto them),
-`suggested_edits`, `raw_fields`. `krivex_inference.backends.planner_rag.
-UICritRAGIndex` reads exactly this shape — verified directly against
-`data_forge.data.uicrit_ingest.to_critique_output_dict`, the actual
-function that produces it.
+### 2.5 Synchronization Runbook (`krivex-gpu` Before Stage 8 / Stage 12 / Training)
 
-## Why re-tokenize/re-encode instead of trusting data-forge's precomputed artifacts
-
-Two different, real reasons, one per tier:
-
-1. **Sketch tier**: data-forge's VQ tokenizer (Open-MAGVIT2) has an
-   unverified `.encode()`/`.decode()` wrapper — its own `engine.py` raises
-   `RuntimeError` on purpose rather than silently loading a checkpoint
-   that hasn't been confirmed to actually work. `krivex_training.sketch`
-   uses a different, real, working tokenizer (`boris/vqgan_f16_16384`).
-   Rather than pretend these are interchangeable, `sync_sketch_tier.py`
-   re-tokenizes the raw images through the working tokenizer.
-2. **Polish default (Z-Image-Turbo)**: the *official* diffusers training
-   script (`train_dreambooth_lora_z_image.py`) takes raw images via
-   `--instance_data_dir` and computes its own latents internally — it has
-   no documented flag for consuming externally precomputed latents. So
-   data-forge's `latents/` folder has no real consumer; `images/` does.
-
-Both of these are the reason `data-forge`'s `s12_model_data_export.py`
-links `images/` alongside its own already-processed artifacts, not just
-the processed artifacts alone.
+1. Wait for active Phase 4 (`PID 10` + `PID 43`) on `krivex-gpu` to complete `s05`–`s06` and `s05_5`.
+2. Commit locally and pull sealed `main` onto `krivex-gpu` so updated `s08_encoding.py`, `s12_model_data_export.py`, `caption_hygiene.py`, `wireframe_renderer.py`, `precompute_qwen_shards.py`, `dora_sota.py`, `verifiable_rewards.py`, and `run_evaluation.py` are active.
+3. Verify `python scripts/data-forge/audit_registry.py` and `python scripts/training/audit_training_pipeline.py` exit `0`.
+4. Run downstream stages and build split-isolated Parquet pairs via `prepare_qwen_pairs_from_manifest`:
+   ```bash
+   DATA_ROOT=/mnt/c/Users/Student/Krivex/data_krivex python scripts/data-forge/run_ui_s3_to_s12.py --downstream-only
+   python scripts/data-forge/sync_to_training.py --target polish_qwen_image21
+   python scripts/training/write_qwen_image21_manifest.py
+   ```
+   `audit_prepared_dataset(prepared_dir)` confirms `train`/`validation` split parity before shard precomputation.
+5. Precompute deduplicated NVMe shards and launch Linux SFT DoRA + optional Post-SFT / CFM stages:
+   ```bash
+   bash scripts/training/run_sft_dora_linux.sh
+   python -m krivex_training.polish.train_post_sft --config training/configs/polish_qwen_image21_nft.yaml
+   python -m krivex_training.polish.train_cfm_distill --config training/configs/cfm_distill_qwen_image21.yaml
+   ```
+6. Evaluate held-out splits and external suites (`scripts/eval/run_evaluation.py --benchmark magicbrush|partiprompts|taste|screenspot|ui_vision`), keeping synthetic and live verification receipts strictly separated (`tests/training/test_eval_harness_standards.py`).

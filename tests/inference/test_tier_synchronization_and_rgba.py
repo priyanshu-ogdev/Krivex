@@ -2423,6 +2423,39 @@ def test_crop_and_paste_localized_facial_preservation():
     assert score >= 0.999
 
 
+def test_inference_renderer_depth2_buttons_do_not_trigger_modal_scrim(tmp_path):
+    """Buttons with z_index >= 20 in inference LayoutRenderer must not paint dark modal scrims."""
+    from krivex_inference.layout_ir import BBox, LayoutIR, LayoutNode
+    from krivex_inference.layout_renderer import render_wireframe
+    from PIL import Image
+
+    layout = LayoutIR(
+        canvas_width=512,
+        canvas_height=512,
+        nodes=[
+            LayoutNode(
+                id="root",
+                type="container",
+                bbox=BBox(x1=0.0, y1=0.0, x2=1.0, y2=1.0),
+                parent=None,
+                z_index=-1,
+                style_tokens={"style": "light"},
+            ),
+            LayoutNode(
+                id="btn_deep",
+                type="button",
+                bbox=BBox(x1=0.2, y1=0.6, x2=0.6, y2=0.75),
+                parent="root",
+                z_index=25,
+                text="Continue",
+            ),
+        ],
+    )
+    out = render_wireframe(layout, tmp_path / "inf_nested_light.png", style="light")
+    with Image.open(out) as img:
+        assert img.getpixel((2, 2)) == (248, 250, 252)
+
+
 
 
 

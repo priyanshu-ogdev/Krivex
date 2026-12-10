@@ -13,7 +13,6 @@ Vulnerabilities Resolved:
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from typing import Any, ClassVar
 
 from data_forge.config import PipelineConfig
@@ -25,6 +24,10 @@ from data_forge.manifest import Manifest
 from data_forge.orchestrator import register_stage
 from data_forge.stages.base import Stage, StageResult
 from data_forge.utils.caption_hints import resolve_caption_hint
+from data_forge.utils.caption_hygiene import (
+    clean_training_caption,
+    has_privacy_blur_commentary,
+)
 from data_forge.utils.path_safety import resolve_data_path
 
 log = get_logger("stages.s05")
@@ -102,8 +105,19 @@ class RecaptionStage(Stage):
                             caption_out = await tier1.generate_caption(img_path, source_caption_hint=hint)
                     else:
                         caption_out = await tier1.generate_caption(img_path, source_caption_hint=hint)
-                    if caption_out is not None and not is_refusal_caption(getattr(caption_out, "caption", None)):
-                        break
+                    if caption_out is not None:
+                        raw_cap = getattr(caption_out, "caption", None)
+                        if has_privacy_blur_commentary(raw_cap):
+                            if attempt == 0 and max_retries > 0:
+                                log.info("caption_retry_blur_commentary", record_id=rec.id)
+                                caption_out = None
+                                continue
+                            cleaned_cap = clean_training_caption(raw_cap)
+                            if cleaned_cap and not is_refusal_caption(cleaned_cap):
+                                caption_out = caption_out.model_copy(update={"caption": cleaned_cap})
+                                break
+                        elif not is_refusal_caption(raw_cap):
+                            break
                     caption_out = None
                 except Exception as e:
                     log.warning("caption_inference_error", record_id=rec.id, attempt=attempt, error=str(e))

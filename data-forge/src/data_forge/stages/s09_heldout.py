@@ -102,30 +102,63 @@ class HeldoutStage(Stage):
                     ds_to_groups[str(rec.source_dataset or "unknown")].append(source_identity)
                 by_source[source_identity].append(rec)
 
+            # Query DB-wide committed split identities so chunked/resumed Stage 9 runs
+            # never assign the same source_group_id into opposite splits across chunks.
+            existing_splits: dict[str, str] = {}
+            if hasattr(manifest, "_conn") and manifest._conn is not None:
+                try:
+                    from types import SimpleNamespace
+
+                    rows = manifest._conn.execute(
+                        "SELECT id, source_dataset, source_group_id, status "
+                        "FROM records WHERE status IN ('heldout', 'training_pool', 'audited')"
+                    ).fetchall()
+                    for row in rows:
+                        gid = source_split_identity(
+                            SimpleNamespace(
+                                id=row["id"],
+                                source_dataset=row["source_dataset"],
+                                source_group_id=row["source_group_id"],
+                            )
+                        )
+                        st = row["status"]
+                        if st == "heldout":
+                            existing_splits[gid] = "heldout"
+                        elif gid not in existing_splits:
+                            existing_splits[gid] = "training_pool"
+                except Exception:
+                    existing_splits = {}
+
+            for g, recs_in_g in by_source.items():
+                statuses = {r.status for r in recs_in_g}
+                if "heldout" in statuses:
+                    existing_splits[g] = "heldout"
+                elif ("training_pool" in statuses or "audited" in statuses) and g not in existing_splits:
+                    existing_splits[g] = "training_pool"
+
             target_count = max(1, int(len(encoded) * fraction))
             selected_count = 0
             has_multi_group_ds = any(len(groups) >= 2 for groups in ds_to_groups.values())
 
             if not has_multi_group_ds:
-                source_order = sorted(by_source)
-                rng.shuffle(source_order)
-                for source_identity in source_order:
-                    heldout_source_identities.append(source_identity)
-                    selected_count += len(by_source[source_identity])
-                    heldout_ids.update(rec.id for rec in by_source[source_identity])
-                    if selected_count >= target_count:
-                        break
+                for g in sorted(by_source):
+                    if existing_splits.get(g) == "heldout":
+                        heldout_source_identities.append(g)
+                        heldout_ids.update(rec.id for rec in by_source[g])
+                        selected_count += len(by_source[g])
+                if selected_count < target_count:
+                    source_order = [g for g in sorted(by_source) if g not in existing_splits]
+                    rng.shuffle(source_order)
+                    for source_identity in source_order:
+                        heldout_source_identities.append(source_identity)
+                        selected_count += len(by_source[source_identity])
+                        heldout_ids.update(rec.id for rec in by_source[source_identity])
+                        if selected_count >= target_count:
+                            break
             else:
                 # Preserve existing heldout/training_pool commitments per source_identity on resume
-                existing_splits: dict[str, str] = {}
-                for g, recs_in_g in by_source.items():
-                    statuses = {r.status for r in recs_in_g}
-                    if "heldout" in statuses:
-                        existing_splits[g] = "heldout"
-                    elif "training_pool" in statuses:
-                        existing_splits[g] = "training_pool"
                 for g, split_name in existing_splits.items():
-                    if split_name == "heldout":
+                    if split_name == "heldout" and g in by_source:
                         heldout_source_identities.append(g)
                         heldout_ids.update(rec.id for rec in by_source[g])
                         selected_count += len(by_source[g])
@@ -203,8 +236,20 @@ class HeldoutStage(Stage):
                             break
         else:
             for _key, stratum in strata.items():
-                n_heldout = max(1, int(len(stratum) * fraction))
-                selected = rng.sample(stratum, min(n_heldout, len(stratum)))
+                already_held = [r for r in stratum if r.status == "heldout"]
+                already_train = [r for r in stratum if r.status == "training_pool"]
+                fresh = [r for r in stratum if r.status == "encoded"]
+                for r in already_held:
+                    heldout_ids.add(r.id)
+                target_h = max(1, int(len(stratum) * fraction))
+                need_h = max(0, target_h - len(already_held))
+                if not already_held and not already_train and fresh:
+                    n_heldout = max(1, int(len(fresh) * fraction))
+                    selected = rng.sample(fresh, min(n_heldout, len(fresh)))
+                elif need_h > 0 and fresh:
+                    selected = rng.sample(fresh, min(need_h, len(fresh)))
+                else:
+                    selected = []
                 for rec in selected:
                     heldout_ids.add(rec.id)
 

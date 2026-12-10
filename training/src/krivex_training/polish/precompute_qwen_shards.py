@@ -21,6 +21,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import re
 import sys
 from collections import defaultdict
 from contextlib import nullcontext
@@ -48,6 +49,147 @@ from .qwen_trainer_contract import (
 )
 
 log = logging.getLogger("krivex_training.polish.precompute_qwen_shards")
+
+_FALLBACK_BLUR_MODIFIER = (
+    r"(?:(?:semi-)?transparent|subtle|soft|heavy|light|privacy|gaussian|protective|pixelated)?\s*"
+    r"(?:blur(?:red|ring)?(?:\s+(?:effect|overlay|filter|patch|region|area))?|pixelation|mosaic)"
+)
+_FALLBACK_PERSON_SUBJECT = (
+    r"(?:(?:a|an|the|his|her|their|this|that|each|some|both|all|visible|lower|upper|entire|smiling|"
+    r"person'?s|user'?s|woman'?s|man'?s|model'?s|subject'?s?|subjects'?|individual'?s|people'?s)\s+){0,4}"
+    r"(?:faces?|portraits?|heads?|identit(?:y|ies)|features?)"
+)
+_FALLBACK_BLUR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        rf"(?:,\s*(?:and|though|while|although|whereas|where|with|whose)\s+|;\s*|\bwhere\s+|\bwhose\s+|\bwith\s+)?"
+        rf"(?:the\s+)?{_FALLBACK_PERSON_SUBJECT}\s+"
+        rf"(?:(?:is|are|was|were|appears?|looks?|seems?)\s+)?"
+        rf"(?:partially\s+|heavily\s+|intentionally\s+|completely\s+|slightly\s+)?"
+        rf"(?:obscured|hidden|covered|concealed|masked)\s+by\s+"
+        rf"(?:a\s+|an\s+)?(?:[\w-]+\s+){{0,3}}{_FALLBACK_BLUR_MODIFIER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?:,\s*(?:and|though|while|although|whereas|where|with|whose)\s+|;\s*|\bwith\s+)?"
+        rf"{_FALLBACK_PERSON_SUBJECT}\s+"
+        rf"(?:(?:is|are|was|were)\s+)?"
+        rf"(?:partially\s+|heavily\s+|intentionally\s+|completely\s+)?"
+        rf"(?:blurred(?:\s+out)?|pixelated|obscured)\s+for\s+(?:privacy|anonymity)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:,\s*(?:and|with)\s+|;\s*)?(?:with\s+)?(?:a\s+|an\s+)?(?:[\w-]+\s+){0,2}"
+        r"(?:privacy\s+blur|gaussian\s+blur|blurred\s+(?:overlay|effect|patch|area))\s+"
+        r"(?:obscuring|covering|masking|hiding|over|applied\s+to)\s+"
+        r"(?:the\s+|his\s+|her\s+|their\s+|a\s+)?"
+        r"(?:faces?|portraits?|heads?|features?|identit(?:y|ies))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:,\s*(?:and|with)\s+|;\s*)?(?:partially\s+|heavily\s+|intentionally\s+)?obscured\s+by\s+"
+        r"(?:a\s+|an\s+)?(?:[\w-]+\s+){0,3}blur(?:ring)?(?:\s+(?:effect|overlay|filter|patch|region|area))?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:,\s*(?:and|with)\s+|;\s*)?\b(?:with\s+(?:a|an|his|her|their)\s+)?blurred[- ]out\s+"
+        r"(?:faces?|portraits?|heads?|identit(?:y|ies))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:,\s*|;\s*)?\b(?:whose\s+)?(?:faces?|portraits?|heads?|identit(?:y|ies))\s+"
+        r"(?:is|are)\s+(?:partially\s+|completely\s+)?blurred(?:\s+out)?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:,\s*|;\s*)?\b(?:face\s+is\s+blurred|blurred\s+(?:out\s+)?for\s+privacy|privacy[- ]blurred(?:\s+face)?)\b",
+        re.IGNORECASE,
+    ),
+)
+_FALLBACK_REDACTED_RE = re.compile(
+    r"(?:\b(?:reading|showing|displaying|labeled|saying|titled)\s+)?['\"]?\s*\[REDACTED\]\s*['\"]?",
+    re.IGNORECASE,
+)
+
+
+def _clean_caption_for_training(text: Any, *, fallback: str = "") -> str:
+    """Strip Stage 3.5 privacy-blur commentary and literal `[REDACTED]` tokens for training."""
+    raw = str(text or "").strip()
+    if not raw:
+        return fallback
+    try:
+        from data_forge.utils.caption_hygiene import clean_training_caption
+
+        return clean_training_caption(raw, fallback=fallback)
+    except ImportError:
+        cleaned = raw
+        for pat in _FALLBACK_BLUR_PATTERNS:
+            cleaned = pat.sub("", cleaned)
+        cleaned = _FALLBACK_REDACTED_RE.sub("", cleaned)
+        cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+        cleaned = re.sub(r"([,;:])\s*([,.;:!?])", r"\2", cleaned)
+        cleaned = re.sub(r"^[,;:\s-]+", "", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+        return cleaned or fallback
+
+
+def _has_blur_commentary_or_redaction(text: str) -> bool:
+    """Detect explicit `[REDACTED]` markers or blur commentary in replay prompts."""
+    if not text:
+        return False
+    if "[redacted]" in text.lower():
+        return True
+    try:
+        from data_forge.utils.caption_hygiene import has_privacy_blur_commentary
+
+        return has_privacy_blur_commentary(text)
+    except ImportError:
+        return any(pat.search(text) for pat in _FALLBACK_BLUR_PATTERNS)
+
+
+def _has_pure_black_redaction_bar(image_path: Path) -> bool:
+    """Detect solid `(0, 0, 0)` rectangular redaction bars stamped by Stage 1.7 text redaction."""
+    import numpy as np
+
+    try:
+        with Image.open(image_path) as im:
+            rgb = ImageOps.exif_transpose(im).convert("RGB")
+            w, h = rgb.size
+            if min(w, h) < 64:
+                return True
+            arr = np.asarray(rgb, dtype=np.uint8)
+        black_mask = (arr[:, :, 0] <= 1) & (arr[:, :, 1] <= 1) & (arr[:, :, 2] <= 1)
+        black_frac = float(black_mask.mean())
+        # Ignore full-black dark canvases or single-pixel noise; flag localized synthetic bars (>= 32x12 px).
+        if not (0.002 <= black_frac <= 0.45):
+            return False
+        # Integral sum via sliding row/col density: find contiguous zero runs of >= 32 cols in >= 12 rows.
+        row_runs = (black_mask.sum(axis=1) >= 32)
+        if int(row_runs.sum()) < 12:
+            return False
+        col_runs = (black_mask.sum(axis=0) >= 12)
+        return int(col_runs.sum()) >= 32
+    except OSError:
+        return True
+
+
+def _xyxy_to_xywh_box(raw_bbox: Any) -> list[float] | None:
+    """Normalize `[x1, y1, x2, y2]` schema elements into `[x, y, w, h]` in `[0.0, 1.0]`."""
+    if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+        return None
+    try:
+        c = [float(v) for v in raw_bbox]
+    except (TypeError, ValueError):
+        return None
+    if max(c) > 2.0:
+        div = max(1000.0, max(c))
+        c = [v / div for v in c]
+    x1, x2 = sorted((max(0.0, min(1.0, c[0])), max(0.0, min(1.0, c[2]))))
+    y1, y2 = sorted((max(0.0, min(1.0, c[1])), max(0.0, min(1.0, c[3]))))
+    bw = round(x2 - x1, 4)
+    bh = round(y2 - y1, 4)
+    if bw <= 0.0 or bh <= 0.0:
+        return None
+    return [round(x1, 4), round(y1, 4), bw, bh]
 
 
 def _pil_to_vae_tensor(img: Image.Image) -> torch.Tensor:
@@ -119,27 +261,38 @@ def _load_receipt_and_db_annotations(
     """Load optional per-record `pii_detections`, `expected_texts`, and `expected_regions` read-only."""
     annotations: dict[str, dict[str, Any]] = {}
     receipt_path = dataset_dir / "dataset_receipt.json"
+    candidate_manifests: list[Path] = []
     if receipt_path.is_file():
         try:
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-            src_manifest = Path(str(receipt.get("manifest_path") or ""))
-            if not src_manifest.is_file():
-                src_manifest = dataset_dir / str(receipt.get("manifest_path") or "")
-            if src_manifest.is_file():
-                for line in src_manifest.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    rec = json.loads(line)
-                    rid = str(rec.get("record_id") or "")
-                    if not rid:
-                        continue
-                    ann: dict[str, Any] = {}
-                    for k in ("pii_detections", "expected_texts", "expected_regions"):
-                        if rec.get(k):
-                            ann[k] = rec[k]
-                    if ann:
-                        annotations[rid] = ann
+            raw_m = str(receipt.get("manifest_path") or "").strip()
+            if raw_m:
+                m_path = Path(raw_m)
+                candidate_manifests.append(m_path)
+                if not m_path.is_absolute():
+                    candidate_manifests.append(dataset_dir / raw_m)
+                candidate_manifests.append(dataset_dir / m_path.name)
+        except (OSError, ValueError) as exc:
+            log.warning("receipt_manifest_annotation_read_skipped", extra={"error": str(exc)})
+    candidate_manifests.append(dataset_dir / "manifest.jsonl")
+
+    src_manifest = next((p for p in candidate_manifests if p.is_file()), None)
+    if src_manifest is not None:
+        try:
+            for line in src_manifest.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                rid = str(rec.get("record_id") or "")
+                if not rid:
+                    continue
+                ann: dict[str, Any] = {}
+                for k in ("pii_detections", "expected_texts", "expected_regions"):
+                    if rec.get(k):
+                        ann[k] = rec[k]
+                if ann:
+                    annotations[rid] = ann
         except (OSError, ValueError) as exc:
             log.warning("receipt_manifest_annotation_read_skipped", extra={"error": str(exc)})
 
@@ -170,21 +323,30 @@ def _load_receipt_and_db_annotations(
                         regs = parsed_ocr.get("text_regions") if isinstance(parsed_ocr, dict) else None
                         if isinstance(regs, list):
                             texts = [
-                                str(r.get("text") or "").strip()
+                                _clean_caption_for_training(r.get("text"))
                                 for r in regs
-                                if isinstance(r, dict) and str(r.get("text") or "").strip()
+                                if isinstance(r, dict)
                             ]
+                            texts = [t for t in texts if t]
                             if texts:
                                 ann["expected_texts"] = texts[:32]
                     if "expected_regions" not in ann and struct_j and struct_j not in ("null", "{}"):
                         parsed_struct = json.loads(struct_j)
                         elems = parsed_struct.get("elements") if isinstance(parsed_struct, dict) else None
                         if isinstance(elems, list):
-                            boxes = [
-                                {"bbox": el["bbox"], "type": str(el.get("type") or "element")}
-                                for el in elems
-                                if isinstance(el, dict) and isinstance(el.get("bbox"), list) and len(el["bbox"]) == 4
-                            ]
+                            boxes: list[dict[str, Any]] = []
+                            for el in elems:
+                                if not isinstance(el, dict):
+                                    continue
+                                xywh = _xyxy_to_xywh_box(el.get("bbox"))
+                                if xywh is not None:
+                                    boxes.append(
+                                        {
+                                            "bbox": xywh,
+                                            "coord_format": "xywh",
+                                            "type": str(el.get("type") or "element"),
+                                        }
+                                    )
                             if boxes:
                                 ann["expected_regions"] = boxes[:48]
             except (OSError, ValueError, sqlite3.Error) as exc:
@@ -290,10 +452,20 @@ def build_general_replay_records(
                 or meta.get("safety_tier") != "safe"
                 or meta.get("pii_scrubbed") is not True
                 or meta.get("text_pii_scrubbed") is not True
+                or meta.get("safety_rejected")
+                or meta.get("quality_rejected")
             ):
                 continue
             pref = meta.get("preferred")
             if pref not in ("a", "b"):
+                continue
+            # Never replay blurry-face or PII-redacted DPO winners when seeking crisp visual/face priors.
+            if (
+                int(meta.get(f"faces_blurred_{pref}") or 0) > 0
+                or bool(meta.get(f"face_detections_{pref}"))
+                or bool(meta.get(f"text_pii_detections_{pref}"))
+                or bool(meta.get("pii_detections"))
+            ):
                 continue
             chosen_name = meta.get("image_a") if pref == "a" else meta.get("image_b")
             if not isinstance(chosen_name, str) or not chosen_name or Path(chosen_name).name != chosen_name:
@@ -301,7 +473,10 @@ def build_general_replay_records(
             chosen_path = sub / chosen_name
             if not chosen_path.is_file():
                 continue
-            prompt = str(meta.get("prompt") or "").strip()
+            raw_prompt = str(meta.get("prompt") or "").strip()
+            if not raw_prompt or _has_blur_commentary_or_redaction(raw_prompt):
+                continue
+            prompt = _clean_caption_for_training(raw_prompt)
             if not prompt:
                 continue
             lower_p = prompt.lower()
@@ -326,6 +501,8 @@ def build_general_replay_records(
         if len(replay_records) >= max_records:
             break
         chosen_p: Path = item["chosen_path"]
+        if _has_pure_black_redaction_bar(chosen_p):
+            continue
         wire_p = wire_dir / f"{item['pair_id']}.png"
         if not _synthesize_canny_wireframe(chosen_p, wire_p):
             continue
@@ -368,9 +545,9 @@ def load_manifest_records(
                 continue
             row = json.loads(line)
             row["_split_dir"] = str(split_dir)
-            rid = str(row.get("record_id") or row["pair_id"].split("_rep")[0])
-            if rid in annotations:
-                ann = annotations[rid]
+            raw_rid = str(row.get("record_id") or row["pair_id"])
+            ann = annotations.get(raw_rid) or annotations.get(raw_rid.split("_rep")[0])
+            if ann:
                 if "pii_detections" in ann and "pii_detections" not in row:
                     row["pii_detections"] = ann["pii_detections"]
                 if "expected_texts" in ann and "expected_texts" not in row:
@@ -397,7 +574,7 @@ def build_cache_index(
         split_dir_raw = str(row.get("_split_dir") or "")
         cond_path = Path(row["condition_image"]) if not split_dir_raw else (Path(split_dir_raw) / row["condition_image"])
         tgt_path = Path(row["image"]) if not split_dir_raw else (Path(split_dir_raw) / row["image"])
-        caption = str(row.get("caption") or "").strip() or "a polished production UI screen"
+        caption = _clean_caption_for_training(row.get("caption"), fallback="a polished production UI screen")
 
         with Image.open(tgt_path) as im:
             w, h = im.size
@@ -526,6 +703,7 @@ def _valid_cached_shard(
     expected_bw: int,
     *,
     require_prompts: bool = True,
+    require_pii_checked: bool = False,
 ) -> bool:
     from safetensors import safe_open
 
@@ -540,6 +718,8 @@ def _valid_cached_shard(
             if "target_latent" not in keys or "condition_latent" not in keys:
                 return False
             if require_prompts and ("prompt_embeds" not in keys or "image_pad_mask" not in keys):
+                return False
+            if require_pii_checked and meta.get("pii_checked") != "1" and "loss_weight_mask" not in keys:
                 return False
         return True
     except (OSError, ValueError, KeyError, SafetensorError):
@@ -771,7 +951,8 @@ def run_precompute(
     for spec in unique_specs.values():
         bh, bw = spec["bucket_h"], spec["bucket_w"]
         shard_path = out_dir / spec["shard_rel"]
-        if not _valid_cached_shard(shard_path, bh, bw, require_prompts=True):
+        has_pii = bool(spec.get("pii_detections"))
+        if not _valid_cached_shard(shard_path, bh, bw, require_prompts=True, require_pii_checked=has_pii):
             missing_text[(bh, bw)].append(spec)
 
     if missing_text:
@@ -883,6 +1064,7 @@ def run_precompute(
                                 "cache_key": spec["cache_key"],
                                 "text_start": str(t_start),
                                 "text_end": str(t_end),
+                                "pii_checked": "1",
                             },
                         )
                         tmp_p.replace(shard_p)

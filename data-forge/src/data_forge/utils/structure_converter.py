@@ -302,12 +302,16 @@ def structure_to_layout_ir(
         t = _strip_redaction_markers(str(r_dict.get("text", "")).strip())
         bb = _sanitize_bbox(r_dict.get("bbox"))
         if t and bb:
+            role_val = str(r_dict.get("role") or "").strip().lower()
+            size_val = str(r_dict.get("font_size_class") or "").strip().lower()
             ocr_regions.append({
                 "text": t,
                 "bbox": bb,
                 "cx": (bb[0] + bb[2]) / 2.0,
                 "cy": (bb[1] + bb[3]) / 2.0,
                 "area": (bb[2] - bb[0]) * (bb[3] - bb[1]),
+                "role": role_val,
+                "font_size_class": size_val,
             })
 
     # Step 2: Recursively flatten structure tree with depth-aware z-indexing,
@@ -400,7 +404,9 @@ def structure_to_layout_ir(
 
     # Fallback: if no structural elements were extracted (e.g. freeform poster or dense document),
     # synthesize text layout blocks directly from OCR text regions so wireframe conditioning stays populated.
+    seeded_from_ocr = False
     if not flat_nodes and ocr_regions:
+        seeded_from_ocr = True
         for region in ocr_regions[:60]:
             node_id = f"ocr_node_{node_counter}"
             node_counter += 1
@@ -416,6 +422,8 @@ def structure_to_layout_ir(
                 "is_leaf": True,
                 "area": region["area"],
                 "matched_texts": [(region["cy"], region["cx"], region["text"])],
+                "ocr_role": region.get("role", ""),
+                "font_size_class": region.get("font_size_class", ""),
             })
 
     # Step 3: Verbatim OCR Spatial Fusion
@@ -423,7 +431,7 @@ def structure_to_layout_ir(
     # regions inside containers/cards/lists/tables/images as exact-bbox spatial text nodes
     # layered strictly above enclosing backgrounds.
     unmatched_ocr_nodes: list[dict[str, Any]] = []
-    for region in ocr_regions:
+    for region in ([] if seeded_from_ocr else ocr_regions):
         cx, cy = region["cx"], region["cy"]
         best_candidate: dict[str, Any] | None = None
         smallest_area = float("inf")
@@ -444,6 +452,10 @@ def structure_to_layout_ir(
 
         if best_candidate is not None:
             best_candidate["matched_texts"].append((region["cy"], region["cx"], region["text"]))
+            if region.get("role") and not best_candidate.get("ocr_role"):
+                best_candidate["ocr_role"] = region["role"]
+            if region.get("font_size_class") and not best_candidate.get("font_size_class"):
+                best_candidate["font_size_class"] = region["font_size_class"]
         else:
             node_id = f"ocr_fallback_{node_counter}"
             node_counter += 1
@@ -459,6 +471,8 @@ def structure_to_layout_ir(
                 "is_leaf": True,
                 "area": region["area"],
                 "matched_texts": [(region["cy"], region["cx"], region["text"])],
+                "ocr_role": region.get("role", ""),
+                "font_size_class": region.get("font_size_class", ""),
             })
 
     if unmatched_ocr_nodes:
@@ -504,6 +518,12 @@ def structure_to_layout_ir(
         if final_text and len(final_text) > 4000:
             final_text = final_text[:4000]
 
+        tokens: dict[str, Any] = {"depth": node["depth"]}
+        if node.get("ocr_role"):
+            tokens["ocr_role"] = node["ocr_role"]
+        if node.get("font_size_class"):
+            tokens["font_size_class"] = node["font_size_class"]
+
         layout_nodes.append(
             LayoutNode(
                 id=node["id"],
@@ -512,7 +532,7 @@ def structure_to_layout_ir(
                 parent=node["parent"],
                 z_index=node["z_index"],
                 text=final_text if final_text else None,
-                style_tokens={"depth": node["depth"]},
+                style_tokens=tokens,
             )
         )
 

@@ -80,17 +80,37 @@ class StructureStage(Stage):
                     background_style="image",
                 ).model_dump()
 
-            # Prefer a source-provided hierarchy when it already conforms to canonical schema
-            if not config.strict_vlm_no_fallback and isinstance(rec.source_structure, dict):
-                valid_source, source_errors = validator.validate_structure(rec.source_structure)
-                if valid_source:
-                    return {
-                        "id": rec.id,
-                        "status": "structured",
-                        "out": rec.source_structure,
-                        "source_structure_reused": True,
-                    }
-                log.info("source_structure_not_canonical", record_id=rec.id, errors=source_errors[:2])
+            # Prefer a source-provided hierarchy only when schema-valid, non-empty, and orientation-aligned
+            if (
+                not config.strict_vlm_no_fallback
+                and isinstance(rec.source_structure, dict)
+                and bool(rec.source_structure.get("elements"))
+            ):
+                orientation_aligned = True
+                rw = int(getattr(rec, "image_width", 0) or 0)
+                rh = int(getattr(rec, "image_height", 0) or 0)
+                if rw > 0 and rh > 0 and rw != rh and img_path is not None:
+                    try:
+                        from PIL import Image as _PILImage
+
+                        with _PILImage.open(img_path) as _im:
+                            aw, ah = _im.size
+                        if aw > 0 and ah > 0 and (rw > rh) != (aw > ah):
+                            orientation_aligned = False
+                    except Exception:
+                        orientation_aligned = True
+                if orientation_aligned:
+                    valid_source, source_errors = validator.validate_structure(rec.source_structure)
+                    if valid_source:
+                        return {
+                            "id": rec.id,
+                            "status": "structured",
+                            "out": rec.source_structure,
+                            "source_structure_reused": True,
+                        }
+                    log.info("source_structure_not_canonical", record_id=rec.id, errors=source_errors[:2])
+                else:
+                    log.info("source_structure_exif_orientation_mismatch", record_id=rec.id)
 
             cached_payload: tuple[str, str] | None = None
             if supports_payload and img_path is not None:

@@ -233,3 +233,97 @@ def test_baseline_comparison_and_anti_degradation_gate(tmp_path: Path, monkeypat
     assert base_json["checkpoint"] == "Qwen/Qwen-Image-2.1 (zero-shot base)"
     assert ft_json["baseline_comparison"]["regression_gate_passed"] is True
     assert "48gb_baseline" in cmp_json["profiles"]
+
+
+def test_external_benchmark_loaders_and_stage12_eval_mirror(tmp_path: Path) -> None:
+    import io
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from data_forge.stages.s12_model_data_export import _EVAL_ONLY_SOURCES
+
+    assert {"taste", "partiprompts", "screenspot", "ui_vision", "magicbrush"}.issubset(set(_EVAL_ONLY_SOURCES))
+
+    # 1. PartiPrompts TSV
+    pp_dir = tmp_path / "partiprompts"
+    pp_dir.mkdir()
+    (pp_dir / "PartiPrompts.tsv").write_text(
+        "Prompt\tCategory\tChallenge\tNote\n"
+        "A dark SaaS analytics screen\tArtifacts\tBasic\tnone\n"
+        "Mobile banking home view\tDesign\tBasic\tnone\n",
+        encoding="utf-8",
+    )
+    pp = run_evaluation.load_external_benchmark_records("partiprompts", tmp_path, limit=5)
+    assert pp["prompts"] == ["A dark SaaS analytics screen", "Mobile banking home view"]
+
+    # 2. TASTE Parquet
+    taste_dir = tmp_path / "taste"
+    taste_dir.mkdir()
+    pq.write_table(
+        pa.table({"prompt_text": ["Poster with bold serif header", "Minimal card UI"]}),
+        taste_dir / "prompts.parquet",
+    )
+    ts = run_evaluation.load_external_benchmark_records("taste", tmp_path, limit=5)
+    assert ts["prompts"] == ["Poster with bold serif header", "Minimal card UI"]
+
+    # 3. MagicBrush Parquet
+    mb_dir = tmp_path / "magicbrush" / "data"
+    mb_dir.mkdir(parents=True)
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (20, 40, 80)).save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+    pq.write_table(
+        pa.table(
+            {
+                "instruction": ["Make the header button blue"],
+                "source_img": [{"bytes": img_bytes, "path": "src.png"}],
+                "target_img": [{"bytes": img_bytes, "path": "tgt.png"}],
+            }
+        ),
+        mb_dir / "test-00000-of-00001.parquet",
+    )
+    mb = run_evaluation.load_external_benchmark_records(
+        "magicbrush", tmp_path, limit=5, work_dir=tmp_path / "mat"
+    )
+    assert mb["prompts"] == ["Make the header button blue"]
+    assert len(mb["wireframes"]) == 1 and mb["wireframes"][0].is_file()
+    assert len(mb["targets"]) == 1 and mb["targets"][0].is_file()
+
+    # 4. UI-Vision image folder discovery
+    uiv_dir = tmp_path / "ui_vision" / "images" / "element_grounding"
+    uiv_dir.mkdir(parents=True)
+    Image.new("RGB", (64, 64), (240, 240, 240)).save(uiv_dir / "screen1.png")
+    uiv = run_evaluation.load_external_benchmark_records("ui_vision", tmp_path, limit=5)
+    assert len(uiv["targets"]) == 1 and "element grounding" in uiv["prompts"][0]
+
+    # 5. Heldout loader resolves `record_id` before falling back to filename stem
+    m_dir = tmp_path / "s12_export"
+    (m_dir / "conditions").mkdir(parents=True)
+    (m_dir / "targets").mkdir(parents=True)
+    ct_dir = tmp_path / "ct"
+    ct_dir.mkdir(parents=True)
+    c_p = m_dir / "conditions" / "renamed_cond.png"
+    t_p = m_dir / "targets" / "renamed_tgt.png"
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(c_p)
+    Image.new("RGB", (64, 64), (20, 40, 80)).save(t_p)
+    (ct_dir / "real-uuid-123.json").write_text(
+        json.dumps({"layout": {"elements": [{"type": "button", "bbox": [0.1, 0.2, 0.5, 0.4], "label": "Submit"}]}}),
+        encoding="utf-8",
+    )
+    manifest_p = m_dir / "manifest.jsonl"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "record_id": "real-uuid-123",
+                "split": "validation",
+                "condition_image": "conditions/renamed_cond.png",
+                "target_image": "targets/renamed_tgt.png",
+                "caption": "Form screen",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    loaded = run_evaluation.load_heldout_manifest_records(manifest_p, ct_dir, limit=5)
+    assert loaded["expected_texts"] == [["Submit"]]
+    assert loaded["expected_regions"] == [[{"bbox": [0.1, 0.2, 0.4, 0.2], "coord_format": "xywh"}]]

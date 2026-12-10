@@ -22,8 +22,8 @@
             "enum": ["heading", "body", "button_label", "input_placeholder", "menu_item", "tab_label", "status_text", "caption", "tooltip", "error_message", "notification", "other"]
           },
           "font_size_class": {
-            "type": "string",
-            "enum": ["small", "medium", "large", "xlarge"]
+            "type": ["string", "null"],
+            "enum": ["small", "medium", "large", "xlarge", null]
           }
         }
       }

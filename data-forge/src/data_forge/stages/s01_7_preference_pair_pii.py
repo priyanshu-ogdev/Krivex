@@ -29,6 +29,7 @@ from data_forge.stages.s05_5_pii_text_redact import (
     _contains_phone_number,
     _redact_phone_numbers,
 )
+from data_forge.utils.image_utils import to_normalized_rgb
 from data_forge.utils.text_gate import TextPresenceGate
 
 log = get_logger("stages.s01_7")
@@ -80,6 +81,10 @@ def _redact_image(path: Path, regions: list[dict[str, Any]], patterns: dict[str,
         if x2 <= x1 or y2 <= y1:
             return False, matched
         draw.rectangle((x1, y1, x2, y2), fill=(0, 0, 0))
+        matched.append(
+            f"text_pii_detected_at_{int(math.floor(x1))}_{int(math.floor(y1))}_"
+            f"{int(math.ceil(x2))}_{int(math.ceil(y2))}"
+        )
 
     temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.redacting")
     try:
@@ -118,7 +123,7 @@ def _inspect_pair_image_bytes(
                 return None, True, None
 
             if need_gate or encode_payload:
-                rgb_im = ImageOps.exif_transpose(raw_im).convert("RGB")
+                rgb_im = to_normalized_rgb(ImageOps.exif_transpose(raw_im))
                 gray = rgb_im.convert("L") if (min_std > 0.0 or min_edge_sharpness > 0.0) else None
             else:
                 gray = raw_im.convert("L")
@@ -194,7 +199,15 @@ class PreferencePairPIIStage(Stage):
         if not raw_patterns:
             raise ValueError("Preference-pair PII scrub requires at least one configured detection pattern")
         for secret_name, secret_pat in _DEFAULT_TEXT_PII_PATTERNS.items():
-            if secret_name in {"aws_access_key", "github_token", "api_bearer_key", "slack_token"}:
+            if secret_name in {
+                "aws_access_key",
+                "github_token",
+                "api_bearer_key",
+                "slack_token",
+                "google_api_key",
+                "jwt_token",
+                "pem_private_key",
+            }:
                 raw_patterns.setdefault(secret_name, secret_pat.pattern)
         patterns: dict[str, re.Pattern] = {}
         for name, pattern in raw_patterns.items():
@@ -390,14 +403,32 @@ class PreferencePairPIIStage(Stage):
         ) -> tuple[bool, str | None]:
             try:
                 detections: list[str] = []
-                targets = ((pa, regions_a),) if pa == pb else ((pa, regions_a), (pb, regions_b))
-                for image_path, regs in targets:
-                    success, found = _redact_image(image_path, regs, patterns)
+                preserved_pii = [str(x) for x in (meta.get("pii_detections") or []) if str(x)]
+                found_a: list[str] = []
+                found_b: list[str] = []
+                if pa == pb:
+                    success, found = _redact_image(pa, regions_a, patterns)
                     if not success:
                         raise RuntimeError("PII was detected without a valid redaction region")
+                    found_a = found
+                    found_b = list(found)
                     detections.extend(found)
+                else:
+                    for side_label, image_path, regs in (("a", pa, regions_a), ("b", pb, regions_b)):
+                        success, found = _redact_image(image_path, regs, patterns)
+                        if not success:
+                            raise RuntimeError("PII was detected without a valid redaction region")
+                        if side_label == "a":
+                            found_a = found
+                        else:
+                            found_b = found
+                        detections.extend(found)
                 sanitized = _sanitize(meta)
-                sanitized["pii_detections"] = sorted(set(detections))
+                if found_a:
+                    sanitized["text_pii_detections_a"] = sorted(set(found_a))
+                if found_b:
+                    sanitized["text_pii_detections_b"] = sorted(set(found_b))
+                sanitized["pii_detections"] = sorted(set(preserved_pii + detections))
                 sanitized["text_pii_scrubbed"] = True
                 _write_meta_atomic(meta_path, sanitized)
                 return True, None

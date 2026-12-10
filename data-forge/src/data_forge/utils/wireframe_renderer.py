@@ -19,13 +19,14 @@ from pathlib import Path
 from typing import Any
 
 from data_forge.logging_setup import get_logger
+from data_forge.utils.caption_hygiene import has_redaction_marker
 from data_forge.utils.path_safety import resolve_data_path
 from data_forge.utils.structure_converter import LayoutIR, structure_to_layout_ir
 
 log = get_logger("utils.wireframe_renderer")
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
     _HAS_PIL = True
 except ImportError:
     Image = None
@@ -42,7 +43,7 @@ def _compute_renderer_hash() -> str:
         fp = asset_dir / name
         if fp.exists():
             hasher.update(fp.read_bytes())
-    hasher.update(b"krivex.layout_renderer.v2.2.border_luma_polarity_measured_wrap_hidpi_modal_fix")
+    hasher.update(b"krivex.layout_renderer.v2.4.ocr_typo_hierarchy")
     return hasher.hexdigest()
 
 
@@ -263,7 +264,7 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
             radius = min(8, h // 2)
             draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=accent_color)
             label = (node.text or "").strip()
-            if label:
+            if label and not has_redaction_marker(label):
                 btn_text_fill = "#FFFFFF" if not is_dark or accent_color != "#FFFFFF" else "#0F172A"
                 btn_font = fonts["button"]
                 try:
@@ -283,7 +284,7 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
             radius = min(6, max(2, h // 2))
             draw.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=surface_color, outline=accent_color, width=1)
             label = (node.text or "").strip()
-            if label:
+            if label and not has_redaction_marker(label):
                 badge_font = fonts["badge"]
                 draw.text((x1 + 6, y1 + max(2, (h - 12) // 2)), label[:30], fill=accent_color, font=badge_font)
             continue
@@ -292,7 +293,7 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
         elif node_type == "input":
             draw.rounded_rectangle((x1, y1, x2, y2), radius=4, fill=surface_color, outline=border_color, width=1)
             label = (node.text or node.content_ref or "").strip()
-            if label:
+            if label and not has_redaction_marker(label):
                 input_font = fonts["caption"]
                 draw.text((x1 + 8, y1 + max(2, (h - 14) // 2)), label[:60], fill="#94A3B8", font=input_font)
             continue
@@ -326,13 +327,22 @@ def render_wireframe(layout: LayoutIR, output_path: str | Path, *, style: str = 
 
         # Render Typographic Footprint for Text / Labels with TrueType Hierarchy
         label = node.text or node.content_ref or ""
+        if has_redaction_marker(label):
+            label = ""
         if label and node_type not in ("container", "card", "list", "table", "region"):
             avail_w = max(16, w - 16)
-            if node_type in ("headline", "title") or y1 < int(0.20 * canvas_h):
+            node_tokens = getattr(node, "style_tokens", None) or {}
+            font_cls = str(node_tokens.get("font_size_class") or "").lower()
+            ocr_role = str(node_tokens.get("ocr_role") or "").lower()
+            if font_cls == "xlarge":
                 font_candidates = [fonts["display"], fonts["title"], fonts["header"]]
-            elif node_type in ("subhead",):
+            elif font_cls == "large" or ocr_role == "heading" or node_type in ("headline", "title") or y1 < int(0.20 * canvas_h):
+                font_candidates = [fonts["display"], fonts["title"], fonts["header"]]
+            elif node_type in ("subhead",) or ocr_role == "menu_item":
                 font_candidates = [fonts["header"], fonts["body"]]
-            elif node_type in ("caption", "badge"):
+            elif ocr_role == "button_label":
+                font_candidates = [fonts["button"], fonts["body"]]
+            elif font_cls == "small" or node_type in ("caption", "badge") or ocr_role in ("caption", "status_text", "tooltip"):
                 font_candidates = [fonts["caption"], fonts["badge"]]
             else:
                 font_candidates = [fonts["body"], fonts["caption"]]
@@ -411,9 +421,14 @@ def synthesize_record_wireframe(rec: Any, config: Any, output_path: Path | None 
         img_path = resolve_data_path(config.data_root, rec.scrubbed_image_path)
         if not img_path.is_file():
             return None
-        with Image.open(img_path) as target_img:
-            target_w, target_h = target_img.size
-            border_polarity = _infer_border_polarity(target_img)
+        with Image.open(img_path) as raw_target:
+            target_img = ImageOps.exif_transpose(raw_target)
+            try:
+                target_w, target_h = target_img.size
+                border_polarity = _infer_border_polarity(target_img)
+            finally:
+                if target_img is not raw_target:
+                    target_img.close()
     except Exception as exc:
         log.warning("target_image_open_failed", record_id=rec.id, error=str(exc))
         return None
@@ -452,7 +467,17 @@ def synthesize_record_wireframe(rec: Any, config: Any, output_path: Path | None 
         output_path = wireframes_dir / f"{rec.id}.png"
 
     try:
-        return render_wireframe(layout, output_path, style=wf_style)
+        rendered_path = render_wireframe(layout, output_path, style=wf_style)
+        with Image.open(rendered_path) as check_img:
+            extrema = check_img.convert("RGB").getextrema()
+        if all(lo == hi for lo, hi in extrema):
+            log.warning("wireframe_blank_output_discarded", record_id=rec.id, path=str(rendered_path))
+            try:
+                rendered_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        return rendered_path
     except Exception as exc:
         log.error("wireframe_synthesis_failed", record_id=rec.id, error=str(exc))
         return None

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-from pathlib import Path
 from typing import Any, ClassVar
 
 from data_forge.config import PipelineConfig
@@ -14,6 +13,7 @@ from data_forge.logging_setup import get_logger
 from data_forge.manifest import Manifest
 from data_forge.orchestrator import register_stage
 from data_forge.stages.base import Stage, StageResult
+from data_forge.utils.path_safety import resolve_data_path
 
 log = get_logger("stages.s04")
 
@@ -48,8 +48,10 @@ class SafetyStage(Stage):
             raw_path = rec.scrubbed_image_path or rec.image_path
             if not raw_path:
                 return {"id": rec.id, "status": "excluded_failed", "reason": "No image path specified", "exclusion_reason": "image_missing"}
-            p = Path(str(raw_path).replace("\\", "/"))
-            img_path = p if p.is_absolute() else (config.data_root / p)
+            try:
+                img_path = resolve_data_path(config.data_root, raw_path)
+            except (OSError, ValueError):
+                return {"id": rec.id, "status": "excluded_failed", "reason": "Invalid image path", "exclusion_reason": "image_missing"}
             if supports_payload_arg:
                 exists_ok, cached_payload = await asyncio.to_thread(
                     cache.stat_and_get_payload, img_path, max_dimension=768

@@ -147,3 +147,70 @@ def test_locked_regions_are_half_open_and_reject_ambiguous_input():
     assert result.getpixel((5, 5)) == (0, 255, 0)
     with pytest.raises(ValueError, match="mixes normalized and absolute"):
         backend._apply_locked_regions(source, rendered, [{"bbox": [0.2, 0.2, 3, 3]}])
+
+
+def test_validate_and_load_lora_applies_rslora_from_manifest_without_adapter_config(tmp_path, monkeypatch):
+    import torch
+    from safetensors.torch import save_file
+
+    adapter = tmp_path / "adapter_rslora"
+    adapter.mkdir()
+    save_file(
+        {
+            "transformer.transformer_blocks.0.attn.to_q.lora_A.weight": torch.zeros((128, 64)),
+            "transformer.transformer_blocks.0.attn.to_q.lora_B.weight": torch.zeros((64, 128)),
+            "transformer.transformer_blocks.0.attn.to_q.lora_magnitude_vector": torch.ones((64,)),
+        },
+        str(adapter / "pytorch_lora_weights.safetensors"),
+    )
+    (adapter / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "base_model": "Qwen/Qwen-Image-2.1",
+                "pipeline": "QwenImage21Pipeline",
+                "conditioning": "image",
+                "rank": 128,
+                "lora_alpha": 24,
+                "use_dora": True,
+                "use_rslora": True,
+                "lora_target_modules": ["to_q"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured: dict[str, object] = {}
+
+    class FakeTransformer:
+        def named_modules(self):
+            yield "transformer_blocks.0.attn.to_q", object()
+
+        def add_adapter(self, cfg, adapter_name="default"):
+            captured["cfg"] = cfg
+            captured["adapter_name"] = adapter_name
+
+        def set_adapter(self, name):
+            captured["active_adapter"] = name
+
+    class FakePipe:
+        transformer = FakeTransformer()
+        diffusers_loaded = False
+
+        def load_lora_weights(self, path):
+            self.diffusers_loaded = True
+
+    import peft
+
+    monkeypatch.setattr(peft, "set_peft_model_state_dict", lambda model, state, adapter_name="default": captured.setdefault("state_keys", sorted(state.keys())))
+
+    backend = QwenImage21Backend(_spec(), lora_adapter_path=str(adapter), strict=False)
+    pipe = FakePipe()
+    backend._validate_and_load_lora(pipe, str(adapter))
+
+    assert pipe.diffusers_loaded is False
+    cfg = captured["cfg"]
+    assert isinstance(cfg, peft.LoraConfig)
+    assert (cfg.r, cfg.lora_alpha, cfg.use_dora, cfg.use_rslora) == (128, 24, True, True)
+    assert captured["active_adapter"] == "default"
+    assert "transformer_blocks.0.attn.to_q.lora_A.weight" in captured["state_keys"]

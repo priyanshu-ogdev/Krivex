@@ -11,6 +11,7 @@ import asyncio
 import concurrent.futures
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import time
@@ -34,6 +35,7 @@ from data_forge.utils.image_utils import (
     normalize_for_vae,
     pad_to_multiple,
     resize_for_model,
+    to_normalized_rgb,
 )
 from data_forge.utils.path_safety import resolve_data_path
 
@@ -50,21 +52,27 @@ log = get_logger("stages.s08")
 
 
 _VERTICAL_WEB_UI_DATASETS = frozenset({"figma2code"})
+# Keep aligned 1:1 with training/src/krivex_training/polish/qwen_buckets.py::SWEET_SPOT_UI_BUCKETS
 _QWEN_ASPECT_BUCKETS: tuple[tuple[int, int], ...] = (
     (1024, 1024),
-    (768, 1344),
-    (1344, 768),
+    (768, 1376),
+    (800, 1280),
+    (896, 1184),
     (832, 1248),
+    (1184, 896),
+    (1216, 864),
     (1248, 832),
-    (896, 1152),
-    (1152, 896),
+    (1376, 768),
+    (1504, 672),
+    (1664, 640),
+    (672, 1536),
 )
 
 
 def _pick_qwen_bucket(h: int, w: int) -> tuple[int, int]:
-    """Select closest Qwen-Image-2.1 7-bucket (height, width) preserving aspect orientation."""
-    aspect = h / max(1, w)
-    return min(_QWEN_ASPECT_BUCKETS, key=lambda bh_bw: abs(aspect - (bh_bw[0] / bh_bw[1])))
+    """Select closest Qwen-Image-2.1 12-bucket (height, width) via symmetric log-aspect distance."""
+    aspect = max(1, h) / max(1, w)
+    return min(_QWEN_ASPECT_BUCKETS, key=lambda bh_bw: abs(math.log(aspect / (bh_bw[0] / bh_bw[1]))))
 
 
 def _prepare_qwen_rgba_pair(
@@ -75,13 +83,20 @@ def _prepare_qwen_rgba_pair(
     """Cover-resize & center-crop RGBA target (+ optional condition) cleanly to `[4, 1, H, W]` in `[-1, 1]`."""
     bh, bw = bucket_hw
 
-    def _fit_rgba(im: PILImage.Image) -> torch.Tensor:
+    def _fit_rgba(im: PILImage.Image, *, is_wireframe: bool) -> torch.Tensor:
         rgba = im if im.mode == "RGBA" else im.convert("RGBA")
         iw, ih = rgba.size
         scale = max(bh / max(1, ih), bw / max(1, iw))
         nw = max(bw, round(iw * scale))
         nh = max(bh, round(ih * scale))
-        resized = rgba.resize((nw, nh), PILImage.Resampling.BILINEAR)
+        if nw == iw and nh == ih:
+            resized = rgba
+        elif is_wireframe:
+            resized = rgba.resize((nw, nh), PILImage.Resampling.BICUBIC)
+        elif scale < 1.0:
+            resized = rgba.resize((nw, nh), PILImage.Resampling.LANCZOS)
+        else:
+            resized = rgba.resize((nw, nh), PILImage.Resampling.BICUBIC)
         left = max(0, (nw - bw) // 2)
         top = max(0, (nh - bh) // 2)
         cropped = resized.crop((left, top, left + bw, top + bh))
@@ -95,8 +110,8 @@ def _prepare_qwen_rgba_pair(
                 rgba.close()
         return t
 
-    tgt_tensor = _fit_rgba(target_img)
-    cond_tensor = _fit_rgba(cond_img) if cond_img is not None else None
+    tgt_tensor = _fit_rgba(target_img, is_wireframe=False)
+    cond_tensor = _fit_rgba(cond_img, is_wireframe=True) if cond_img is not None else None
     return tgt_tensor, cond_tensor
 
 
@@ -335,9 +350,24 @@ class EncodingStage(Stage):
             q_cfg = getattr(q_vae, "config", None)
             raw_q_mean = getattr(q_cfg, "latents_mean", None) if q_cfg is not None else None
             raw_q_std = getattr(q_cfg, "latents_std", None) if q_cfg is not None else None
-            if isinstance(raw_q_mean, (list, tuple)) and isinstance(raw_q_std, (list, tuple)) and len(raw_q_mean) == len(raw_q_std):
-                q_mean_t = torch.tensor(raw_q_mean, dtype=torch.float32).view(1, -1, 1, 1, 1)
-                q_inv_std_t = 1.0 / torch.tensor(raw_q_std, dtype=torch.float32).view(1, -1, 1, 1, 1)
+            if (
+                isinstance(raw_q_mean, (list, tuple))
+                and isinstance(raw_q_std, (list, tuple))
+                and len(raw_q_mean) == len(raw_q_std)
+                and len(raw_q_std) > 0
+            ):
+                q_mean_raw = torch.tensor(raw_q_mean, dtype=torch.float32)
+                q_std_raw = torch.tensor(raw_q_std, dtype=torch.float32)
+                if not (
+                    torch.isfinite(q_mean_raw).all()
+                    and torch.isfinite(q_std_raw).all()
+                    and (q_std_raw.abs() > 1e-8).all()
+                ):
+                    raise ValueError(
+                        "Invalid Qwen VAE latents_mean/latents_std normalization stats (non-finite or zero std)"
+                    )
+                q_mean_t = q_mean_raw.view(1, -1, 1, 1, 1)
+                q_inv_std_t = 1.0 / q_std_raw.view(1, -1, 1, 1, 1)
                 qwen_meta_tags["latent_normalized"] = "true"
             z_dim_cfg = getattr(q_cfg, "z_dim", None) if q_cfg is not None else None
             if z_dim_cfg is not None:
@@ -466,7 +496,7 @@ class EncodingStage(Stage):
                     }
 
                 try:
-                    image = load_image(img_path)
+                    image = load_image(img_path, preserve_alpha=True)
                 except UnidentifiedImageError:
                     return {
                         "type": "done",
@@ -503,34 +533,40 @@ class EncodingStage(Stage):
                 if not control_ok:
                     encoding_paths = {}
                     record_bytes = 0
-                    z_prep_img = resize_for_model(image, max_size=max_enc_size)
+                    z_prep_img = None
+                    if encode_zimage:
+                        z_rgb = image if image.mode == "RGB" else to_normalized_rgb(image)
+                        z_prep_img = resize_for_model(z_rgb, max_size=max_enc_size)
+                        if z_rgb is not image and z_rgb is not z_prep_img:
+                            z_rgb.close()
                     try:
                         control_data: dict[str, Any] = {
                             "layout": rec.structure_output,
                             "record_id": rec.id,
                         }
                         edges_rel_path = None
-                        if _HAS_OPENCV:
-                            try:
-                                img_array = np.array(z_prep_img.convert("L"))
-                                edges = cv2.Canny(img_array, canny_low, canny_high)
-                                temp_edges_path = edges_path.with_name(f".{edges_path.name}.tmp")
-                                edges_im = PILImage.fromarray(edges)
+                        if encode_zimage and z_prep_img is not None:
+                            if _HAS_OPENCV:
                                 try:
-                                    edges_im.save(temp_edges_path, format="PNG")
-                                    os.replace(temp_edges_path, edges_path)
-                                finally:
-                                    edges_im.close()
-                                    temp_edges_path.unlink(missing_ok=True)
-                                edges_rel_path = _rel(edges_path)
-                                record_bytes += edges_path.stat().st_size
-                            except Exception as e:
-                                log.warning("canny_compute_failed", record_id=rec.id, error=str(e))
-                        else:
-                            log.warning("canny_skipped_no_opencv", record_id=rec.id, note="opencv-python-headless not installed")
+                                    img_array = np.array(z_prep_img.convert("L"))
+                                    edges = cv2.Canny(img_array, canny_low, canny_high)
+                                    temp_edges_path = edges_path.with_name(f".{edges_path.name}.tmp")
+                                    edges_im = PILImage.fromarray(edges)
+                                    try:
+                                        edges_im.save(temp_edges_path, format="PNG")
+                                        os.replace(temp_edges_path, edges_path)
+                                    finally:
+                                        edges_im.close()
+                                        temp_edges_path.unlink(missing_ok=True)
+                                    edges_rel_path = _rel(edges_path)
+                                    record_bytes += edges_path.stat().st_size
+                                except Exception as e:
+                                    log.warning("canny_compute_failed", record_id=rec.id, error=str(e))
+                            else:
+                                log.warning("canny_skipped_no_opencv", record_id=rec.id, note="opencv-python-headless not installed")
 
                         control_data["canny_edges_path"] = edges_rel_path
-                        control_data["canny_thresholds"] = [canny_low, canny_high]
+                        control_data["canny_thresholds"] = [canny_low, canny_high] if encode_zimage else None
                         control_data["wireframe_renderer_hash"] = RENDERER_SPEC_HASH
 
                         _atomic_json(control_path, control_data)
@@ -552,7 +588,13 @@ class EncodingStage(Stage):
                         except Exception as e:
                             log.warning("wireframe_synthesis_failed", record_id=rec.id, error=str(e))
                 else:
-                    z_prep_img = resize_for_model(image, max_size=max_enc_size) if (encode_zimage and not z_ok) else None
+                    if encode_zimage and not z_ok:
+                        z_rgb = image if image.mode == "RGB" else to_normalized_rgb(image)
+                        z_prep_img = resize_for_model(z_rgb, max_size=max_enc_size)
+                        if z_rgb is not image and z_rgb is not z_prep_img:
+                            z_rgb.close()
+                    else:
+                        z_prep_img = None
 
                 z_tensor = None
                 z_res_wh = None
@@ -663,7 +705,7 @@ class EncodingStage(Stage):
                                 else:
                                     batch_latents = _extract_deterministic_latent(z_vae.encode(batch_tensor))
                             del batch_tensor
-                            for item, latent in zip(batch, batch_latents):
+                            for item, latent in zip(batch, batch_latents, strict=True):
                                 try:
                                     _atomic_latent(
                                         item["z_path"],

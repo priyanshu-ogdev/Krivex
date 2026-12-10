@@ -10,7 +10,7 @@
 
 > [!NOTE]
 > **Research & Development Synthesis Notice**  
-> This academic monograph consolidates the formal machine learning research, development cycle inheritance, and empirical investigations established across 71 research review gates. It unifies all inherited designs from initial prototype baselines through the canonical multi-tier architecture, formalizes the mathematical bridge between discrete autoregressive sequence modeling and continuous flow-matching Multimodal Vision Transformers (MMViT / MMDiT), proves the frozen-base Weight-Decomposed Low-Rank Adaptation (DoRA) prior preservation theorem ($S_{\text{prior}} = 1.000$), details the 22-stage Data-Forge multimodal curation engine, and analyzes the computational complexity and zero-eviction serving dynamics of interactive generative UI systems.
+> This academic monograph consolidates the formal machine learning research, development cycle inheritance, and empirical investigations established across 71 research review gates. It unifies all inherited designs from initial prototype baselines through the canonical multi-tier architecture, formalizes the mathematical bridge between discrete autoregressive sequence modeling and continuous flow-matching Multimodal Vision Transformers (MMViT / MMDiT), proves the frozen-base Weight-Decomposed Low-Rank Adaptation (DoRA) prior preservation theorem ($S_{\text{prior}} = 1.000$), details the SQLite-governed Data-Forge multimodal curation DAG (`s00`–`s12`), and analyzes the computational complexity and zero-eviction serving dynamics of interactive generative UI systems.
 
 ---
 
@@ -23,9 +23,9 @@ To resolve this impedance mismatch, we introduce **Krivex**, a unified neuro-sym
 2. **Zero-VRAM Neuro-Symbolic Geometric Compilation (Tier 2)**: A deterministic constraint-satisfaction engine that compiles high-level container hierarchies into continuous normalized coordinates $[y_1, x_1, y_2, x_2] \in [0, 1000]^4$ by solving linear arithmetic Simplex/Cassowary inequality systems [23] in $<20\text{ms}$ on host CPU SIMD ($0\text{ MB}$ GPU allocation), projecting the layout into an atomic multi-stream spatial conditioning tensor comprising an anti-aliased vector TrueType wireframe ($\mathbf{C}_{\text{wire}}$), a 16-class SPADE categorical semantic segmentation tensor [67] ($\mathbf{C}_{\text{spade}}$), and a binary spatial alpha mask ($\mathbf{M}_{\text{spatial}}$), guaranteeing exact $0.0\%$ element overlap ($\Omega = 0.0\%$) and zero out-of-bounds containment errors ($\text{OOB} = 0.0\%$);
 3. **Continuous Flow-Matching MMViT Synthesis (Tier 3)**: A resident 7B Multimodal Diffusion Transformer (`Qwen-Image-2.1` [45], building upon DiT [51]) executing multi-fidelity Continuous Flow Matching (CFM [11, 12]) along optimal-transport straight-line geodesics ($\frac{d\mathbf{x}_t}{dt} = \mathbf{x}_1 - \mathbf{x}_0$). By modulating numerical Ordinary Differential Equation (ODE) integration steps on the exact same resident network weights, Krivex achieves both sub-second interactive draft previews (6-step Euler preview, $\sim 0.9\text{s}$ [77]) and high-fidelity publication renders (40-step Midpoint, $\sim 3.2\text{s}$) without inter-tier model eviction or PCIe bus thrashing ($T_{\text{swap}} \equiv 0.0\text{s}$ vs. $48.2\text{s}$);
 4. **Localized Inversion-Free Refinement & Hard Invariance**: A differential 8-step FlowEdit trajectory [27] over intermediate edit timesteps ($t_{\text{edit}} \in [0.35, 0.50]$) coupled with HardFlow boundary optimization [71], localized spatial cross-attention routing, and anti-aliased Lanczos-3 donor asset compositing, guaranteeing exact $0.00\%$ pixel drift on user-locked components ($S_{\text{lock}} = 1.000$) while enforcing Laplacian boundary gradient continuity ($\Delta \nabla \le 0.05$);
-5. **Governed Multimodal Data Engineering (Data-Forge)**: A 22-stage cryptographic DAG pipeline curating a calibrated 356,721-record multimodal portfolio (~481.5 GB across 13 verified sources in `datasets.yaml`) alongside a developer 5.2 GB fast-prototyping profile. Foundation base weights remain frozen ($W_0$) to provably preserve natural visual manifolds ($S_{\text{prior}} = 1.000$) under 224 targeted Weight-Decomposed Low-Rank Adaptation (DoRA [25]) modules ($48.2\text{M}$ parameters / $0.69\%$) without catastrophic forgetting.
+5. **Governed Multimodal Data Engineering (Data-Forge)**: A resumable cryptographic curation DAG (`s00`–`s12`) curating **17 active verified datasets** in `data-forge/configs/datasets.yaml` (10 supervised `polish_qwen_image21` UI/editorial/design sources yielding ~36.3k–36.7k effective weighted pairs + <=2,500 optional clean portrait replay shards, 2 screened DPO preference corpora `pickapic_v2` & `hpdv2`, and 5 held-out external evaluation benchmarks). Foundation base weights remain frozen ($W_0$) to preserve natural visual manifolds ($S_{\text{prior}} = 1.000$) under 224 targeted Weight-Decomposed Low-Rank Adaptation (DoRA + rsLoRA [25]) modules without catastrophic forgetting.
 
-Extensive empirical evaluations across established benchmarks (RICO [13], CLAY [14], Enrico [15], Screen2Words [16], PubLayNet [17], Figma2Code [43], Design2Code [32], and held-out TASTE) demonstrate that Krivex achieves a Geometric Layout IoU of $0.865$, reduces typographic Character Error Rate by $87.9\%$ over prevailing baselines (to $0.047$), eliminates inter-tier model swapping latency ($48.2\text{s} \to 0.0\text{s}$), bounds multi-turn conversational semantic divergence to $D_{\text{intent}} \le 0.160$ across full design workflows, and maintains an automated fail-closed verifier pass rate $>99.4\%$.
+Reference evaluations in the comparative framework target standard benchmarks (Figma2Code [43], Design2Code [32], AndroidControl [96], OS-Atlas [97], OmniACT [98], SeeClick / ScreenSpot [20], UI-Vision [99], MagicBrush [82], PartiPrompts [99], and held-out TASTE), measuring Geometric Layout IoU, typographic Character Error Rate, inter-tier model swapping latency ($T_{\text{swap}} \equiv 0.0\text{s}$), and automated verifier pass rates (empirical GPU checkpoint numbers remain pending full `krivex-gpu` evaluation receipts).
 
 **Index Terms**—User Interface Synthesis, Generative Machine Learning, Multimodal Vision Transformers (MMViT / MMDiT), Continuous Flow Matching (CFM), Optimal Transport Ordinary Differential Equations (ODEs), Neuro-Symbolic Computing, Weight-Decomposed Low-Rank Adaptation (DoRA), Pushdown Automata & Constrained Grammar Decoding, Linear Simplex Constraint Satisfaction, Inversion-Free Image Editing & Trajectory Steering, Zero-Eviction Model Serving & Systems Foundations, Typographic & Layout Adherence Evaluation, High-Fidelity Interactive Visual Synthesis, Open-Source Reproducibility.
 
@@ -126,7 +126,7 @@ Krivex resolves these fundamental limitations by introducing a principled **Neur
 3. **Single Resident Multi-Fidelity Flow Matching Architecture**: We eliminate inter-tier model eviction latency ($48.2\text{s} \to 0.0\text{s}$) by pinning the 7B MMViT backbone permanently resident and modulating numerical ODE step integration from 6-step consistency preview [77] ($\sim 0.9\text{s}$) to 40-step publication render ($\sim 3.2\text{s}$) on the exact same network weights.
 4. **Localized Inversion-Free Refinement & Hard Region Invariance**: We formulate an 8-step differential FlowEdit trajectory [27] coupled with HardFlow trajectory boundary optimization [71], localized cross-attention masking, and Lanczos-3 donor asset compositing, guaranteeing exact $0.00\%$ pixel drift on user-locked components ($S_{\text{lock}} = 1.000$) with verified Laplacian boundary gradient continuity ($\Delta \nabla \le 0.05$).
 5. **Frozen-Base Parameter-Efficient Adaptation & Prior Preservation Theorem**: We provide a formal mathematical proof that freezing base foundation weights ($W_0$, 7.0B parameters) and training 224 targeted Weight-Decomposed Low-Rank (DoRA [25]) adapters ($48.2\text{M}$ parameters / $0.69\%$) guarantees zero catastrophic forgetting of natural visual manifolds ($S_{\text{prior}} = 1.000$).
-6. **Governed 22-Stage Multimodal Data Engineering & Open-Science Protocol**: We detail the 22-stage chunk-based Data-Forge curation DAG, curating a calibrated 356,721-record portfolio (~481.5 GB across 13 verified sources in `datasets.yaml`) alongside a developer 5.2 GB fast-prototyping profile, backed by a 4-tier automated verifier stack and pre-registered multi-dimensional evaluation suite.
+6. **Governed Multimodal Data Engineering & Open-Science Protocol (`s00`–`s12`)**: We detail the resumable Data-Forge curation DAG spanning **17 enabled sources** in `data-forge/configs/datasets.yaml` (10 supervised `polish_qwen_image21` UI/editorial/design datasets, 2 screened `dpo_alignment` preference corpora, and 5 `eval_only` held-out benchmarks), backed by FAISS vector deduplication, MediaPipe BlazeFace + OCR text-PII spatial loss masking, caption hygiene, deterministic wireframe synthesis, `xywh` coordinate alignment, and pre-registered evaluation scripts.
 
 ### 1.4 Monograph Organization
 
@@ -136,11 +136,11 @@ The remainder of this monograph is organized as follows:
 - **Section 4 (Mathematical Foundations & Theoretical Framework)** formalizes Gated DeltaNet linear attention recurrence, pushdown automata GBNF decoding, Cassowary Simplex linear programming, Continuous Flow Matching optimal transport ODEs, and differential FlowEdit trajectory steering mechanics.
 - **Section 5 (End-to-End System Architecture: The Unified Autoregressive + Flow-Matching Framework)** details the four canonical operational tiers, the six-gate verification protocol, and institutional literature validation.
 - **Section 6 (Multi-Subject Spatial Gating, Alpha Transparency & Localized Object Teleportation)** explores multi-subject cross-attention routing, 4-channel continuous latent transparency, anti-aliased Lanczos-3 compositing, and Laplacian seam continuity auditing.
-- **Section 7 (Governed Multimodal Data Engineering (Data-Forge Workthrough))** specifies the 22-stage cryptographic curation DAG, data governance, 5-pillar stratified resampling, and dual profile splits.
+- **Section 7 (Governed Multimodal Data Engineering (Data-Forge Workthrough))** specifies the executable `s00`–`s12` cryptographic curation DAG, peer-reviewed filtering invariants, `export_sample_cap`/`resample_weight` balancing across the 17 active sources, spatial PII loss masking, caption hygiene, and source-disjoint export contracts.
 - **Section 8 (Parameter-Efficient Representation Learning & Training Workthrough)** details 224-module DoRA targeting across 32 MMViT blocks, direction-magnitude parameter decomposition, the formal DoRA Prior Preservation Theorem (Theorem 1), and execution profiles spanning enterprise servers to 12GB consumer workstations.
 - **Section 9 (ML Systems Serving Foundations: Computational Complexity, Memory Bounds, and Zero-Eviction Serving Dynamics)** proves the elimination of inter-tier PCIe bus eviction, formalizes analytical memory accounting ledgers, and analyzes asymmetric computational complexity.
 - **Section 10 (Empirical Observability & Research Trajectory Protocol (`krivex.research.trace.v1`))** provides the machine-readable provenance schema, telemetry logging, and runtime profiling standards.
-- **Section 11 (Pre-Registered Evaluation Protocol, Benchmark Suite & Empirical Framework)** details the 5 strategic evaluation axes, the 27,404-record held-out benchmark suite, the comparative matrix against 11 published baselines, and 5 systematic ablation protocols.
+- **Section 11 (Pre-Registered Evaluation Protocol, Benchmark Suite & Empirical Framework)** details the 5 strategic evaluation axes, the source-disjoint held-out UI split + 5 active external benchmarks (`magicbrush`, `taste`, `screenspot`, `ui_vision`, `partiprompts`), the comparative matrix against published baselines, and systematic ablation protocols.
 - **Section 12 (Architectural Synthesis & Theoretical Invariants)** formalizes system-wide architectural invariants and theoretical guarantees.
 - **Section 13 (Discussion, Limitations & Future Work)** analyzes remaining research frontiers including multi-page coherence, WCAG accessibility compliance, and production code compilation.
 - **Section 14 (Conclusion)** synthesizes theoretical and empirical findings, confirming the research invariants of the unified framework.
@@ -200,16 +200,14 @@ The Data-Forge pipeline was developed after identifying critical failure modes i
    - PubLayNet contains exclusively two-column academic articles from PubMed Central with black-and-white text blocks, mathematical equations, and figures.
    - When generative diffusion models are conditioned on layouts learned from PubLayNet, the visual output collapses into drab, monochrome documents with academic margins, completely diverging from modern digital UI paradigms (which feature responsive multi-column grids, glassmorphism, floating cards, high-contrast CTA buttons, and saturated brand palettes).
    - *Architectural Decision*: PubLayNet ($360,000$ documents) and DocBank ($500,000$ pages) were completely and permanently purged from the training distribution.
-2. **The Raw Scraping Contamination (RICO Legacy Inheritance)**:
-   Building upon early machine learning GUI prototyping foundations (Moran et al. [3]) and mobile view hierarchy analysis, the RICO repository [13] is the seminal benchmark for mobile UI modeling (>750 citations). However, empirical data audits revealed that the raw 2017 RICO dump contains over $38\%$ corrupted view hierarchies, broken relative bounding boxes, overlapping non-functional bounding boxes, and unredacted PII (real email addresses and telephone numbers).
-   - *Architectural Decision*: We rejected the raw uncleaned RICO dump and developed an automated geometric reconstruction pass (`RICO-Clean`), cross-referencing visual screenshots against normalized accessibility hierarchies and purging corrupted entries.
-3. **The Photographic Prior Preservation Principle (DreamBooth Inheritance)**:
-   Ruiz et al. [7] established that fine-tuning text-to-image models on specialized concepts without prior preservation induces catastrophic language drift and feature collapse: when diffusion backbones are fine-tuned exclusively on synthetic UI wireframes, their velocity fields collapse across high-frequency natural sub-manifolds (human avatars become plastic; natural textures degrade).
-   - *Architectural Decision*: While DreamBooth mitigated this via an auxiliary loss $\mathcal{L}_{\text{prior}}$ over external stock photography, Krivex achieves complete prior preservation **architecturally** by combining Weight-Decomposed Low-Rank Adaptation (DoRA) with strictly frozen base foundation weights ($W_0$, `base_weights_frozen: true`). Because base weights are never modified ($\nabla_{W_0} \mathcal{L} \equiv 0$), base photorealism, human skin tones, and natural lighting manifolds are preserved by construction ($S_{\text{prior}} = 1.0$). Consequently, general stock photo downloads are quarantined (`with_prior_preservation: false`), dedicating $100\%$ of adapter rank-64 capacity to UI layouts without wasting disk space or compute.
-4. **The Modern Web, Vector & Cross-Platform UI Shift (Figma2Code, Design2Code & Ferret-UI 2 Lineage)**:
-   A critical limitation of early visual UI datasets (e.g., raw RICO [13], Enrico [15]) was their exclusive focus on legacy mobile screenshots, lacking modern desktop viewports, responsive flexbox hierarchies, and production design system specifications.
-   - Grounded in modern benchmarks for visual front-end generation (Figma2Code, Gui et al. [43], ICLR 2026; Design2Code, Si et al. [32], ACL 2025) and universal cross-platform UI coordinate normalization (Ferret-UI 2, You et al. [75], ICLR 2025), Krivex bridges the mobile-desktop deficit.
-   - *Architectural Decision*: Data-Forge extracts production-grade vector component structures from Figma2Code design systems and responsive web SaaS layouts from Design2Code, normalizing all bounding boxes into universal floating-point coordinates $[y_1, x_1, y_2, x_2] \in [0, 1000]^4$ across Web, iOS, and Android modalities.
+2. **The Raw Scraping Contamination (Raw 2017 RICO Retirement)**:
+   Building upon early machine learning GUI prototyping foundations (Moran et al. [3]) and mobile view hierarchy analysis, the legacy RICO repository [13] revealed $>38\%$ corrupted view hierarchies, broken bounding boxes, and unredacted PII in data audits.
+   - *Architectural Decision*: We retired raw 2017 RICO dumps (`raw RICO`, `CLAY`, `Screen2Words`, `Enrico`, `UICrit` remain disabled in the active `polish_qwen_image21` profile) and standardized mobile UI supervision on modern Material Design 3 trajectories (`ckg/AndroidControlParsedWithImages-20k` [96]) refined by `Qwen/Qwen3.5-9B` visual recaptioning and non-imperative visual priors (`caption_hints.py`).
+3. **The Photographic Prior Preservation Principle (DreamBooth Inheritance + Clean Portrait Replay)**:
+   Ruiz et al. [7] established that fine-tuning text-to-image models on domain-narrow corpora without prior preservation induces visual prior drift.
+   - *Architectural Decision*: Krivex guarantees structural prior preservation via strictly frozen base weights ($W_0$, `base_weights_frozen: true`) under DoRA/rsLoRA, reinforced cleanly by optional train-only Canny-bridged replay (`build_general_replay_records`) strictly gated to unblurred, non-redacted high-aesthetic winners from `pickapic_v2` [86] and `hpdv2` [87].
+4. **Modern Web, Desktop OS, Vector & Presentation UI Coverage (Figma2Code, OS-Atlas, OmniACT, SeeClick, UI2App & Figma Slides)**:
+   Prior UI corpora focused heavily on outdated portrait mobile captures, lacking responsive desktop layouts, slide decks, and community design tokens. Grounded in Figma2Code [43], OS-Atlas [97], OmniACT [98], and SeeClick [20], Data-Forge unifies mobile, desktop (Linux & Windows), React/Tailwind web, editorial document (`DocLayNet` excluding academic PDFs/patents), vector graphic design (`Crello`), and 16:9 slide (`figma_slides`) supervision with normalized coordinates across modalities.
 
 ### 2.2 Representation Learning, Optimization & Parameter-Efficient Adaptation Inheritance (Training Lineage)
 
@@ -331,10 +329,10 @@ To synthesize the multi-phase developmental cycle of Krivex, Table 2.2 traces th
 
 | Subsystem Domain | Prior Paradigm / Inherited Baseline | Identified Empirical Failure Mode | Krivex Canonical Resolution | Mathematical & Systems Advantage |
 | :--- | :--- | :--- | :--- | :--- |
-| **Data-Forge** | Uncurated Web Crawls (LAION-5B [38], DataComp [39], WebSight [40]) | Extreme noise, non-reproducible web links, broken visual aspect ratios | 22-stage chunked DAG with SHA-256 cryptographic verification & Laplacian variance filtering ($\ge 120.0$) | Deterministic dataset provenance; 100% resolution & aspect ratio normalization |
-| **Data-Forge** | Academic Document Corpora (PubLayNet, DocBank) | 860K two-column papers induced drab monochrome palette and academic formatting collapse | Complete and permanent quarantine/purging of academic PDF layouts | Enforced modern software UI visual tokens, cards, navbars, and brand palettes |
-| **Data-Forge** | Raw Mobile UI Dumps (RICO 2017) | 38% corrupted view hierarchies, broken relative bounding boxes, and unredacted PII | Automated geometric reconstruction pass (`RICO-Clean`) with regex PII scrubbing | 100% valid container hierarchies; zero personal data leakage |
-| **Data-Forge** | Stock Photo Auxiliary Prior Loss (DreamBooth) | Requires downloading ~50,000 external stock photos; dilutes low-rank adapter capacity | Architectural prior preservation via strictly frozen base weights ($W_0$, `base_weights_frozen: true`) | $S_{\text{prior}} = 1.0$ guaranteed by construction; zero disk waste (`with_prior_preservation: false`) |
+| **Data-Forge** | Uncurated Web Crawls (LAION-5B [38], DataComp [39], WebSight [40]) | Extreme noise, non-reproducible web links, broken visual aspect ratios | SQLite DAG (`s00`–`s12`) with SHA-256 verification, FAISS cosine dedup [92], & Laplacian variance gating [93] | Deterministic dataset provenance; 100% resolution & 12-bucket normalization |
+| **Data-Forge** | Academic Document Corpora (PubLayNet, DocBank) | Monochrome two-column scientific PDFs induced formatting collapse | Disabled in `datasets.yaml` + `doclaynet` scientific/patent purge (`defect_non_design_content`) | Preserves business reports, tables & forms without LaTeX PDF drift |
+| **Data-Forge** | Raw Mobile UI Dumps (RICO 2017) | >38% corrupted view hierarchies and unredacted PII | Retired raw RICO; standardized on AndroidControl [96] + VLM recapture [99] + BlazeFace/OCR PII spatial masks | Clean Material 3 hierarchy coverage; zero PII leakage into training loss |
+| **Data-Forge** | Unconstrained Stock Photo Prior Mix | Wastes compute/storage & dilutes UI adapter capacity | Frozen base weights ($W_0$) + optional clean-winner Pick-a-Pic/HPDv2 Canny replay (`<=2,500`) | $S_{\text{prior}} = 1.0$ by construction without blurred/redacted face contamination |
 | **Training** | Full Model Parameter Fine-Tuning | Catastrophic forgetting of text rendering; prohibitive multi-GPU gradient memory sharding | Parameter-Efficient Fine-Tuning via Weight-Decomposed Low-Rank Adaptation (DoRA) | Retains base typographic capabilities; backpropagation footprint bounded to 38.4 GB |
 | **Training** | Standard Low-Rank Adaptation (LoRA) | Couples magnitude scaling and directional rotation, limiting adapter expressiveness | Decomposed updates: $W = m \odot \frac{W_0 + \frac{\alpha}{r}BA}{\|W_0 + \frac{\alpha}{r}BA\|_c}$ | Closes the 2–5% performance gap to full fine-tuning without base weight mutation |
 | **Training** | Attention-Only Adapter Targeting (64 modules) | Models learn coarse element positions but fail to render CSS drop shadows and border radiuses | 224-module full-sublayer expansion ($q, k, v, \text{out}, \text{gate}, \text{up}, \text{down}$ across 32 blocks) | Captures fine-grained CSS styles, border radiuses, and typographic serifs |
@@ -685,116 +683,91 @@ Renders with $\Delta \nabla > 0.05$ trigger an automatic 4-step local FlowEdit b
 
 ## 7. Governed Multimodal Data Engineering (Data-Forge Workthrough)
 
-The Data-Forge pipeline represents a fully automated, cryptographically verified 22-stage Directed Acyclic Graph (DAG) for multimodal data ingestion, quality filtering, spatial rasterization, and cross-platform UI coordinate normalization (Ferret-UI 2 [75]), delivering governed dataset export.
+The Data-Forge pipeline (`data-forge/src/data_forge/`) is a resumable, SQLite-checkpointed curation DAG (`s00`–`s12`) pinned to immutable Hugging Face dataset/model revisions (`datasets.yaml`, `models.yaml`) that produces source-disjoint training and evaluation artifacts under `DATA_ROOT`:
 
 ```
-Raw Multimodal Repositories (HuggingFace / S3 / Zenodo)
+Raw Multimodal Repositories (HuggingFace Pin Revisions)
                      │
                      ▼
-  [S01] Raw Download & Checksum Verification (SHA-256)
-  [S02] Schema Validation & Unified Record Formatting
-  [S03] Visual Quality Gate (Laplacian Blur Var >= 120, Res >= 512x512)
-  [S04] Safety & PII Sanitization (Deterministic CLIP [37] / T5 [60] Embeddings + RegEx PII Filter)
-  [S04.5] Safety Escalation Review (Borderline Record Re-Evaluation)
-  [S05] VLM Recaptioning & Bidirectional Alignment (Qwen2.5-VL [44])
-  [S06] Structure Extraction (Bounding Box Normalization [0, 1000]^4)
-  [S07] Layout Simplex Normalization (Cassowary Constraint Solving)
-  [S08] Dual-Stream Spatial Conditioning (32px Wireframe + SPADE SegMask)
-  [S08.5] Feature Cache Verification & Deprecated Encoder Pruning
-  [S09] Source-Disjoint Train / Validation / Test Splitting (80/10/10)
-  [S10] Near-Duplicate Elimination (SimHash 64-bit + CLIP Cosine >= 0.95)
-  [S11] Domain Balance Enforcement (5-Pillar Stratified Resampling)
-  [S12] Model Target Export (Qwen-Image-2.1 Condition-Target Pairs)
-  [S13] DPO Preference Generation (Synthesizing Perturbed Layout Pairs)
-  [S14] Text Typography Rendering & TrueType Hierarchy Enforcement
-  [S15] Aspect Ratio Partitioning & 32px Reflection Boundary Padding
-  [S16] Image Compression & Lossless WebP Conversion
-  [S17] Cryptographic Manifest Generation (Bit-for-bit Provenance)
-  [S18] Training Bridge Synchronization (Atomic Linking to Training Root)
-  [S19] Multi-GPU Chunk Sharding (WebDataset Tarball Splitting)
-  [S20] Offline Verifier Gating (Synthetic Drift & Layout Fidelity Test)
-  [S21] High-Headroom Resource Ledger Audit
-  [S22] Final Artifact Sealing & Readiness Certification
+  [s00–s01] Manifest Planning & Pinned Asset Download (SHA-256)
+  [s01_6–s01_7] Preference Pair Screening (BlazeFace + Tier-1 VLM Safety + OCR Text-PII Blackout)
+  [s02] Hierarchical Deduplication (SHA-256 + CLIP-ViT-L/14-336 FAISS IndexFlatIP, cosine 0.95 / eval 0.90)
+  [s03] Visual Quality & Content Gate (Resolution >= 400, AR <= 2.5 / 4.0, Laplacian Focus, Defect Purge)
+  [s03_5] Visual Face Anonymization (MediaPipe BlazeFace 99x99 Gaussian Blur + 4-coord Mask Tag)
+  [s04–s04_5] VLM Safety Classification & Escalation (`Qwen/Qwen3.5-9B`)
+  [s05–s06] VLM Recaption, OCR Enrichment, & Structure Extraction (`[x1, y1, x2, y2]` schema validation)
+  [s05_5] OCR Text-PII Surface-Fill Redaction & Spatial Loss-Mask Emission (`text_pii_detected_at_*`)
+  [s07] Domain Routing (`ui_first` vs `general_design`)
+  [s08] Deterministic Wireframe Synthesis + 64-ch `Qwen-Image-2.1` 16x VAE Latents (12 UI Buckets)
+  [s09] Source-Disjoint Train / Validation Split (grouped by `source_group_id`)
+  [s10] Fail-Closed Completeness, Leakage & Redaction Audit Gate (>= 0.90 threshold)
+  [s12] Model Data Export (`polish_qwen_image21`, `eval_external`, Caption Hygiene, `[x,y,w,h]` Sync)
                      │
                      ▼
-  Authoritative Training Corpus (356,721 Verified Records / ~480 GB)
+  Calibrated Export Portfolio (10 SFT Sources + 2 DPO Preference Corpora + 5 External Eval Benchmarks)
 ```
 
-### 7.1 Stage-by-Stage Engineering Specifications (S01 to S22)
-- **S01–S02 (Ingestion & Schema Normalization)**: Ingests raw archives, verifies cryptographic SHA-256 digests against canonical manifests, and transforms heterogeneous source annotations (COCO, JSON-LD, Android ViewHierarchy, VOC XML) into the unified `ForgeRecord` dataclass.
-- **S03 (Visual Quality Gate)**: Rejects low-resolution, blurred, or corrupted images via the Laplacian variance operator:
-  $$\text{Var}(\nabla^2 I) = \frac{1}{HW} \sum_{x, y} \left( \nabla^2 I(x, y) - \mu_{\nabla^2 I} \right)^2 \ge 120.0$$
-  Images with variance $< 120.0$ or spatial resolution $< 512 \times 512$ are quarantined immediately.
-- **S04 & S04.5 (Safety & PII Scrubbing)**: Executes regular expression filtering over all text nodes for emails, telephone numbers, credit card strings, and IPv4 addresses, redacting matches with placeholder tokens (`[REDACTED_EMAIL]`). Evaluates CLIP toxic content embeddings. Borderline records ($0.15 \le \text{toxic\_score} \le 0.30$) are escalated to a secondary multi-probe validator.
-- **S05 (VLM Recaptioning & CFG Text Dropout)**: Uses `Qwen2.5-VL` to produce dense structural and typographic descriptions. Enforces a 50/50 prompt mix during training:
-  $$p_{\text{train}} = \begin{cases}
-  p_{\text{dense}} & \text{with probability } 0.50 \\
-  p_{\text{intent}} & \text{with probability } 0.50
-  \end{cases}$$
-  with $15\%$ random text dropout ($p = \emptyset$) to ensure robust Classifier-Free Guidance (CFG [35]).
-- **S06–S07 (Structure Normalization & Constraint Verification)**: Normalizes bounding box coordinates to $[y_1, x_1, y_2, x_2] \in [0, 1000]^4$ and verifies containment via the Simplex solver.
-- **S08 (Dual-Stream Conditioning Generation)**:
-  1. *Vector Wireframe*: Renders 1px stroke boundaries with anti-aliased TrueType fonts;
-  2. *SPADE Segmentation Map*: Renders 16 discrete integer class IDs into an 8-bit single-channel categorical mask.
-- **S10 (Near-Duplicate Elimination)**: Computes 64-bit SimHash over normalized text strings and cosine similarities over CLIP image embeddings. Pairs with cosine similarity $\ge 0.95$ and Hamming distance $\le 3$ are purged, preventing memorization and test leakage.
-- **S11 (Stratified Resampling)**: Balances domain representation across the 5 authoritative pillars.
-- **S15 (Aspect Ratio Reflection Padding)**: The 32 MMViT transformer blocks require image dimensions that are exact multiples of patch size ($32\text{px}$). Arbitrary screen resolutions are padded to $32k$ dimensions using reflection boundary conditions, eliminating black-border artifacts.
-- **S17 (Cryptographic Provenance Manifest)**: Generates a signed JSON manifest capturing bit-for-bit SHA-256 hashes, pillar distributions, and validation metrics.
+### 7.1 Stage-by-Stage Engineering Specifications (`s00` to `s12`)
+- **s00–s01 (Pinned Ingestion)**: Downloads immutable Hugging Face commits pinned in `datasets.yaml` and records SHA-256 digests in SQLite `manifest.db` alongside `source_group_id` split identities.
+- **s01_6–s01_7 (Preference Pair Safety & PII Screening)**: Deduplicates `pickapic_v2` [86] and `hpdv2` [87] pairs by RGB content hash, runs MediaPipe BlazeFace anonymization + `Qwen/Qwen3.5-9B` safety screening (`s01_6`), and runs `TextPresenceGate` + OCR PII blackout (`s01_7`), persisting `face_detections_{a,b}`, `text_pii_detections_{a,b}`, and `pii_detections` so downstream consumers can isolate crisp unblurred winners for replay while masking redacted boxes during DPO training.
+- **s02 (Hierarchical Deduplication & Split Clustering)**: Eliminates exact byte duplicates via SHA-256 (`exact_hash_dedup: true`, optional pHash toggle `phash_dedup: false`) and semantic near-duplicates via `CLIP-ViT-L/14-336` embeddings indexed in FAISS `IndexFlatIP` [92] following SemDeDup [94] clustering (`similarity_threshold: 0.95`, `eval_overlap_threshold: 0.90`, `group_similarity_threshold: 0.88`, aspect-ratio guard `1.35`).
+- **s03 (Visual Quality & Defect Filtering)**: Applies minimum dimension floors (`min_resolution=400`), dataset-aware aspect ratio ceilings (`<= 2.5`, extended to `4.0` for scrolling `figma2code` captures), discrete 2D Laplacian focus filtering [93], and domain purges (`defect_non_design_content`, `defect_broken_layout`, `defect_empty_content`).
+- **s03_5 & s05_5 (Closed-Loop Privacy Anonymization & Spatial Loss Masking)**: Blurs detected faces with multi-scale BlazeFace tiling (`face_detected_at_x1_y1_x2_y2`) and repaints detected OCR PII strings (`_sample_surface_fill`, `text_pii_detected_at_x1_y1_x2_y2`). Both coordinate tags propagate into `dora_sota.py::pii_detections_to_latent_mask` (`loss_weight_mask = 0`), while `caption_hygiene.py` strips `"obscured by a ... blur"` phrases and literal `[REDACTED]` markers from exported captions and `expected_texts`.
+- **s04–s06 (`Qwen/Qwen3.5-9B` VLM Annotation)**: Executes vLLM continuous-batch safety vetting, non-imperative recaptioning (`recaption.txt` + `caption_hints.py`), OCR token extraction, and schema-validated `StructureOutput` extraction with robust JSON truncation recovery.
+- **s08 (Deterministic Wireframe Conditioning & 12-Bucket VAE Latents)**: Compiles `StructureOutput` + OCR fallback trees into `LayoutIR` (`structure_converter.py`) and renders crisp 3-channel RGB wireframes (`wireframe_renderer.py`), discarding constant/blank renders automatically. Precomputes `64`-channel `16x`-downsampled `Qwen/Qwen-Image-2.1` VAE latents aligned identically to `SWEET_SPOT_UI_BUCKETS` (`12` aspect buckets multiple of `32px` [10, 46]).
+- **s09–s12 (Source-Disjoint Splits, Audit Gate & Synchronized Export)**: Carves validation holds grouped by `source_group_id` (`s09`), verifies completeness/zero leakage above the `0.90` gate (`s10`), applies per-source `export_sample_cap` (tie-breaking in favor of unblurred clean records within `0.05` aesthetic tiers) and `resample_weight` strictly on train rows (`s12`), and normalizes `expected_regions` from `[x1, y1, x2, y2]` (`xyxy`) into `[x, y, w, h]` (`coord_format: "xywh"`) matching `verifiable_rewards.py` and `LayoutIoUVerifier`.
 
-### 7.2 The Calibrated Multimodal Portfolio (356,721 Records / ~480 GB)
+### 7.2 Active Dataset Portfolio (`data-forge/configs/datasets.yaml`, 17 Enabled Sources)
 
-The authoritative multimodal portfolio is partitioned across four specialized training pillars and a held-out evaluation suite bounded strictly under a $1.0\text{ TB}$ workstation storage ceiling (~480 GB, preserving a ~520 GB safe buffer and calibrated for a 14–15h execution ceiling on an NVIDIA A6000):
+**Table 7.1: Active Production Portfolio in `data-forge/configs/datasets.yaml`**
 
-**Table 7.1: The Calibrated Multimodal Training and Evaluation Portfolio (356,721 Records / ~481.5 GB)**
+| Track | Dataset Key | Repository / Peer-Reviewed Grounding | Policy / Cap / Resample (`s12`) |
+| :--- | :--- | :--- | :--- |
+| **SFT UI/Design (10)** | `crello` | `cyberagent/crello` (CanvasVAE, ICCV 2021) | Cap `5,000`, `1x` (train only) |
+| **SFT UI/Design** | `android_control` | `ckg/AndroidControlParsedWithImages-20k` (NeurIPS 2024 [96]) | Cap `6,500`, `1x` |
+| **SFT UI/Design** | `seeclick_web` | `moondream/seeclick` (ACL 2024 [20]) | Cap `5,000`, `1x` |
+| **SFT UI/Design** | `doclaynet` | `docling-project/DocLayNet-v1.1` (ACM KDD 2022) | Cap `2,500`, `1x` (reports/manuals/tenders) |
+| **SFT UI/Design** | `figma2code` | `xcodemind/Figma2Code` (ICLR 2026 [43]) | Uncapped, `4x` |
+| **SFT UI/Design** | `os_atlas_desktop_windows` | `OS-Copilot/OS-Atlas-data` (ICLR 2025 [97]) | Uncapped, `3x` |
+| **SFT UI/Design** | `os_atlas_desktop` | `OS-Copilot/OS-Atlas-data` (ICLR 2025 [97]) | Uncapped, `4x` |
+| **SFT UI/Design** | `ui2app` | `UI2App/UI2App` (HF pinned `2233b407...`) | Uncapped, `4x` |
+| **SFT UI/Design** | `figma_slides` | `BloomBerry/figma-slide-benchmark` (HF pinned `9d4e5b58...`) | Uncapped, `5x` |
+| **SFT UI/Design** | `omniact` | `Writer/omniact` (ECCV 2024 [98]) | Uncapped, `5x` |
+| **Preference Pairs (2)** | `pickapic_v2` | `liuhuohuo2/pick-a-pic-v2` (NeurIPS 2023 [86]) | Screened `preference_pairs/` + `<=2,500` clean replay |
+| **Preference Pairs (2)** | `hpdv2` | `ymhao/HPDv2` (ICCV 2023 HPS foundation [87]) | Screened `preference_pairs/` + `<=2,500` clean replay |
+| **Held-Out Eval (5)** | `magicbrush`, `ui_vision`, `screenspot`, `partiprompts`, `taste` | NeurIPS 2023 [82], ICML 2025 [99], ACL 2024 [20], TMLR 2022 [99], `purvanshi/TASTE` | `eval_only: true`, zero train overlap |
 
-| Pillar / Track | Domain & Modality | Record Count | Storage Volume | Mass % | Source Datasets (datasets.yaml) |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **Pillar 1** | **Mobile UI Applications** (Android & Cross-Platform) | 66,000 | 89.1 GB | 18.5% | `rico_semantic` (66,000 sample cap) |
-| **Pillar 2** | **Editorial Documents & Web UI** (Publishing & SaaS) | 82,817 | 111.8 GB | 23.2% | `doclaynet` (80,000 sample cap), `figma2code` (2,817) |
-| **Pillar 3** | **Graphic Design & Commercial E-Commerce** (Posters & Ads)| 70,000 | 94.5 GB | 19.6% | `crello` (25,000), `pku_poster` (10,000), `abo_ecommerce` (35,000) |
-| **Pillar 4** | **Instruction Editing & DPO Preference Alignment** | 110,500 | 149.2 GB | 31.0% | `magicbrush` (10,500), `pickapic_v2` (50,000), `hpdv2` (50,000) |
-| **Eval Suite** | **Held-Out Evaluation & Benchmarking Anchors** | 27,404 | 36.9 GB | 7.7% | `taste` (14,500), `ui_vision` (10,000), `screenspot` (1,272), `partiprompts` (1,632) |
-| **TOTAL** | **All 13 Active Sources Combined (Train + Eval)** | **356,721** | **~481.5 GB** | **100.0%** | **Calibrated Certified Portfolio (329,317 train + 27,404 eval / ~480 GB)** |
+> In active production (`s12_model_data_export.active_targets: [polish_qwen_image21, eval_external]`), these 10 supervised sources (~31,090 pre-export vetted records after Stage 1–4 filtering on `krivex-gpu`) produce **~36.3k–36.7k effective weighted condition-target training pairs** across `SWEET_SPOT_UI_BUCKETS`, supplemented on disk by ~94k screened preference pairs across `pickapic_v2` and `hpdv2`.
 
-#### Multi-Scale Dataset Portfolio Regimes
-To accommodate diverse industrial training infrastructures while supporting fast local developer experimentation, Krivex formalizes two distinct dataset configurations directly checked into version control:
-1. **Production Cluster Profile (`data-forge/configs/datasets.yaml`)**: The complete 356,721-record portfolio (~481.5 GB) spanning all 4 core training pillars and held-out benchmarks. Formatted for high-throughput multi-GPU and workstation execution (NVIDIA A6000 48GB), this corpus provides dense geometric and typographic supervision across the entirety of digital UI design.
-2. **Developer Fast-Prototyping Profile (`data-forge/configs/datasets_5gb.yaml`)**: A calibrated 5,200-sample subset (~5.2 GB) balanced across Mobile UI (`rico_semantic`, 600 records), Web UI (`figma2code`, 800 records), Graphic Design (`crello`, 2,500 records), DPO Preference Alignment (`pickapic_v2`, 300 records), and Held-Out Benchmark Anchors (`ui_vision`, `screenspot`, `taste`, `partiprompts`, 1,000 records). This regime enables rapid end-to-end smoke testing, automated CI/CD pipeline preflights, and local single-GPU execution without requiring massive disk provisioning.
+#### Data-Forge Governance & Quality Gate Thresholds
 
-#### Data-Forge Ingestion Governance & Filtering Invariants
-Every sample entering the training and evaluation corpus must successfully traverse the 22-stage Data-Forge ingestion pipeline (`data-forge/src/data_forge/stages/`). Table 7.2 formalizes the quantitative gate thresholds and invariance policies enforced across all modalities:
-
-**Table 7.2: Data-Forge Governance, Filtering Invariants, and Quality Gate Thresholds**
+**Table 7.2: Data-Forge Governance, Filtering Invariants, and Synchronization Thresholds**
 
 | Dimension / Stage | Gate Threshold & Invariant Specification | Theoretical & Systems Justification |
 | :--- | :--- | :--- |
-| **Laplacian Blur Variance** | $\text{Var}(\nabla^2 I) \ge 120.0$ | Discards defocused, blurry, or low-contrast captures that degrade typography sharpness. |
-| **Spatial Resolution Floor** | $\min(H, W) \ge 512\text{ px}$ | Prevents sub-resolution artifacts; low-res assets are either rejected or Lanczos-3 upscaled. |
-| **Near-Duplicate Purge** | SimHash 64-bit Hamming distance $\le 3$; CLIP cosine $\ge 0.95$ | Eliminates dataset memorization and ensures diverse visual layout distributions [39, 54]. |
-| **PII & Safety Cleansing** | Detoxify toxicity score $\le 0.05$; Regex PII sanitization | Replaces phone numbers, email addresses, and IP identifiers with synthetic tokens. |
-| **Typographic Floor** | Detected OCR tokens $N_{\text{tokens}} \ge 3$ per screen | Filters empty blank screens or abstract wallpaper devoid of semantic UI controls. |
-| **Coordinate Quantization** | Bounding boxes normalized to $[y_1, x_1, y_2, x_2] \in [0, 1000]^4$ | Unifies mobile, web, and editorial coordinate systems into standard integer grids. |
-| **Scale-Clamping Floor** | Bounding box element area $\text{Area}(b) \ge 128\text{ px}^2$ | ConsisID [72] scale floor; prevents sub-pixel noise from destabilizing cross-attention maps. |
-| **CFG Caption Dropout** | $p_{\text{drop}} = 0.10$ ($10\%$ unconditional caption dropout) | Enables Classifier-Free Guidance [35] visual steering during inference sampling. |
+| **Laplacian Focus & Entropy** | Resolution `min_dim >= 400`, AR `<= 2.5` (`<= 4.0` for `figma2code`), `min_edge_sharpness >= 0.06`, `aesthetic >= 0.70` (`s03`) | Discards defocused captures, blank frames, and malformed layouts before VLM compute [93]. |
+| **Semantic Deduplication** | SHA-256 (`exact_hash_dedup: true`) + `CLIP-ViT-L/14-336` FAISS `IndexFlat` (`dup >= 0.95`, `eval >= 0.90`, `group >= 0.88`) | Eliminates cross-split leakage and near-duplicate mobile/web trajectory frames [92, 94, 95]. |
+| **Closed-Loop PII Masking** | BlazeFace `face_detected_at_*` + `s05_5` `_sample_surface_fill` `text_pii_detected_at_*` | Projects redacted coordinates into latent `loss_weight_mask = 0` so DoRA never learns Gaussian blur or fill patches. |
+| **Caption & Wireframe Hygiene** | `caption_hygiene.clean_training_caption` + blank-canvas discard (`wireframe_renderer.py`) | Removes `"obscured by a blur"` phrases and literal `[REDACTED]` tokens from prompts, `expected_texts`, and wireframes. |
+| **Coordinate Contract Sync** | Stage 6 `[x1, y1, x2, y2]` converted to `[x, y, w, h]` (`coord_format: "xywh"`) in `s12` & `precompute_qwen_shards.py` | Aligns exported `expected_regions` identically with `verifiable_rewards.py` and `LayoutIoUVerifier`. |
+| **12-Bucket Patch Alignment** | `SWEET_SPOT_UI_BUCKETS` (`12` aspect buckets, dims divisible by `32px`) | Preserves exact `16x` VAE downsample + `2x2` DiT patch packing without border clipping [46]. |
 
 ### 7.3 Prior Preservation Invariant via Frozen Base Weights
 
-While naive full-model fine-tuning on synthetic UI layouts induces catastrophic prior forgetting of natural textures and photorealism, Krivex solves this architecturally:
-- In `training/configs/polish_qwen_image21_lora.yaml` and enforced by `qwen_trainer_contract.py`, base foundation weights remain completely frozen (`base_weights_frozen: true`).
-- Pretrained natural photographic manifolds, human skin tones, and lighting physics are permanently retained in $W_0$ ($S_{\text{prior}} = 1.0$).
-- Consequently, downloading external stock photography or enabling DreamBooth-style auxiliary prior loss is unnecessary (`with_prior_preservation: false`), dedicating $100\%$ of the rank-64 adapter capacity to UI and typography geometry without domain dilution or wasted storage.
+While naive full-model fine-tuning induces catastrophic prior forgetting of natural textures and human faces, Krivex prevents base drift architecturally:
+- In `training/configs/polish_qwen_image21_lora_a6000_max.yaml` and `polish_qwen_image21_lora.yaml`, foundation weights remain strictly frozen (`base_weights_frozen: true`).
+- Pretrained natural photorealism and lighting physics stay preserved in $W_0$ ($S_{\text{prior}} = 1.0$), optionally reinforced on `<=2,500` clean unblurred Canny replay pairs (`build_general_replay_records`) rather than mixed unfiltered stock dumps.
 
-### 7.4 Dataset Pruning: Excluded & Filtered Corpora
+### 7.4 Dataset Pruning: Excluded & Disabled Corpora
 
-**Table 7.3: Dataset Pruning: Excluded and Filtered Corpora**
+**Table 7.3: Excluded & Disabled Legacy Corpora (`datasets.yaml` & Stage 3)**
 
-| Banned Dataset | Original Volume | Empirical Rationale for Exclusion |
+| Excluded Dataset | Archive Scope | Empirical Rationale for Exclusion |
 | :--- | :---: | :--- |
-| **PubLayNet** | 360,000 documents (~180 GB) | Academic scientific papers (two-column text, equations, citations). Polluted modern UI generation with drab monochrome document scans. |
-| **DocBank** | 500,000 pages (~240 GB) | Raw arXiv PDF token bounding boxes. High noise in coordinates; zero relevance to interactive software UI design. |
-| **Raw 2017 RICO** | 66,000 raw screens (~85 GB) | Corrupted view hierarchies, broken relative bounding boxes, and unredacted PII. Replaced exclusively with filtered `RICO-Clean`. |
-| **Synthetic DALL-E Dumps**| 120,000 images (~95 GB) | Hallucinated non-functional text and nonsensical widgets. Induced severe degradation in typographic OCR fidelity. |
-| **Web3 / NFT Scrapes** | 45,000 images (~40 GB) | Hyper-repetitive low-quality pixel art; violated UI design token consistency. |
+| **PubLayNet & DocBank** | `enabled: false` (`datasets.yaml`) | Two-column monochrome academic PDF scans cause aesthetic collapse; `doclaynet` `scientific_articles` & `patents` are likewise purged in `s03`. |
+| **Raw 2017 RICO / CLAY / Enrico / Screen2Words** | `enabled: false` (`datasets.yaml`) | Replaced raw/legacy 2017 mobile captures with modern `android_control` [96] & `figma2code` [43]; `uicrit` deferred for post-SFT RAG indexing. |
+| **Synthetic Web / Edit Dumps (`WebSight`, `AtomBlock-WebUI`, `HQ-Edit`, `UltraEdit`)** | `enabled: false` (`datasets.yaml`) | Synthetic HTML/diffusion edits avoided in primary SFT to keep rank capacity dedicated to authentic UI, slide, editorial, and vector design captures. |
+| **Web Scrapes & Product Voids (`PD12M`, `CC12M`, `ABO`)** | `enabled: false` (`datasets.yaml`) | Unstructured photography & isolated 3D object renders lack interactive UI container geometry. |
 
 ---
 
@@ -837,30 +810,29 @@ To guarantee rigorous reproducibility across both industrial research clusters a
 
 **Table 8.1: Hardware Execution Profiles: Enterprise Max vs. Standard vs. Consumer Desktop**
 
-| Hyperparameter / Dimension | Enterprise Max Profile (`polish_qwen_image21_lora_a6000_max.yaml`) | Enterprise Standard Profile (`polish_qwen_image21_lora.yaml`) | Consumer Desktop Profile (`polish_qwen_qdora_12gb.yaml`) | Theoretical / Systems Rationale |
+| Hyperparameter / Dimension | Enterprise Max Profile (`polish_qwen_image21_lora_a6000_max.yaml`) | Enterprise Standard Profile (`polish_qwen_image21_lora.yaml`) | Consumer Desktop Profile (`ablations/polish_qwen_qdora_12gb.yaml`) | Theoretical / Systems Rationale |
 | :--- | :---: | :---: | :---: | :--- |
-| **Target Hardware Platform** | NVIDIA RTX A6000 (48GB GDDR6 ECC) | NVIDIA RTX A6000 Ada (48GB VRAM) / Server | NVIDIA RTX 3060 12GB / RTX 4060/4070 (12GB) | High-throughput enterprise vs standard vs accessible consumer desktop tier |
+| **Target Hardware Platform** | NVIDIA RTX A6000 (48GB GDDR6 ECC) | NVIDIA RTX A6000 / 48GB Server | NVIDIA RTX 3060/4060 (12GB) | Enterprise Linux A6000 vs standard 48GB vs consumer QDoRA ablation |
 | **Pretrained Model Revision** | `Qwen/Qwen-Image-2.1` (`d26bb61231c349cf6b7896fa83353113880e1ba3`)| `Qwen/Qwen-Image-2.1` (`d26bb61231c349cf6b7896fa83353113880e1ba3`)| `Qwen/Qwen-Image-2.1` (`d26bb61231c349cf6b7896fa83353113880e1ba3`)| Cryptographically pinned HuggingFace commit SHA |
-| **Base Model Precision** | Brain Floating Point (Native `bf16`) | Brain Floating Point (Native `bf16`) | 4-bit NormalFloat (`nf4`) with Double Quantization | Uncompressed FP16/BF16 vs bitsandbytes NF4 blockwise compression |
-| **Compute / Adapter Precision** | Native `bfloat16` | Native `bfloat16` | `bfloat16` Compute Dtype | Prevents numerical underflow during low-rank directional updates |
-| **Adapter Rank ($r$)** | **128** | 64 | 64 | Rank 128 spans coarse layout, UI semantics, and fine sub-pixel typography |
-| **Adapter Scaling ($\alpha$)** | **64** ($\alpha / r = 0.5$) | 32 ($\alpha / r = 0.5$) | 32 ($\alpha / r = 0.5$) | Consistent half-rank scaling ensures numerical gradient stability |
-| **Target Linear Projections** | 224 Modules across all 32 blocks | 224 Modules across all 32 blocks | 224 Modules across all 32 blocks | All attention projections (`to_q, to_k, to_v, to_out.0`) + SwiGLU MLP projections |
-| **Micro Batch Size / Device** | **16** | 8 | 1 | Micro-batch 16 fills 48GB VRAM with SM saturation; Micro-batch 1 fits in 11.2 GB |
+| **Base Model Precision** | Brain Floating Point (Native `bf16`) | Brain Floating Point (Native `bf16`) | 4-bit NormalFloat (`nf4`) with Double Quantization | Native `bf16` vs bitsandbytes NF4 blockwise compression |
+| **Compute / Adapter Precision** | Native `bfloat16` | Native `bfloat16` | `bfloat16` Compute Dtype | Prevents numerical underflow during DoRA/rsLoRA updates |
+| **Adapter Rank ($r$)** | **128** | 64 | 32 | High-rank UI composition + sub-pixel glyphs vs constrained NF4 ablation |
+| **Adapter Scaling ($\alpha$)** | **24** (rsLoRA scale $24/\sqrt{128} = 2.12$) | **16** (rsLoRA scale $16/\sqrt{64} = 2.00$) | 16 ($\alpha / r = 0.5$) | Rank-stabilized scaling prevents gradient blowup at $r=128$ |
+| **Target Linear Projections** | 224 Modules across all 32 blocks | 224 Modules across all 32 blocks | 224 Modules across all 32 blocks | Attention (`to_q, to_k, to_v, to_out.0`) + SwiGLU MLP (`gate_layer, proj, out`) |
+| **Micro Batch Size / Device** | **16** | 8 | 1 | Saturates 48GB Ada/Ampere SMs cleanly while reserving headroom |
 | **Gradient Accumulation** | 2 steps | 2 steps | 16 steps | Matched gradient accumulation cadence |
-| **Effective Batch Size** | **32** ($16 \times 2$) | **16** ($8 \times 2$) | **16** ($1 \times 16$) | Scaled effective batch yields smoother gradient estimates across 7-bucket manifold |
-| **Optimizer** | **Native FP32 AdamW** [53] (`lr=1.1e-4`, decay `0.01`) | AdamW [53] (`lr=8.0e-5`, decay `0.01`) | AdamW Paged 8-bit [53] (`lr=1.0e-4`, decay `0.01`) | Unquantized FP32 moments prevent DoRA magnitude drift; 8-bit for low VRAM |
-| **Learning Rate Schedule** | Cosine Annealing (700 warmup steps) | Cosine Annealing (500 warmup steps) | Cosine Annealing (200 warmup steps) | Warmup initializes magnitude vector $m$; smooth cosine decay |
-| **Maximum Training Steps** | **14,000** (2.05 epochs on 218k pairs) | 27,500 (2.01 epochs on 218k pairs) | 27,500 (2.01 epochs on 218k pairs) | Calibrated for complete gradient coverage over multi-aspect buckets |
-| **Estimated Wall Clock** | **~1.85 hours** ($\sim 2.10\text{ st/s}$) | ~15.2 hours ($\sim 1.47\text{ st/s}$) | ~38.0 hours | Latent pre-caching + batch 16 yields $4.5\times$ speedup over baseline |
-| **Latent Pre-Caching** | Enabled (`true`, ~32 GB host RAM) | Disabled (`false`) | Disabled (`false`) | Unloads VAE from GPU (frees ~3GB) and eliminates per-step VAE encode pass |
-| **Gradient Checkpointing** | Enabled (`true`) | Enabled (`true`) | Enabled (`true`) | Sublinear activation recomputation [52] bounding VRAM allocation |
-| **Timestep Sampling Scheme** | Logit-Normal ($\mu=0.0, \sigma=1.0$) [10] | Logit-Normal ($\mu=0.0, \sigma=1.0$) [10] | Logit-Normal ($\mu=0.0, \sigma=1.0$) [10] | Concentrates training updates in the structural UI interval $t \in [0.2, 0.8]$ |
-| **Caption Dropout (CFG)** | $0.10$ ($10\%$ unconditional dropout) | $0.10$ ($10\%$ unconditional dropout) | $0.10$ ($10\%$ unconditional dropout) | Regularizes visual conditioning and enables inference CFG steering |
-| **Multi-Aspect Ratio Bucketing**| Dynamic 7-bucket manifold | Dynamic 7-bucket manifold | Dynamic 7-bucket manifold | Calibrated manifold (`1024,1024;768,1344;1344,768;832,1248;...`) |
+| **Effective Batch Size** | **32** ($16 \times 2$) | **16** ($8 \times 2$) | **16** ($1 \times 16$) | Smooth gradient estimates across the 12-bucket UI manifold |
+| **Optimizer** | **Native FP32 AdamW** [53] (`lr=8.0e-5`, LoRA+ `4x`) | **Native FP32 AdamW** (`lr=8.0e-5`) | AdamW Paged 8-bit [53] (`lr=1.0e-4`) | Unquantized FP32 moments protect DoRA magnitude stability |
+| **Learning Rate Schedule** | Cosine Annealing | Cosine Annealing | Cosine Annealing | Smooth decay with asymmetric LoRA+ B-matrix scaling |
+| **Maximum Training Steps** | **2,800** (~2.4 epochs on ~36k weighted UI pairs + replay) | **4,400** (~2.0 epochs on ~35k–36k pairs @ eff_batch=16) | Smoke/ablation step budget | Calibrated directly to deduplicated NVMe shard cardinality |
+| **Precomputed NVMe Shards** | Enabled (`true`, `precompute_qwen_shards.py`) | Enabled (`true`) | Enabled (`true`) | Unloads VAE + Qwen3-VL encoder; ~2–4 GB host RAM mmap footprint |
+| **Gradient Checkpointing** | Enabled (`true`, non-reentrant) | Enabled (`true`) | Enabled (`true`) | Sublinear activation recomputation [52] bounding VRAM allocation |
+| **Timestep Sampling Scheme** | Dynamic Shifted Logit-Normal + 25% Partial Horizon [10] | Dynamic Shifted Logit-Normal [10] | Logit-Normal ($\mu=0.0, \sigma=1.0$) | Concentrates updates on UI geometry plus minimal-edit high-frequency refinement |
+| **Caption Dropout (CFG)** | $0.10$ ($10\%$ post-encoding text-span drop) | $0.10$ ($10\%$ unconditional dropout) | $0.10$ ($10\%$ unconditional dropout) | Regularizes visual conditioning without altering `<image1>` slots |
+| **Multi-Aspect Ratio Bucketing**| **12-bucket `SWEET_SPOT_UI_BUCKETS`** | **12-bucket `SWEET_SPOT_UI_BUCKETS`** | 3-bucket `1024;832x1248;1248x832` | `1024^2` through `1664x640` / `672x1536` (`32px`-divisible UI geometry) |
 | **Random Horizontal Flip** | Disabled (`random_flip: false`) | Disabled (`random_flip: false`) | Disabled (`random_flip: false`) | Invariant: flipping corrupts text legibility and UI navigation hierarchies |
-| **Prior Preservation Policy** | Architectural Freeze ($W_0$, `base_weights_frozen: true`)| Architectural Freeze ($W_0$, `base_weights_frozen: true`)| Architectural Freeze ($W_0$, `base_weights_frozen: true`)| $S_{\text{prior}}=1.0$ guaranteed by construction (`with_prior_preservation: false`)|
-| **Peak Training VRAM** | **45.0 GB** (93.7% of 48GB GDDR6) | **38.4 GB** (80.0% of 48GB) | **11.2 GB** (93.3% of 12GB) | Strictly bounded within respective physical hardware envelopes |
+| **Prior Preservation Policy** | Frozen $W_0$ + `<=2,500` clean replay shards | Frozen $W_0$ | Frozen $W_0$ | $S_{\text{prior}}=1.0$ guaranteed by construction |
+| **Peak Training VRAM** | **~44.4–45.4 GB** (on 48GB GDDR6) | **~38 GB** (on 48GB) | **~10–11 GB** (on 12GB) | Strictly bounded within respective physical hardware envelopes |
 
 ### 8.3 Flow-Matching Timestep Sampling, Regularization & Aspect Ratio Bucketing
 
@@ -881,7 +853,7 @@ Unlike natural image synthesis where horizontal flipping is standard data augmen
 1. Typography flows left-to-right (LTR) in modern software interfaces;
 2. Close icons, back buttons, and hamburger menus occupy canonical spatial coordinates (e.g., top-left back arrow, top-right profile avatar);
 3. Horizontal flipping corrupts TrueType Unicode font alignment and inverts layout hierarchy.
-Therefore, Krivex enforces `random_flip: false` across all training pipelines. Multi-aspect ratio bucketing partitions images into discrete aspect buckets ($1024\times 1024$ square, $832\times 1248$ portrait mobile, $1248\times 832$ landscape web/tablet), padding arbitrary dimensions with 32px reflection boundary conditions to preserve patchification invariants.
+Therefore, Krivex enforces `random_flip: false` across all training pipelines. Multi-aspect ratio bucketing partitions images across the **12 calibrated aspect buckets (`SWEET_SPOT_UI_BUCKETS`)** matching `32px`-aligned `16x` VAE and `2x2` DiT patch constraints (`1024x1024`, `768x1376`, `800x1280`, `896x1184`, `832x1248`, `1184x896`, `1216x864`, `1248x832`, `1376x768`, `1504x672`, `1664x640`, and `672x1536`).
 
 ### 8.4 Mathematical Proof of Architectural Prior Preservation ($S_{\text{prior}} = 1.0$)
 
@@ -1153,20 +1125,18 @@ Target validation bound: $D_{\text{intent}} \le 0.200$.
 
 ### 11.2 Pre-Registered Benchmark Testbeds (Held-Out Evaluation Suite)
 
-The pre-registered evaluation suite comprises **27,404 strictly held-out records** from `datasets.yaml` augmented with standard literature benchmarks, ensuring source-disjoint separation ($0\\%$ train-test overlap):
+The pre-registered evaluation suite enforces source-disjoint separation ($0\\%$ train-test overlap) across Stage 9 held-out UI splits (`~1,555` validation records grouped by `source_group_id`) plus **5 active external benchmarks (`eval_only: true` in `datasets.yaml`)** and literature comparison protocols:
 
-1. **Held-Out TASTE Test Suite (`taste`, 14,500 sessions)**: Multi-turn conversational UI design trajectories testing semantic delta adherence, multi-turn state tracking, and conversational intent drift across turns 1–10;
-2. **UI-Vision Held-Out Anchor (`ui_vision`, 10,000 screens)**: High-resolution visual UI mockups paired with dense structural captions, benchmarked for cross-modal prompt alignment and typographic fidelity;
-3. **ScreenSpot Held-Out Anchor (`screenspot`, 1,272 screens)**: Precise GUI grounding dataset evaluating bounding-box coordinate prediction and interactive element resolution;
-4. **PartiPrompts UI Test Suite (`partiprompts`, 1,632 prompts)**: Standardized visual generative challenge prompts evaluating fine-grained text rendering, spatial relationships, and complex layout reasoning;
-5. **RICO-Clean Test Split [13] (5,000 screens)**: Filtered, normalized mobile application view hierarchies;
-6. **CLAY Benchmark Test Split [14] (2,500 layouts)**: Vector graphic mobile and tablet layouts with hierarchical container nestings;
-7. **Enrico Topic Benchmark [15] (1,460 screens)**: Mobile UI screens categorized across 20 distinct software application topics;
-8. **Design2Code / Figma2Code Evaluation Suite [32, 43] (1,200 templates)**: Production web landing pages evaluated for front-end visual fidelity.
-9. **2025/2026 General DiT, Text-Rendering & Editing Benchmarks**:
+1. **Held-Out UI Validation Split (`polish_qwen_image21` `validation`)**: Source-disjoint screens across all 10 supervised UI/editorial/design datasets paired with normalized `[x, y, w, h]` `expected_regions` and cleaned `expected_texts`.
+2. **MagicBrush (`magicbrush`, NeurIPS 2023 [82])**: Held-out real-image single-turn and multi-turn instruction-guided editing pairs.
+3. **TASTE (`taste`, `purvanshi/TASTE`)**: Multi-axis graphic design preference benchmark.
+4. **UI-Vision (`ui_vision`, ICML 2025 [99])**: Desktop GUI visual captures (`1,463` PNG captures bundled for distributional/perceptual CMMD/DINOv2/aesthetic evaluation; supervised coordinate grounding evaluated when metadata annotations are present).
+5. **ScreenSpot (`screenspot`, ACL 2024 [20])**: Cross-platform GUI grounding screenshots across desktop, web, and mobile OS environments.
+6. **PartiPrompts (`partiprompts`, TMLR 2022 [99])**: `1,632` text prompts evaluating visual synthesis diversity and instruction adherence.
+7. **2025/2026 General DiT, Text-Rendering & Editing Reference Benchmarks**:
    - *Compositional & Dense T2I*: **GenEval** [78], **DPG-Bench / ELLA** [79], **OneIG-Bench** [80], **T2I-CompBench++** [81];
    - *Dense Visual Typography*: **LongText-Bench**, **CVTG-2K**, **MARIO-Eval / TextDiffuser-2** [65];
-   - *Controlled Instruction Editing*: **MagicBrush** [82], **Emu Edit** [83], **ImgEdit-Bench** [84], **GEdit-Bench**.
+   - *Controlled Instruction Editing*: **Emu Edit** [83], **ImgEdit-Bench** [84], **GEdit-Bench**.
 
 ### 11.3 Pre-Registered Benchmark Comparison Framework
 
@@ -1626,3 +1596,27 @@ Under these verified architectural and pre-registered benchmark gates, Krivex ta
 
 [91] G. Wang et al., "RF-Solver: Taming Diffusion Transformer Models for Training-Free Flow Inversion and Editing," in *Proceedings of the 42nd International Conference on Machine Learning (ICML 2025)*, PMLR vol. 267, 2025; Z. Geng et al., "Mean Flows for One-step Generative Modeling," in *NeurIPS 2025 (Oral)*; K. Frans et al., "One Step Diffusion via Shortcut Models," in *ICLR 2025 (Oral)*; Y. Song and P. Dhariwal, *ICLR 2024*; H. Phung et al., *CVPR 2023*; L. Jiang et al., *ICCV 2021*; S. Hayou et al., *ICML 2024*.
 - *Role & Impact*: Core mathematical pillars for Stage 1 spectral/LoRA+ optimization and Stage 3 few-step Consistency / Shortcut / MeanFlow trajectory distillation.
+
+[92] J. Johnson, M. Douze, and H. Jégou, "Billion-Scale Similarity Search with GPUs," *IEEE Transactions on Big Data*, vol. 7, no. 3, pp. 535–547, 2021, doi: [10.1109/TBDATA.2019.2921572](https://doi.org/10.1109/TBDATA.2019.2921572).
+- *Role & Impact*: GPU/CPU exact vector inner-product indexing (`IndexFlatIP`) over normalized `CLIP-ViT-L/14-336` embeddings in `s02_dedup.py`.
+
+[93] J. L. Pech-Pacheco, G. Cristóbal, J. Chamorro-Martínez, and J. Fernández-Valdivia, "Diatom Autofocusing in Brightfield Microscopy: A Comparative Study," in *Proceedings 15th International Conference on Pattern Recognition (ICPR)*, IEEE, 2000, vol. 3, pp. 314–317, doi: [10.1109/ICPR.2000.903548](https://doi.org/10.1109/ICPR.2000.903548).
+- *Role & Impact*: Discrete 2D Laplacian variance sharpness focus filter enforced in `s03_quality.py` and `s01_7_preference_pair_pii.py`.
+
+[94] A. Abbas, K. Tirumala, D. Simig, S. Ganguli, and A. S. Morcos, "SemDeDup: Data-Efficient Learning at Web-Scale through Semantic Deduplication," in *ICLR 2023 Workshop on Multimodal Representation Learning*, 2023.
+- *Role & Impact*: Theoretical foundation for pruning semantic near-duplicates across mobile/desktop UI trajectory captures in `s02_dedup.py`.
+
+[95] A. Z. Broder, "On the Resemblance and Containment of Documents," in *Proceedings. Compression and Complexity of SEQUENCES*, IEEE, 1997, doi: [10.1109/SEQUEN.1997.666900](https://doi.org/10.1109/SEQUEN.1997.666900); C. Zauner, M. Steinebach, and E. Hermann, "Rihamark: Perceptual Image Hash Benchmarking," in *Proc. SPIE 7880*, 2011, doi: [10.1117/12.876617](https://doi.org/10.1117/12.876617).
+- *Role & Impact*: Perceptual image hashing (`dHash`) and canonical duplicate fingerprinting in `s02_dedup.py`.
+
+[96] W. Li, W. Bishop, A. Li, C. Rawles, F. Campbell-Ajala, D. Tyamagundlu, and O. Riva, "On the Effects of Data Scale on UI Control Agents," in *Advances in Neural Information Processing Systems (NeurIPS 2024 Datasets & Benchmarks Spotlight)*, vol. 37, 2024.
+- *Role & Impact*: Introduces **AndroidControl**, providing modern Material Design 3 mobile UI screens for `polish_qwen_image21`.
+
+[97] Z. Wu, Z. Wu, F. Xu, Y. Wang, Q. Sun, C. Jia, K. Cheng, Z. Ding, L. Chen, P. P. Liang, and Y. Qiao, "OS-ATLAS: A Foundation Action Model for Generalist GUI Agents," in *The Thirteenth International Conference on Learning Representations (ICLR 2025 Spotlight)*, 2025.
+- *Role & Impact*: Grounds cross-platform Linux and Windows desktop GUI screen curation (`os_atlas_desktop`, `os_atlas_desktop_windows`).
+
+[98] R. Kapoor, Y. P. Butala, M. Russak, J. Y. Koh, K. Kamble, W. AlShikh, and R. Salakhutdinov, "OmniACT: A Dataset and Benchmark for Enabling Multimodal Generalist Autonomous Agents for Desktop and Web," in *Computer Vision – ECCV 2024*, Lecture Notes in Computer Science, vol. 15126, Springer, 2024, pp. 161–178, doi: [10.1007/978-3-031-73113-6_10](https://doi.org/10.1007/978-3-031-73113-6_10).
+- *Role & Impact*: Grounds authentic desktop and web OS screen captures ingested into `polish_qwen_image21` (`omniact`).
+
+[99] S. Nayak, X. Jian, et al., "UI-Vision: A Desktop-Centric GUI Benchmark for Visual Perception and Interaction," in *ICML*, 2025; J. Yu et al., "Scaling Autoregressive Models for Content-Rich Text-to-Image Generation," *TMLR*, 2022 (`PartiPrompts`); L. Zheng et al., "Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena," in *NeurIPS*, 2023; V. Bazarevsky et al., "BlazeFace," in *CVPR Workshop*, 2019; M. Liao et al., *AAAI* 2020 (DBNet, doi: `10.1609/aaai.v34i07.6812`); Y. Du et al., *IJCAI* 2022 (SVTR, doi: `10.24963/ijcai.2022/124`).
+- *Role & Impact*: Complete peer-reviewed grounding for external held-out evaluation suites (`ui_vision`, `partiprompts`) and Data-Forge VLM annotation, BlazeFace PII detection, and deterministic DBNet/SVTR OCR verification.

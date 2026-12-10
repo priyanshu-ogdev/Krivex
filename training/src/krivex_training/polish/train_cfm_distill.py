@@ -43,6 +43,7 @@ from .dora_sota import (
     latent_focal_frequency_loss,
     latent_haar_frequency_loss,
     resolve_lora_target_modules,
+    save_peft_adapter_config_if_missing,
 )
 from .qwen_manifest import write_manifest
 from .qwen_trainer_contract import (
@@ -62,6 +63,10 @@ from .train_sft_dora import (
 log = logging.getLogger("krivex_training.polish.train_cfm_distill")
 
 _DEFAULT_TEACHER_LORA_CANDIDATES: tuple[str, ...] = (
+    "./checkpoints/polish_qwen_image21_nft/final",
+    "./checkpoints/polish_qwen_image21_nft",
+    "./checkpoints/polish_qwen_image21_dpo/final",
+    "./checkpoints/polish_qwen_image21_dpo/best",
     "./checkpoints/qwen_image21_nft/final",
     "./checkpoints/qwen_image21_nft",
     "./checkpoints/qwen_image21_dpo/final",
@@ -97,6 +102,22 @@ def _build_discrete_schedule(num_steps: int = 24, *, shift_mu: float | None = No
     shifted[0] = 0.0
     shifted[-1] = 1.0
     return [float(v) for v in shifted.tolist()]
+
+
+def _build_cfm_img_shapes_and_mask(
+    lh: int,
+    lw: int,
+    image_pad_mask: torch.Tensor,
+) -> tuple[list[list[tuple[int, int, int]]], torch.Tensor]:
+    """Construct packed `(cond, target)` `img_shapes` and concatenated `img_mask` for `QwenImage21Transformer2DModel`."""
+    bsz = image_pad_mask.shape[0]
+    target_slots = (lh * lw) // 4
+    img_shapes = [[(1, lh, lw), (1, lh, lw)]] * bsz
+    img_mask = torch.cat(
+        [image_pad_mask.bool(), torch.ones((bsz, target_slots), dtype=torch.bool, device=image_pad_mask.device)],
+        dim=1,
+    )
+    return img_shapes, img_mask
 
 
 def _cfm_forward_velocity(
@@ -357,6 +378,15 @@ def main(argv: list[str] | None = None) -> int:
         try:
             lora_state = get_peft_model_state_dict(unwrapped, adapter_name="student")
             QwenImage21Pipeline.save_lora_weights(save_directory=str(dest_dir), transformer_lora_layers=lora_state)
+            save_peft_adapter_config_if_missing(
+                dest_dir,
+                unwrapped,
+                adapter_name="student",
+                fallback_rank=int(args.rank),
+                fallback_alpha=int(args.lora_alpha),
+                fallback_use_dora=bool(args.use_dora),
+                fallback_use_rslora=bool(args.use_rslora),
+            )
             write_manifest(
                 str(dest_dir),
                 dataset_dir=str(args.dataset_name),
@@ -413,12 +443,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 bsz, _, _, lh, lw = tgt.shape
                 packed_cond = QwenImage21Pipeline._pack_latents(cond, bsz, cond.shape[1], lh, lw)
-                target_slots = (lh * lw) // 4
-                img_shapes = [[(1, lh, lw), (1, lh, lw)]] * bsz
-                img_mask = torch.cat(
-                    [ipm.bool(), torch.ones((bsz, target_slots), dtype=torch.bool, device=accelerator.device)],
-                    dim=1,
-                )
+                img_shapes, img_mask = _build_cfm_img_shapes_and_mask(lh, lw, ipm.to(accelerator.device))
 
                 max_stride = min(4, len(schedule_t) - 1)
                 stride = min(max_stride, rng.choice((1, 1, 2, 4)))
@@ -592,8 +617,10 @@ def main(argv: list[str] | None = None) -> int:
         # Mirror final weights at output_dir root so env KRIVEX_POLISH_FAST_LORA_PATH works out of the box
         for sf in final_dir.glob("*.safetensors"):
             shutil.copy2(sf, output_dir / sf.name)
-        if (final_dir / "manifest.json").is_file():
-            shutil.copy2(final_dir / "manifest.json", output_dir / "manifest.json")
+        for meta_name in ("manifest.json", "adapter_config.json"):
+            mp = final_dir / meta_name
+            if mp.is_file():
+                shutil.copy2(mp, output_dir / meta_name)
 
         # Held-out student (EMA) vs unadapted zero-shot base Qwen-Image-2.1 comparison probe
         base_val_fm_loss: float | None = None
@@ -617,7 +644,10 @@ def main(argv: list[str] | None = None) -> int:
             base_losses: list[float] = []
             stud_losses: list[float] = []
             try:
-                probe_indices = list(range(min(4, len(probe_ds))))
+                probe_sampler = BucketShardSampler(
+                    probe_ds, batch_size=min(4, len(probe_ds)), drop_last=False, shuffle=False
+                )
+                probe_indices = next(iter(probe_sampler))
                 probe_batch = collate_shard_batch([probe_ds[i] for i in probe_indices])
                 p_tgt = probe_batch["target_latents"].to(device=accelerator.device, dtype=weight_dtype)
                 p_cond = probe_batch["condition_latents"].to(device=accelerator.device, dtype=weight_dtype)
@@ -631,9 +661,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 p_bsz, _, _, p_lh, p_lw = p_tgt.shape
                 p_packed = QwenImage21Pipeline._pack_latents(p_cond, p_bsz, p_cond.shape[1], p_lh, p_lw)
-                p_shapes = [[(1, p_lh // 2, p_lw // 2), (1, p_lh // 2, p_lw // 2)] for _ in range(p_bsz)]
-                p_ts = 1 + (p_lh // 2) * (p_lw // 2)
-                p_img_mask = torch.cat([p_ipm.bool(), torch.ones((p_bsz, p_ts), dtype=torch.bool, device=accelerator.device)], dim=1)
+                p_shapes, p_img_mask = _build_cfm_img_shapes_and_mask(p_lh, p_lw, p_ipm)
                 p_noise = torch.randn(p_tgt.shape, generator=eval_gen, device=p_tgt.device, dtype=p_tgt.dtype)
                 p_xt = (1.0 - t_mid_eval) * p_tgt + t_mid_eval * p_noise
                 p_v_tgt = (p_noise - p_tgt).float()
