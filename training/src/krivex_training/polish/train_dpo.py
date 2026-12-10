@@ -422,6 +422,7 @@ def main() -> int:
         build_loraplus_dora_param_groups,
         encode_vae_latents_qwen_or_standard,
         infer_lora_config_from_checkpoint,
+        load_lora_adapter_into_transformer,
         resolve_lora_target_modules,
         save_peft_adapter_config_if_missing,
     )
@@ -646,7 +647,19 @@ def main() -> int:
                     },
                 )
             else:
-                policy_pipe.load_lora_weights(args.lora_adapter_path, adapter_name="default")
+                try:
+                    load_lora_adapter_into_transformer(
+                        policy_pipe.transformer,
+                        args.lora_adapter_path,
+                        adapter_name="default",
+                        fallback_rank=args.lora_rank,
+                        fallback_alpha=_alpha,
+                        fallback_use_dora=getattr(args, "use_dora", True),
+                        fallback_use_rslora=getattr(args, "use_rslora", True),
+                        requested_targets=_raw_targets,
+                    )
+                except (ValueError, OSError, RuntimeError):
+                    policy_pipe.load_lora_weights(args.lora_adapter_path, adapter_name="default")
                 log.info("continuing_from_existing_adapter", extra={"path": args.lora_adapter_path})
             for name, param in policy_pipe.transformer.named_parameters():
                 if "lora_" in name.lower():
@@ -709,7 +722,19 @@ def main() -> int:
                 torch_dtype=weight_dtype,
             )
         if args.lora_adapter_path:
-            ref_pipe.load_lora_weights(args.lora_adapter_path, adapter_name="default")
+            try:
+                load_lora_adapter_into_transformer(
+                    ref_pipe.transformer,
+                    args.lora_adapter_path,
+                    adapter_name="default",
+                    fallback_rank=args.lora_rank,
+                    fallback_alpha=_alpha,
+                    fallback_use_dora=getattr(args, "use_dora", True),
+                    fallback_use_rslora=getattr(args, "use_rslora", True),
+                    requested_targets=_raw_targets,
+                )
+            except (ValueError, OSError, RuntimeError):
+                ref_pipe.load_lora_weights(args.lora_adapter_path, adapter_name="default")
         ref_pipe.transformer.requires_grad_(False)
         ref_pipe.transformer.eval()
         ref_transformer = ref_pipe.transformer

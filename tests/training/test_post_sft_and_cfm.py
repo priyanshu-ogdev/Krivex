@@ -732,7 +732,9 @@ def test_stage8_sweet_spot_bucket_parity_peft_config_save_and_cfm_discovery(tmp_
 
 
 def test_precompute_relocated_manifest_fallback_and_cfm_probe_shapes(tmp_path: Path) -> None:
-    from krivex_training.polish.precompute_qwen_shards import _load_receipt_and_db_annotations
+    from krivex_training.polish.precompute_qwen_shards import (
+        _load_receipt_and_db_annotations,
+    )
     from krivex_training.polish.train_cfm_distill import _build_cfm_img_shapes_and_mask
 
     ds_dir = tmp_path / "relocated_pairs"
@@ -765,3 +767,150 @@ def test_precompute_relocated_manifest_fallback_and_cfm_probe_shapes(tmp_path: P
     shapes, img_mask = _build_cfm_img_shapes_and_mask(64, 64, ipm)
     assert shapes == [[(1, 64, 64), (1, 64, 64)], [(1, 64, 64), (1, 64, 64)]]
     assert tuple(img_mask.shape) == (2, 2048)
+
+
+def test_load_lora_adapter_into_transformer_and_lazy_s08_vae_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from krivex_training.polish.dora_sota import load_lora_adapter_into_transformer
+    from krivex_training.polish.precompute_qwen_shards import run_precompute
+
+    # 1. Explicit PEFT adapter load preserves use_dora=True and use_rslora=True on matching Linear modules
+    from peft import inject_adapter_in_model
+
+    class _ToyBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.to_q = nn.Linear(16, 16)
+            self.to_v = nn.Linear(16, 16)
+
+    class _ToyTransformer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block0 = _ToyBlock()
+
+        def add_adapter(self, adapter_config, adapter_name: str = "default") -> None:
+            inject_adapter_in_model(adapter_config, self, adapter_name=adapter_name)
+
+        def set_adapter(self, adapter_name: str) -> None:
+            for mod in self.modules():
+                if hasattr(mod, "set_adapter") and mod is not self:
+                    mod.set_adapter(adapter_name)
+
+    toy = _ToyTransformer()
+    ckpt_dir = tmp_path / "dora_rslora_ckpt"
+    ckpt_dir.mkdir()
+    save_file(
+        {
+            "transformer.block0.to_q.lora_A.weight": torch.ones((4, 16)) * 0.25,
+            "transformer.block0.to_q.lora_B.weight": torch.ones((16, 4)) * 0.5,
+            "transformer.block0.to_q.lora_magnitude_vector": torch.full((16,), 2.0),
+        },
+        str(ckpt_dir / "pytorch_lora_weights.safetensors"),
+    )
+    (ckpt_dir / "adapter_config.json").write_text(
+        json.dumps({"r": 4, "lora_alpha": 8, "use_dora": True, "use_rslora": True}), encoding="utf-8"
+    )
+    r, a, dora, rslora = load_lora_adapter_into_transformer(toy, ckpt_dir, adapter_name="default")
+    assert (r, a, dora, rslora) == (4, 8, True, True)
+    assert toy.peft_config["default"].use_dora is True
+    assert toy.peft_config["default"].use_rslora is True
+    assert float(toy.block0.to_q.lora_magnitude_vector["default"].weight.mean().item()) == pytest.approx(2.0)
+
+    # 2. run_precompute skips AutoencoderKLQwenImage21 instantiation when 100% of latents hit reuse_s08_latents_dir
+    ds_dir = tmp_path / "qwen_pairs"
+    (ds_dir / "train").mkdir(parents=True)
+    cond_img = ds_dir / "train" / "condition_rec1.png"
+    tgt_img = ds_dir / "train" / "target_rec1.png"
+    Image.new("RGB", (512, 512), (240, 240, 240)).save(cond_img)
+    Image.new("RGB", (512, 512), (20, 40, 80)).save(tgt_img)
+    (ds_dir / "train" / "metadata.jsonl").write_text(
+        json.dumps(
+            {
+                "pair_id": "rec1",
+                "split": "train",
+                "source_dataset": "crello",
+                "caption": "Dark pricing card UI",
+                "condition_image": "condition_rec1.png",
+                "image": "target_rec1.png",
+                "condition_sha256": "c1",
+                "target_sha256": "t1",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    reuse_dir = tmp_path / "s08_latents"
+    reuse_dir.mkdir()
+    save_file(
+        {
+            "target_latent": torch.zeros((1, 64, 1, 64, 64), dtype=torch.bfloat16),
+            "condition_latent": torch.ones((1, 64, 1, 64, 64), dtype=torch.bfloat16),
+        },
+        str(reuse_dir / "rec1.safetensors"),
+        metadata={"bucket_height": "1024", "bucket_width": "1024", "latent_normalized": "true"},
+    )
+
+    fake_diff = tmp_path / "diffusers"
+    trainer_rel = fake_diff / "examples" / "dreambooth" / "train_dreambooth_lora_qwenimage21_img2img.py"
+    trainer_rel.parent.mkdir(parents=True)
+    trainer_rel.write_text("# QwenImage21Pipeline cond_image_column image_column --use_dora use_dora\n")
+
+    import krivex_training.polish.precompute_qwen_shards as precompute_mod
+
+    monkeypatch.setattr(precompute_mod, "_ensure_diffusers_on_path", lambda *_a, **_kw: None)
+
+    class _FailIfCalledVae:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            raise AssertionError("VAE must not be loaded when all records hit reuse_s08_latents_dir")
+
+    class _FakeTextPipeline:
+        prompt_template_ti2i = "{}"
+        _drop_idx = 0
+        _img_token_id = 99
+        processor = object()
+
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            return cls()
+
+    class _FakeQwenVL:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            return cls()
+
+        def requires_grad_(self, *_a, **_kw):
+            return self
+
+        def eval(self):
+            return self
+
+        def to(self, *_a, **_kw):
+            return self
+
+    diffusers_stub = SimpleNamespace(
+        AutoencoderKLQwenImage21=_FailIfCalledVae,
+        QwenImage21Pipeline=_FakeTextPipeline,
+    )
+    transformers_stub = SimpleNamespace(Qwen3VLForConditionalGeneration=_FakeQwenVL)
+    monkeypatch.setitem(sys.modules, "diffusers", diffusers_stub)
+    monkeypatch.setitem(sys.modules, "transformers", transformers_stub)
+    # Minimal mock prompt encoder producing exact 1024-slot mask for 1024x1024 bucket
+    monkeypatch.setattr(
+        precompute_mod,
+        "encode_paired_prompts_batch",
+        lambda **_kw: [(torch.zeros((1040, 8), dtype=torch.bfloat16), torch.cat([torch.ones(1024, dtype=torch.bool), torch.zeros(16, dtype=torch.bool)]), 1024, 1040)],
+    )
+
+    cache_out = run_precompute(
+        dataset_dir=ds_dir,
+        cache_dir=tmp_path / "out_cache",
+        diffusers_dir=fake_diff,
+        reuse_s08_latents_dir=reuse_dir,
+        buckets=[(1024, 1024)],
+    )
+    idx_data = json.loads(cache_out.read_text(encoding="utf-8"))
+    assert len(idx_data["items"]) == 1
+    assert (cache_out.parent / idx_data["items"][0]["shard_rel"]).is_file()
+

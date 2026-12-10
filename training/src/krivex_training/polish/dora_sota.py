@@ -815,3 +815,60 @@ def save_peft_adapter_config_if_missing(
     return cfg_file
 
 
+def load_lora_adapter_into_transformer(
+    transformer: Any,
+    ckpt_dir: str | Path,
+    *,
+    adapter_name: str = "default",
+    fallback_rank: int = 64,
+    fallback_alpha: int = 32,
+    fallback_use_dora: bool = True,
+    fallback_use_rslora: bool = True,
+    requested_targets: list[str] | None = None,
+) -> tuple[int, int, bool, bool]:
+    """Attach a saved PEFT LoRA/DoRA/rsLoRA adapter explicitly without losing ``use_rslora`` or ``use_dora``."""
+    from peft import LoraConfig, set_peft_model_state_dict
+
+    ckpt_rank, ckpt_alpha, ckpt_use_dora, ckpt_use_rslora, cleaned_state = (
+        infer_lora_config_from_checkpoint(
+            ckpt_dir,
+            fallback_rank=fallback_rank,
+            fallback_alpha=fallback_alpha,
+            fallback_use_dora=fallback_use_dora,
+            fallback_use_rslora=fallback_use_rslora,
+        )
+    )
+    if not cleaned_state or not hasattr(transformer, "add_adapter"):
+        raise ValueError(f"Adapter at {ckpt_dir} has no safetensors weights or transformer lacks add_adapter()")
+
+    module_prefixes = {k.split(".lora_", 1)[0] for k in cleaned_state if ".lora_" in k}
+    known_mods = [n for n, m in transformer.named_modules() if isinstance(m, torch.nn.Linear)]
+    targets = [
+        n
+        for n in known_mods
+        if any(n == mp or n.endswith(f".{mp}") or mp.endswith(f".{n}") for mp in module_prefixes)
+    ]
+    if not targets:
+        targets = resolve_lora_target_modules(
+            transformer,
+            requested_targets
+            or ["to_q", "to_k", "to_v", "to_out.0", "img_mlp.gate_layer", "img_mlp.proj", "img_mlp.out"],
+        )
+
+    lora_cfg = LoraConfig(
+        r=ckpt_rank,
+        lora_alpha=ckpt_alpha,
+        lora_dropout=0.0,
+        init_lora_weights="gaussian",
+        use_dora=ckpt_use_dora,
+        use_rslora=ckpt_use_rslora,
+        target_modules=targets,
+    )
+    transformer.add_adapter(lora_cfg, adapter_name=adapter_name)
+    set_peft_model_state_dict(transformer, cleaned_state, adapter_name=adapter_name)
+    if hasattr(transformer, "set_adapter"):
+        transformer.set_adapter(adapter_name)
+    return ckpt_rank, ckpt_alpha, ckpt_use_dora, ckpt_use_rslora
+
+
+

@@ -860,55 +860,11 @@ def run_precompute(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     weight_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
-    # ── Phase A: AutoencoderKLQwenImage21 (VAE) ────────────────────────────
+    # ── Phase A: Reuse Stage 8 latents first, then encode misses via VAE ─────
     if missing_vae and not skip_vae:
-        log.info("precompute_vae_start", extra={"unique_missing": sum(len(v) for v in missing_vae.values())})
-        try:
-            vae = AutoencoderKLQwenImage21.from_pretrained(
-                model_id, subfolder="vae", revision=revision, local_files_only=True
-            )
-        except (OSError, ValueError):
-            vae = AutoencoderKLQwenImage21.from_pretrained(model_id, subfolder="vae", revision=revision)
-        vae.requires_grad_(False).eval().to(device=device, dtype=weight_dtype)
-
-        latents_mean = torch.tensor(vae.config.latents_mean, dtype=torch.float32).view(1, vae.config.z_dim, 1, 1, 1)
-        latents_inv_std = (1.0 / torch.tensor(vae.config.latents_std, dtype=torch.float32)).view(
-            1, vae.config.z_dim, 1, 1, 1
-        )
-
         reused_count = 0
+        decode_todo_by_bucket: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
         for (bh, bw), specs in missing_vae.items():
-            def _flush_vae(
-                batch_items: list[tuple[dict[str, Any], torch.Tensor, torch.Tensor]],
-                *,
-                _bh: int = bh,
-                _bw: int = bw,
-            ) -> None:
-                if not batch_items:
-                    return
-                tgt_batch = torch.stack([x[1] for x in batch_items]).to(device=device, dtype=weight_dtype, non_blocking=True)
-                cond_batch = torch.stack([x[2] for x in batch_items]).to(device=device, dtype=weight_dtype, non_blocking=True)
-                amp_ctx = torch.autocast("cuda", dtype=weight_dtype) if device.type == "cuda" else nullcontext()
-                with torch.inference_mode(), amp_ctx:
-                    tgt_lat = vae.encode(tgt_batch).latent_dist.mode().detach().to("cpu", dtype=torch.float32)
-                    cond_lat = vae.encode(cond_batch).latent_dist.mode().detach().to("cpu", dtype=torch.float32)
-                tgt_lat = ((tgt_lat - latents_mean) * latents_inv_std).to(torch.bfloat16)
-                cond_lat = ((cond_lat - latents_mean) * latents_inv_std).to(torch.bfloat16)
-                for pos, (sp, _, _) in enumerate(batch_items):
-                    shard_p = out_dir / sp["shard_rel"]
-                    shard_p.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_p = shard_p.with_suffix(".vae.tmp")
-                    save_file(
-                        {
-                            "target_latent": tgt_lat[pos].contiguous(),
-                            "condition_latent": cond_lat[pos].contiguous(),
-                        },
-                        str(tmp_p),
-                        metadata={"bucket_h": str(_bh), "bucket_w": str(_bw), "cache_key": sp["cache_key"]},
-                    )
-                    tmp_p.replace(shard_p)
-
-            decode_todo: list[dict[str, Any]] = []
             for spec in tqdm(specs, desc=f"VAE check {bh}x{bw}", leave=False):
                 reused = _try_load_s08_latent(reuse_dir, spec["record_id"], bh, bw)
                 if reused is not None:
@@ -924,27 +880,84 @@ def run_precompute(
                     tmp_p.replace(shard_p)
                     reused_count += 1
                     continue
-                decode_todo.append(spec)
+                decode_todo_by_bucket[(bh, bw)].append(spec)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as io_pool:
-                for start in tqdm(range(0, len(decode_todo), vae_batch_size), desc=f"VAE {bh}x{bw}", leave=False):
-                    chunk = decode_todo[start : start + vae_batch_size]
-                    tensors = list(
-                        io_pool.map(
-                            lambda sp, _bhw=(bh, bw): _load_and_fit_pair(
-                                sp["tgt_path"], sp["cond_path"], _bhw, center_crop=center_crop
-                            ),
-                            chunk,
-                        )
+        vae_remaining = sum(len(v) for v in decode_todo_by_bucket.values())
+        if vae_remaining > 0:
+            log.info(
+                "precompute_vae_start",
+                extra={"reused_from_s08": reused_count, "unique_missing": vae_remaining},
+            )
+            try:
+                vae = AutoencoderKLQwenImage21.from_pretrained(
+                    model_id, subfolder="vae", revision=revision, local_files_only=True
+                )
+            except (OSError, ValueError):
+                vae = AutoencoderKLQwenImage21.from_pretrained(model_id, subfolder="vae", revision=revision)
+            vae.requires_grad_(False).eval().to(device=device, dtype=weight_dtype)
+
+            latents_mean = torch.tensor(vae.config.latents_mean, dtype=torch.float32).view(1, vae.config.z_dim, 1, 1, 1)
+            latents_inv_std = (1.0 / torch.tensor(vae.config.latents_std, dtype=torch.float32)).view(
+                1, vae.config.z_dim, 1, 1, 1
+            )
+
+            for (bh, bw), decode_todo in decode_todo_by_bucket.items():
+                def _flush_vae(
+                    batch_items: list[tuple[dict[str, Any], torch.Tensor, torch.Tensor]],
+                    *,
+                    _bh: int = bh,
+                    _bw: int = bw,
+                ) -> None:
+                    if not batch_items:
+                        return
+                    tgt_batch = torch.stack([x[1] for x in batch_items]).to(
+                        device=device, dtype=weight_dtype, non_blocking=True
                     )
-                    pending_encode = [(sp, tgt_t, cond_t) for sp, (tgt_t, cond_t) in zip(chunk, tensors)]
-                    _flush_vae(pending_encode)
+                    cond_batch = torch.stack([x[2] for x in batch_items]).to(
+                        device=device, dtype=weight_dtype, non_blocking=True
+                    )
+                    amp_ctx = torch.autocast("cuda", dtype=weight_dtype) if device.type == "cuda" else nullcontext()
+                    with torch.inference_mode(), amp_ctx:
+                        tgt_lat = vae.encode(tgt_batch).latent_dist.mode().detach().to("cpu", dtype=torch.float32)
+                        cond_lat = vae.encode(cond_batch).latent_dist.mode().detach().to("cpu", dtype=torch.float32)
+                    tgt_lat = ((tgt_lat - latents_mean) * latents_inv_std).to(torch.bfloat16)
+                    cond_lat = ((cond_lat - latents_mean) * latents_inv_std).to(torch.bfloat16)
+                    for pos, (sp, _, _) in enumerate(batch_items):
+                        shard_p = out_dir / sp["shard_rel"]
+                        shard_p.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_p = shard_p.with_suffix(".vae.tmp")
+                        save_file(
+                            {
+                                "target_latent": tgt_lat[pos].contiguous(),
+                                "condition_latent": cond_lat[pos].contiguous(),
+                            },
+                            str(tmp_p),
+                            metadata={"bucket_h": str(_bh), "bucket_w": str(_bw), "cache_key": sp["cache_key"]},
+                        )
+                        tmp_p.replace(shard_p)
 
-        log.info("precompute_vae_done", extra={"reused_from_s08": reused_count})
-        del vae
-        gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as io_pool:
+                    for start in tqdm(
+                        range(0, len(decode_todo), vae_batch_size), desc=f"VAE {bh}x{bw}", leave=False
+                    ):
+                        chunk = decode_todo[start : start + vae_batch_size]
+                        tensors = list(
+                            io_pool.map(
+                                lambda sp, _bhw=(bh, bw): _load_and_fit_pair(
+                                    sp["tgt_path"], sp["cond_path"], _bhw, center_crop=center_crop
+                                ),
+                                chunk,
+                            )
+                        )
+                        pending_encode = [(sp, tgt_t, cond_t) for sp, (tgt_t, cond_t) in zip(chunk, tensors)]
+                        _flush_vae(pending_encode)
+
+            del vae
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        log.info("precompute_vae_done", extra={"reused_from_s08": reused_count, "vae_encoded": vae_remaining})
 
     # ── Phase B: Qwen3-VL Batched Vision-Language Embedding ────────────────
     missing_text: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)

@@ -37,6 +37,7 @@ from .dora_sota import (
     CpuEmaShadow,
     build_loraplus_dora_param_groups,
     infer_lora_config_from_checkpoint,
+    load_lora_adapter_into_transformer,
     resolve_lora_target_modules,
     sample_shifted_logit_normal,
     save_peft_adapter_config_if_missing,
@@ -305,7 +306,19 @@ def _generate_and_verify_rollouts(args: argparse.Namespace, round_idx: int) -> P
     prev_ckpt = Path(args.output_dir).resolve() / "latest_adapter"
     if round_idx > 0 and prev_ckpt.is_dir() and any(prev_ckpt.glob("*.safetensors")):
         adapter_to_eval = str(prev_ckpt)
-    pipe.load_lora_weights(adapter_to_eval)
+    try:
+        load_lora_adapter_into_transformer(
+            pipe.transformer,
+            adapter_to_eval,
+            adapter_name="default",
+            fallback_rank=int(args.rank),
+            fallback_alpha=int(args.lora_alpha),
+            fallback_use_dora=bool(args.use_dora),
+            fallback_use_rslora=bool(args.use_rslora),
+            requested_targets=[m.strip() for m in str(args.lora_layers).split(",") if m.strip()],
+        )
+    except (ValueError, OSError, RuntimeError):
+        pipe.load_lora_weights(adapter_to_eval)
     pipe.to(device)
 
     vae = pipe.vae
@@ -319,24 +332,40 @@ def _generate_and_verify_rollouts(args: argparse.Namespace, round_idx: int) -> P
 
     reward_engine = VerifiableRewardEngine(auto_init_ocr=True)
     call_sig = set(__import__("inspect").signature(pipe.__call__).parameters)
+    enc_sig = (
+        set(__import__("inspect").signature(pipe.encode_prompt).parameters)
+        if hasattr(pipe, "encode_prompt")
+        else set()
+    )
 
-    neg_pe: torch.Tensor | None = None
-    neg_pmask: torch.Tensor | None = None
-    if (
-        "negative_prompt_embeds" in call_sig
-        and float(args.rollout_true_cfg) > 1.0
-        and hasattr(pipe, "encode_prompt")
-    ):
+    def _encode_negative_for_cond(
+        cond_image: Image.Image,
+        *,
+        _pipe: Any = pipe,
+        _call_sig: set[str] = call_sig,
+        _enc_sig: set[str] = enc_sig,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if "negative_prompt_embeds" not in _call_sig or float(args.rollout_true_cfg) <= 1.0 or not hasattr(_pipe, "encode_prompt"):
+            return None, None
+        enc_kw: dict[str, Any] = {"prompt": "", "device": device, "num_images_per_prompt": 1}
+        if "image" in _enc_sig:
+            enc_kw["image"] = [cond_image]
         try:
-            enc_neg = pipe.encode_prompt(prompt="", device=device, num_images_per_prompt=1)
+            enc_neg = _pipe.encode_prompt(**enc_kw)
             if isinstance(enc_neg, (tuple, list)):
-                neg_pe = enc_neg[0]
-                neg_pmask = enc_neg[1] if len(enc_neg) > 1 else None
-            elif isinstance(enc_neg, dict):
-                neg_pe = enc_neg.get("prompt_embeds")
-                neg_pmask = enc_neg.get("prompt_embeds_mask")
+                return enc_neg[0], (enc_neg[1] if len(enc_neg) > 1 else None)
+            if isinstance(enc_neg, dict):
+                return enc_neg.get("prompt_embeds"), enc_neg.get("prompt_embeds_mask")
         except (RuntimeError, TypeError, ValueError, AttributeError):
-            neg_pe, neg_pmask = None, None
+            if "image" in enc_kw:
+                enc_kw.pop("image", None)
+                try:
+                    enc_neg = _pipe.encode_prompt(**enc_kw)
+                    if isinstance(enc_neg, (tuple, list)):
+                        return enc_neg[0], (enc_neg[1] if len(enc_neg) > 1 else None)
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    pass
+        return None, None
 
     rollout_items: list[dict[str, Any]] = []
     reward_stats: list[dict[str, Any]] = []
@@ -371,6 +400,7 @@ def _generate_and_verify_rollouts(args: argparse.Namespace, round_idx: int) -> P
                 else None
             )
 
+        neg_pe, neg_pmask = _encode_negative_for_cond(cond_fit)
         group_imgs: list[Image.Image] = []
         group_scores: list[float] = []
         for k in range(int(args.group_size)):
