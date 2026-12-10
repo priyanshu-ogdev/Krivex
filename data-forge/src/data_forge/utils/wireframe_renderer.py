@@ -43,7 +43,7 @@ def _compute_renderer_hash() -> str:
         fp = asset_dir / name
         if fp.exists():
             hasher.update(fp.read_bytes())
-    hasher.update(b"krivex.layout_renderer.v2.4.ocr_typo_hierarchy")
+    hasher.update(b"krivex.layout_renderer.v2.5.clean_vlm_dedup")
     return hasher.hexdigest()
 
 

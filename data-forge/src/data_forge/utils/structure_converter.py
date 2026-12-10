@@ -187,6 +187,23 @@ _TEXT_BEARING_FALLBACK_TYPES = frozenset({
 })
 
 
+_VLM_PREFIX_RE = re.compile(
+    r"^(?:call\s+to\s+action\s+headline|main\s+headline|sub[- ]?headline|supporting\s+text|"
+    r"event\s+(?:title|description)|contact\s+(?:instruction|details)|"
+    r"address|venue|headline|title|subtitle|description|text\s+label|label)\s*:\s*",
+    re.IGNORECASE,
+)
+
+_VLM_META_DESC_RE = re.compile(
+    r"^(?:introductory\s+paragraph\s+text|email\s+address\s+text|phone\s+number\s+text|"
+    r"location\s+text|date\s+text|footer\s+text|header\s+text|"
+    r"(?:main|top|bottom|left|right|header|footer)\s+(?:banner|section|container|panel)\s+with\b.*|"
+    r".*\bsection\s+header\b.*|.*\blogo\s+with\b.*|.*\bhorizontal\s+stripes\b.*|"
+    r"(?:image|photograph|photo)\s+of\b.*)$",
+    re.IGNORECASE,
+)
+
+
 def _strip_redaction_markers(text: str) -> str:
     """Remove Stage 5.5 '[REDACTED]' tokens so masked PII is not drawn verbatim onto wireframes."""
     if not text:
@@ -205,11 +222,25 @@ def _clean_vlm_label(label: str | None, node_type: str) -> str | None:
     if not text:
         return None
 
+    # Suppress pure layout/visual descriptions before attempting prefix stripping
+    if _VLM_META_DESC_RE.match(text):
+        return None
+
+    # Strip VLM explanatory prefixes (e.g. "Call to action headline: 'HELP US BECOME'") and outer quotes
+    stripped_prefix = _VLM_PREFIX_RE.sub("", text).strip()
+    if len(stripped_prefix) >= 2 and (
+        (stripped_prefix[0] == "'" and stripped_prefix[-1] == "'")
+        or (stripped_prefix[0] == '"' and stripped_prefix[-1] == '"')
+    ):
+        stripped_prefix = stripped_prefix[1:-1].strip()
+    if not stripped_prefix or _VLM_META_DESC_RE.match(stripped_prefix):
+        return None
+
     # Strip leading article + generic color/component adjectives before falling back
     stripped = re.sub(
         r"^(?:a|an|the)\s+",
         "",
-        text,
+        stripped_prefix,
         flags=re.IGNORECASE,
     ).strip()
     stripped = re.sub(
@@ -499,6 +530,28 @@ def structure_to_layout_ir(
         )
     )
 
+    ocr_norms: list[tuple[str, float, float]] = [
+        (re.sub(r"\W+", "", str(r["text"]).lower()), float(r["cx"]), float(r["cy"]))
+        for r in ocr_regions
+        if str(r.get("text", "")).strip()
+    ]
+
+    def _duplicates_ocr(cand: str, bbox: tuple[float, float, float, float]) -> bool:
+        c_norm = re.sub(r"\W+", "", cand.lower())
+        if len(c_norm) < 4 or not ocr_norms:
+            return False
+        nx = 0.5 * (bbox[0] + bbox[2])
+        ny = 0.5 * (bbox[1] + bbox[3])
+        for o_norm, ox, oy in ocr_norms:
+            if not o_norm:
+                continue
+            if c_norm == o_norm:
+                return True
+            if len(c_norm) >= 5 and len(o_norm) >= 5 and (c_norm in o_norm or o_norm in c_norm):
+                if abs(nx - ox) <= 0.35 and abs(ny - oy) <= 0.25:
+                    return True
+        return False
+
     for node in flat_nodes:
         x1, y1, x2, y2 = node["bbox"]
 
@@ -512,7 +565,8 @@ def structure_to_layout_ir(
             if node["type"] in ("container", "divider", "region"):
                 final_text = None
             else:
-                final_text = _clean_vlm_label(node["raw_label"], node["type"])
+                cand_label = _clean_vlm_label(node["raw_label"], node["type"])
+                final_text = None if (cand_label and _duplicates_ocr(cand_label, (x1, y1, x2, y2))) else cand_label
 
         # Truncate to Pydantic limit
         if final_text and len(final_text) > 4000:

@@ -455,3 +455,28 @@ async def test_s05_5_preserves_rgba_transparency_on_redacted_png(manifest, confi
         assert out_im.mode == "RGBA"
         assert out_im.getpixel((0, 0))[3] == 0
         assert out_im.getpixel((128, 128))[3] == 255
+
+
+def test_s05_5_catches_dot_separated_toll_free_phones_and_dora_pads_text_drift() -> None:
+    from data_forge.stages.s05_5_pii_text_redact import _contains_phone_number, _redact_phone_numbers
+    from krivex_training.polish.dora_sota import parse_pii_detection_boxes
+
+    assert _contains_phone_number("Call 1.800.463.5911 today") is True
+    assert _redact_phone_numbers("Call 1.800.463.5911 today") == "Call [REDACTED] today"
+    assert _contains_phone_number("Revenue rose to 1234.56 million") is False
+
+    boxes = parse_pii_detection_boxes(["text_pii_detected_at_193_930_831_964"], (1024, 1024))
+    assert len(boxes) == 1
+    x1, y1, x2, y2 = boxes[0]
+    assert y1 <= 930 - 6
+    assert y2 >= 964 + 6
+
+
+def test_s08_sanitize_control_layout_removes_redacted_markers() -> None:
+    from data_forge.stages.s08_encoding import _sanitize_control_layout
+
+    cleaned = _sanitize_control_layout({
+        "layout_type": "form",
+        "elements": [{"type": "body_text", "bbox": [0.1, 0.2, 0.9, 0.3], "label": "Contact [REDACTED] OR CALL [REDACTED]"}],
+    })
+    assert "[REDACTED]" not in json.dumps(cleaned)

@@ -74,12 +74,13 @@ def _is_plausible_phone(span_text: str) -> bool:
         return False
     has_intl_or_parens = stripped.startswith('+') or ('(' in stripped and ')' in stripped)
     if not has_intl_or_parens:
-        # Reject raw bare integer blocks or single-dot decimals (e.g. financial amounts / IDs)
-        if not any(sep in stripped for sep in ('-', ' ')):
-            if len(digits) != 10:
-                return False
-        # Require >= 2 separated digit groups when separated by hyphen/space
         parts = [p for p in re.split(r'[-.\s]+', stripped) if p]
+        # Allow dot-separated multi-group phone numbers (e.g. 1.800.463.5911) while rejecting bare decimals
+        if not any(sep in stripped for sep in ('-', ' ')):
+            if not ('.' in stripped and len(parts) >= 3):
+                if len(digits) != 10:
+                    return False
+        # Require >= 2 separated digit groups when separated by hyphen/space/dot
         if len(parts) < 2 and len(digits) != 10:
             return False
     return True
@@ -387,10 +388,12 @@ class PIITextRedactStage(Stage):
                             if px2 <= px1 or py2 <= py1:
                                 log.warning("pii_zero_area_box_skipped", record_id=rec.id, bbox=bbox)
                                 continue
-                            pad_px1 = max(0, px1 - 1)
-                            pad_py1 = max(0, py1 - 1)
-                            pad_px2 = min(w, px2 + 1)
-                            pad_py2 = min(h, py2 + 1)
+                            pad_x = max(2.0, (px2 - px1) * 0.02)
+                            pad_y = max(4.0, (py2 - py1) * 0.10)
+                            pad_px1 = max(0, px1 - pad_x)
+                            pad_py1 = max(0, py1 - pad_y)
+                            pad_px2 = min(w, px2 + pad_x)
+                            pad_py2 = min(h, py2 + pad_y)
                             fill_rgb = _sample_surface_fill(pad_px1, pad_py1, pad_px2, pad_py2)
                             draw.rectangle([pad_px1, pad_py1, pad_px2, pad_py2], fill=fill_rgb)
                             redacted_box_tags.append(

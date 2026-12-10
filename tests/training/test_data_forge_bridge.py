@@ -202,6 +202,38 @@ def test_sync_default_sources_covers_all_five(tmp_path, pref_store, blob_store):
         assert key in counts
 
 
+def test_sync_skips_borderline_and_safety_rejected_and_cleans_prompt(tmp_path, pref_store, blob_store):
+    data_root = tmp_path / "data_root"
+    source_dir = data_root / "preference_pairs" / "pickapic_v2"
+    source_dir.mkdir(parents=True)
+    for pid, extra in (
+        ("p_borderline", {"safety_tier": "borderline", "text_pii_scrubbed": False}),
+        ("p_eval_rej", {"safety_tier": "safe", "safety_rejected": "eval_overlap"}),
+        ("p_ok", {"safety_tier": "safe", "prompt": "Poster for [REDACTED] coffee, face is blurred for privacy."}),
+    ):
+        Image.new("RGB", (4, 4), color="red").save(source_dir / f"{pid}_a.png")
+        Image.new("RGB", (4, 4), color="blue").save(source_dir / f"{pid}_b.png")
+        meta = {
+            "pair_id": pid, "image_a": f"{pid}_a.png", "image_b": f"{pid}_b.png",
+            "preferred": "a", "dedup_status": "unique", "prompt": extra.get("prompt", "clean"),
+            "safety_tier": extra.get("safety_tier", "safe"),
+            "pii_scrubbed": True, "text_pii_scrubbed": extra.get("text_pii_scrubbed", True),
+        }
+        if "safety_rejected" in extra:
+            meta["safety_rejected"] = extra["safety_rejected"]
+        (source_dir / f"{pid}.json").write_text(json.dumps(meta))
+
+    counts = sync_dpo(data_root, pref_store, blob_store, sources=["pickapic_v2"])
+    assert counts["pickapic_v2"] == 1
+    assert counts["skipped_borderline"] == 1
+    assert counts["skipped_safety_rejected"] == 1
+    assert counts["skipped_unsafe_or_unredacted"] == 2
+    saved = pref_store.list(source="pickapic_v2")
+    assert len(saved) == 1
+    assert "[REDACTED]" not in saved[0].prompt
+    assert "blur" not in saved[0].prompt.lower()
+
+
 # ---------------------------------------------------------------------------
 # Polish Default Bridge Tests
 # ---------------------------------------------------------------------------

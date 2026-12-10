@@ -519,3 +519,28 @@ class TestS12ExportWithSynthesizedWireframe:
         assert cap.style_tokens["font_size_class"] == "small"
         out = render_wireframe(layout, tmp_path / "ocr_hier.png", style="light")
         assert out.is_file()
+
+    def test_strips_vlm_meta_prefixes_and_suppresses_duplicate_ocr_labels(self):
+        """VLM boilerplate prefixes and duplicate OCR fallback labels must not clutter wireframes."""
+        structure = {
+            "layout_type": "freeform",
+            "hierarchy_depth": 1,
+            "elements": [
+                {"type": "headline", "bbox": [0.0, 0.15, 0.5, 0.25], "label": "Call to action headline: 'HELP US BECOME'"},
+                {"type": "banner", "bbox": [0.0, 0.75, 1.0, 1.0], "label": "Bottom banner with Product Hunt logo and branding"},
+                {"type": "headline", "bbox": [0.15, 0.40, 0.45, 0.45], "label": "Address: 211 HAINES ST"},
+                {"type": "button", "bbox": [0.60, 0.80, 0.90, 0.90], "label": "Title: 'Vote Now'"},
+            ],
+        }
+        ocr = {
+            "text_regions": [
+                {"text": "HELP US BECOME", "bbox": [0.11, 0.31, 0.39, 0.35], "role": "body"},
+                {"text": "211 HAINES ST", "bbox": [0.06, 0.46, 0.30, 0.50], "role": "body"},
+            ]
+        }
+        layout = structure_to_layout_ir(structure, ocr, canvas_w=940, canvas_h=788, style="light")
+        texts = [n.text for n in layout.nodes if n.text]
+        assert texts.count("HELP US BECOME") == 1
+        assert texts.count("211 HAINES ST") == 1
+        assert not any("Call to action headline" in t or "Bottom banner" in t or "Address:" in t for t in texts)
+        assert "Vote Now" in texts

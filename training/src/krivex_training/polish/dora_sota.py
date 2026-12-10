@@ -387,18 +387,20 @@ def parse_pii_detection_boxes(
     for det in detections:
         if isinstance(det, (list, tuple)) and len(det) >= 4:
             x1, y1, x2, y2 = (int(det[0]), int(det[1]), int(det[2]), int(det[3]))
-            pad = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
+            pad_x = pad_y = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
         elif isinstance(det, dict) and all(k in det for k in ("x1", "y1", "x2", "y2")):
             x1, y1, x2, y2 = (int(det["x1"]), int(det["y1"]), int(det["x2"]), int(det["y2"]))
-            pad = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
+            pad_x = pad_y = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
         else:
             det_str = str(det)
             text_match = _TEXT_PII_BOX_RE.search(det_str)
             if text_match:
                 x1, y1 = int(text_match.group(1)), int(text_match.group(2))
                 x2, y2 = int(text_match.group(3)), int(text_match.group(4))
-                # Text PII surface fills carry only a 1px ring margin, so keep padding tight (4px).
-                pad = 4
+                # Surface fills already include vertical OCR-drift margin; add a compact 6px pixel guard
+                # (expands further at 16x latent scale via dilate_cells without 0.25*width bloat).
+                pad_x = 4
+                pad_y = 6
             else:
                 match = _FACE_BOX_RE.search(det_str)
                 if not match:
@@ -413,8 +415,8 @@ def parse_pii_detection_boxes(
                     if target_image is not None:
                         est = estimate_blur_extent_around_point(target_image, x1, y1, default_size=est)
                     x2, y2 = x1 + est, y1 + est
-                pad = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
-        boxes.append((max(0, x1 - pad), max(0, y1 - pad), min(w_img, x2 + pad), min(h_img, y2 + pad)))
+                pad_x = pad_y = max(12, int(max(x2 - x1, y2 - y1) * 0.25))
+        boxes.append((max(0, x1 - pad_x), max(0, y1 - pad_y), min(w_img, x2 + pad_x), min(h_img, y2 + pad_y)))
     return [(a, b, c, d) for (a, b, c, d) in boxes if c > a and d > b]
 
 

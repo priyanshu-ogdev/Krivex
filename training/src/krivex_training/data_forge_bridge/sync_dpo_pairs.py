@@ -42,21 +42,37 @@ _SOURCE_KEY_MAP = {
 }
 
 
+def _clean_dpo_prompt(text: object) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    try:
+        from data_forge.utils.caption_hygiene import clean_training_caption
+
+        return clean_training_caption(raw, fallback=raw)
+    except ImportError:
+        import re
+
+        cleaned = re.sub(r"\[REDACTED\]", "", raw, flags=re.IGNORECASE)
+        return re.sub(r"\s{2,}", " ", cleaned).strip() or raw
+
+
 def sync(
     data_forge_data_root: str | Path,
     preference_store: PreferenceStore,
     blob_store,
     sources: list[str] | None = None,
 ) -> dict[str, int]:
-    """data_forge_data_root: data-forge's DATA_ROOT (parent of
+    """data-forge's DATA_ROOT (parent of
     `preference_pairs/`, NOT `model_data/` — this reads the raw stage).
     blob_store: an inference.common.BlobStore (or
     blob_store_singleton.get_blob_store()) to copy image_a/image_b into.
     sources: which data-forge subfolders to import; defaults to all four
     mapped keys.
 
-    Returns {source_key: pairs_imported} plus a "skipped_not_deduped" and
-    "skipped_missing_images" count.
+    Returns {source_key: pairs_imported} plus telemetry counts (`skipped_not_deduped`,
+    `skipped_missing_images`, `skipped_unsafe_or_unredacted`,
+    `skipped_borderline`, `skipped_safety_rejected`).
     """
     pref_root = Path(data_forge_data_root) / "preference_pairs"
     if not pref_root.exists():
@@ -70,6 +86,8 @@ def sync(
     skipped_not_deduped = 0
     skipped_missing_images = 0
     skipped_unsafe_or_unredacted = 0
+    skipped_borderline = 0
+    skipped_safety_rejected = 0
 
     existing_ids: set[str] | None = (
         preference_store.existing_ids()
@@ -166,6 +184,14 @@ def sync(
                 if meta.get("dedup_status") != "unique":
                     skipped_not_deduped += 1
                     continue
+                if meta.get("safety_rejected") or meta.get("quality_rejected"):
+                    skipped_safety_rejected += 1
+                    skipped_unsafe_or_unredacted += 1
+                    continue
+                if meta.get("safety_tier") == "borderline":
+                    skipped_borderline += 1
+                    skipped_unsafe_or_unredacted += 1
+                    continue
                 if (
                     meta.get("safety_tier") != "safe"
                     or meta.get("pii_scrubbed") is not True
@@ -231,7 +257,7 @@ def sync(
                     meta_path,
                     pair_id,
                     mapped_source,
-                    meta.get("prompt", ""),
+                    _clean_dpo_prompt(meta.get("prompt", "")),
                     preferred,
                     image_a_path,
                     image_b_path,
@@ -247,6 +273,8 @@ def sync(
     counts["skipped_not_deduped"] = skipped_not_deduped
     counts["skipped_missing_images"] = skipped_missing_images
     counts["skipped_unsafe_or_unredacted"] = skipped_unsafe_or_unredacted
+    counts["skipped_borderline"] = skipped_borderline
+    counts["skipped_safety_rejected"] = skipped_safety_rejected
     log.info("sync_dpo_pairs_complete", extra=counts)
     return counts
 

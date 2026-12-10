@@ -75,6 +75,19 @@ def _pick_qwen_bucket(h: int, w: int) -> tuple[int, int]:
     return min(_QWEN_ASPECT_BUCKETS, key=lambda bh_bw: abs(math.log(aspect / (bh_bw[0] / bh_bw[1]))))
 
 
+def _sanitize_control_layout(value: Any) -> Any:
+    """Strip literal '[REDACTED]' markers from serialized structure_output in control_tokens JSON."""
+    from data_forge.utils.structure_converter import _strip_redaction_markers
+
+    if isinstance(value, str):
+        return _strip_redaction_markers(value)
+    if isinstance(value, list):
+        return [_sanitize_control_layout(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_control_layout(v) for k, v in value.items()}
+    return value
+
+
 def _prepare_qwen_rgba_pair(
     target_img: PILImage.Image,
     cond_img: PILImage.Image | None,
@@ -541,7 +554,7 @@ class EncodingStage(Stage):
                             z_rgb.close()
                     try:
                         control_data: dict[str, Any] = {
-                            "layout": rec.structure_output,
+                            "layout": _sanitize_control_layout(rec.structure_output),
                             "record_id": rec.id,
                         }
                         edges_rel_path = None
@@ -849,6 +862,14 @@ class EncodingStage(Stage):
                                 finally:
                                     item.pop("q_target_tensor", None)
                                     item.pop("q_condition_tensor", None)
+
+                    if enc_dev == "cuda" and torch.cuda.is_available():
+                        try:
+                            total_vram = int(torch.cuda.get_device_properties(0).total_memory)
+                            if total_vram > 0 and torch.cuda.memory_reserved() >= int(0.65 * total_vram):
+                                torch.cuda.empty_cache()
+                        except Exception:
+                            pass
 
             required_keys = {"control_map"}
             if encode_zimage:
