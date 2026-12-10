@@ -318,37 +318,57 @@ def _load_receipt_and_db_annotations(
                         parsed_pii = json.loads(pii_j)
                         if parsed_pii:
                             ann["pii_detections"] = parsed_pii
-                    if "expected_texts" not in ann and ocr_j and ocr_j not in ("null", "{}"):
-                        parsed_ocr = json.loads(ocr_j)
-                        regs = parsed_ocr.get("text_regions") if isinstance(parsed_ocr, dict) else None
-                        if isinstance(regs, list):
-                            texts = [
-                                _clean_caption_for_training(r.get("text"))
-                                for r in regs
-                                if isinstance(r, dict)
-                            ]
-                            texts = [t for t in texts if t]
-                            if texts:
-                                ann["expected_texts"] = texts[:32]
-                    if "expected_regions" not in ann and struct_j and struct_j not in ("null", "{}"):
-                        parsed_struct = json.loads(struct_j)
-                        elems = parsed_struct.get("elements") if isinstance(parsed_struct, dict) else None
-                        if isinstance(elems, list):
-                            boxes: list[dict[str, Any]] = []
-                            for el in elems:
-                                if not isinstance(el, dict):
+                    parsed_ocr = json.loads(ocr_j) if (ocr_j and ocr_j not in ("null", "{}")) else None
+                    ocr_regs = parsed_ocr.get("text_regions") if isinstance(parsed_ocr, dict) else None
+                    if "expected_texts" not in ann and isinstance(ocr_regs, list):
+                        texts = [
+                            _clean_caption_for_training(r.get("text"))
+                            for r in ocr_regs
+                            if isinstance(r, dict)
+                        ]
+                        texts = [t for t in texts if t]
+                        if texts:
+                            ann["expected_texts"] = texts[:48]
+                    if "expected_regions" not in ann:
+                        boxes: list[dict[str, Any]] = []
+                        if struct_j and struct_j not in ("null", "{}"):
+                            parsed_struct = json.loads(struct_j)
+                            elems = parsed_struct.get("elements") if isinstance(parsed_struct, dict) else None
+                            if isinstance(elems, list):
+                                stack = list(reversed(elems))
+                                while stack and len(boxes) < 48:
+                                    el = stack.pop()
+                                    if not isinstance(el, dict):
+                                        continue
+                                    xywh = _xyxy_to_xywh_box(el.get("bbox"))
+                                    if xywh is not None:
+                                        boxes.append(
+                                            {
+                                                "bbox": xywh,
+                                                "coord_format": "xywh",
+                                                "type": str(el.get("type") or "element"),
+                                            }
+                                        )
+                                    children = el.get("children")
+                                    if isinstance(children, list) and children:
+                                        stack.extend(reversed(children))
+                        if not boxes and isinstance(ocr_regs, list):
+                            for ocr_reg in ocr_regs:
+                                if len(boxes) >= 48:
+                                    break
+                                if not isinstance(ocr_reg, dict):
                                     continue
-                                xywh = _xyxy_to_xywh_box(el.get("bbox"))
+                                xywh = _xyxy_to_xywh_box(ocr_reg.get("bbox"))
                                 if xywh is not None:
                                     boxes.append(
                                         {
                                             "bbox": xywh,
                                             "coord_format": "xywh",
-                                            "type": str(el.get("type") or "element"),
+                                            "type": "text",
                                         }
                                     )
-                            if boxes:
-                                ann["expected_regions"] = boxes[:48]
+                        if boxes:
+                            ann["expected_regions"] = boxes[:48]
             except (OSError, ValueError, sqlite3.Error) as exc:
                 log.warning("manifest_db_annotation_read_skipped", extra={"error": str(exc)})
     return annotations

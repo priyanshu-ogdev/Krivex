@@ -558,47 +558,64 @@ class ModelDataExportStage(Stage):
             if getattr(rec, "pii_detections", None):
                 entry["pii_detections"] = list(rec.pii_detections)
             ocr_out = getattr(rec, "ocr_output", None)
-            if isinstance(ocr_out, dict):
-                raw_regions = ocr_out.get("text_regions")
-                if isinstance(raw_regions, list) and raw_regions:
-                    texts = [
-                        clean_training_caption(str(r.get("text") or ""))
-                        for r in raw_regions
-                        if isinstance(r, dict)
-                    ]
-                    texts = [t for t in texts if t]
-                    if texts:
-                        entry["expected_texts"] = texts
+            ocr_regions_raw = ocr_out.get("text_regions") if isinstance(ocr_out, dict) else None
+            if isinstance(ocr_regions_raw, list) and ocr_regions_raw:
+                texts = [
+                    clean_training_caption(str(r.get("text") or ""))
+                    for r in ocr_regions_raw
+                    if isinstance(r, dict)
+                ]
+                texts = [t for t in texts if t][:48]
+                if texts:
+                    entry["expected_texts"] = texts
+
+            def _extract_region_box(raw_bbox: Any, region_type: str) -> dict[str, Any] | None:
+                if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+                    return None
+                try:
+                    c = [float(v) for v in raw_bbox]
+                except (TypeError, ValueError):
+                    return None
+                if max(c) > 2.0:
+                    div = max(1000.0, max(c))
+                    c = [v / div for v in c]
+                x1, x2 = sorted((max(0.0, min(1.0, c[0])), max(0.0, min(1.0, c[2]))))
+                y1, y2 = sorted((max(0.0, min(1.0, c[1])), max(0.0, min(1.0, c[3]))))
+                bw = round(x2 - x1, 4)
+                bh = round(y2 - y1, 4)
+                if bw <= 0.0 or bh <= 0.0:
+                    return None
+                return {
+                    "bbox": [round(x1, 4), round(y1, 4), bw, bh],
+                    "coord_format": "xywh",
+                    "type": region_type,
+                }
+
+            boxes: list[dict[str, Any]] = []
             struct_out = getattr(rec, "structure_output", None)
             if isinstance(struct_out, dict):
-                raw_elems = struct_out.get("elements")
-                if isinstance(raw_elems, list) and raw_elems:
-                    boxes: list[dict[str, Any]] = []
-                    for el in raw_elems:
-                        if not isinstance(el, dict):
-                            continue
-                        raw_bbox = el.get("bbox")
-                        if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
-                            continue
-                        try:
-                            c = [float(v) for v in raw_bbox]
-                        except (TypeError, ValueError):
-                            continue
-                        if max(c) > 2.0:
-                            div = max(1000.0, max(c))
-                            c = [v / div for v in c]
-                        x1, x2 = sorted((max(0.0, min(1.0, c[0])), max(0.0, min(1.0, c[2]))))
-                        y1, y2 = sorted((max(0.0, min(1.0, c[1])), max(0.0, min(1.0, c[3]))))
-                        bw = round(x2 - x1, 4)
-                        bh = round(y2 - y1, 4)
-                        if bw > 0.0 and bh > 0.0:
-                            boxes.append({
-                                "bbox": [round(x1, 4), round(y1, 4), bw, bh],
-                                "coord_format": "xywh",
-                                "type": str(el.get("type") or "element"),
-                            })
-                    if boxes:
-                        entry["expected_regions"] = boxes
+                stack = list(reversed(struct_out.get("elements") or []))
+                while stack and len(boxes) < 48:
+                    el = stack.pop()
+                    if not isinstance(el, dict):
+                        continue
+                    box_entry = _extract_region_box(el.get("bbox"), str(el.get("type") or "element"))
+                    if box_entry is not None:
+                        boxes.append(box_entry)
+                    children = el.get("children")
+                    if isinstance(children, list) and children:
+                        stack.extend(reversed(children))
+            if not boxes and isinstance(ocr_regions_raw, list):
+                for ocr_reg in ocr_regions_raw:
+                    if len(boxes) >= 48:
+                        break
+                    if not isinstance(ocr_reg, dict):
+                        continue
+                    box_entry = _extract_region_box(ocr_reg.get("bbox"), "text")
+                    if box_entry is not None:
+                        boxes.append(box_entry)
+            if boxes:
+                entry["expected_regions"] = boxes
             entries.append(entry)
 
         manifest_path = model_dir / "manifest.jsonl"

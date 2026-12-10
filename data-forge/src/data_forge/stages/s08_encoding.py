@@ -149,6 +149,17 @@ class EncodingStage(Stage):
         if engine is None:
             raise RuntimeError("s08_encoding requires an active encoder session")
 
+        # Group records by target Qwen aspect bucket so each preprocessing window packs
+        # uniform shapes into full GPU VAE batches instead of splitting across 10+ buckets.
+        records.sort(
+            key=lambda r: (
+                _pick_qwen_bucket(int(r.image_height), int(r.image_width))
+                if (getattr(r, "image_height", None) and getattr(r, "image_width", None))
+                else (0, 0),
+                r.id,
+            )
+        )
+
         # Storage check before encoding
         from data_forge.data.storage import StorageManager
         storage = StorageManager(config)

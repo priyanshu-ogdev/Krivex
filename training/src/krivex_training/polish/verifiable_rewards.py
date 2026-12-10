@@ -113,10 +113,21 @@ def score_ocr_exactness(
     if not expected:
         return float(legibility)
 
-    exp_str = " ".join(expected).lower()
+    # Order-invariant per-widget matching + global CER so reordered RapidOCR boxes never over-penalize
+    expected_lower = [t.lower() for t in expected]
+    matched_scores: list[float] = []
+    for exp_item in expected_lower:
+        best_sim = max(
+            (1.0 - min(1.0, _edit_distance(exp_item, rec_item) / max(1, len(exp_item))) for rec_item in rec_texts),
+            default=0.0,
+        )
+        matched_scores.append(best_sim)
+    matched_acc = sum(matched_scores) / len(matched_scores)
+
+    exp_str = " ".join(expected_lower)
     rec_str = " ".join(rec_texts)
     cer = min(1.0, _edit_distance(exp_str, rec_str) / max(1, len(exp_str)))
-    return float(max(0.0, min(1.0, (1.0 - cer) * 0.70 + legibility * 0.30)))
+    return float(max(0.0, min(1.0, matched_acc * 0.45 + (1.0 - cer) * 0.25 + legibility * 0.30)))
 
 
 def _extract_contour_boxes(arr_gray: np.ndarray) -> list[list[float]]:
@@ -171,9 +182,11 @@ def score_layout_and_wireframe_adherence(
     if cond_image is not None:
         c_fit = cond_image.convert("L").resize(rendered.size, Image.Resampling.BILINEAR)
         c_arr = np.asarray(c_fit, dtype=np.float32)
-        # Wireframe lines are dark strokes on a light background; extract wireframe mask
-        wire_mask = (255.0 - c_arr) / 255.0
-        wire_bin = (wire_mask > 0.15).astype(np.float32)
+        # Extract polarity-invariant structural wireframe edges so dark-mode (#0F172A) and
+        # light-mode (#F8FAFC / white Canny) wireframes isolate stroke/text boundaries equally.
+        c_dx = np.abs(np.diff(c_arr, axis=1, prepend=c_arr[:, :1]))
+        c_dy = np.abs(np.diff(c_arr, axis=0, prepend=c_arr[:1, :]))
+        wire_bin = ((c_dx + c_dy) > 10.0).astype(np.float32)
         r_f = gray_r.astype(np.float32)
         gx = np.abs(np.diff(r_f, axis=1, prepend=r_f[:, :1]))
         gy = np.abs(np.diff(r_f, axis=0, prepend=r_f[:1, :]))

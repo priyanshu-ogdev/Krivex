@@ -244,7 +244,10 @@ class TestQwenImage21Export:
         self, manifest, config, data_root, sample_image, tmp_path
     ):
         import asyncio
-        from krivex_training.polish.prepare_dataset import prepare_qwen_pairs_from_manifest
+
+        from krivex_training.polish.prepare_dataset import (
+            prepare_qwen_pairs_from_manifest,
+        )
 
         _configure_test_source(config)
         config.datasets["test_ui"].resample_weight = 3
@@ -335,4 +338,114 @@ class TestQwenImage21Export:
         audit_out = audit_prepared_dataset(prepared)
         assert audit_out["split_counts"]["train"] == len(train_rows)
         assert audit_out["split_counts"]["validation"] == len(val_rows)
+
+    def test_s07_incremental_shard_offset_and_s12_recursive_ocr_regions(
+        self, manifest, config, data_root: Path, sample_image: Path
+    ) -> None:
+        import asyncio
+
+        from data_forge.stages.s07_routing import RoutingStage
+
+        _configure_test_source(config)
+        cond = data_root / "processed" / "wireframes" / "cond.png"
+        cond.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (512, 512), color=(240, 240, 240)).save(cond)
+        tgt_rel = str(sample_image.relative_to(data_root).as_posix())
+        cond_rel = str(cond.relative_to(data_root).as_posix())
+        qlat = data_root / "processed" / "latents_qwen" / "q.safetensors"
+        qlat.parent.mkdir(parents=True, exist_ok=True)
+        qlat.write_bytes(b"q")
+        qlat_rel = str(qlat.relative_to(data_root).as_posix())
+
+        # Pre-seed 2 existing shard_0000 records to confirm incremental routing advances to shard_0001
+        config.stages["s07_routing"] = StageConfig(enabled=True, params={"records_per_shard": 2})
+        for i in range(2):
+            existing = manifest.create_record(source_dataset="test_ui", source_file=f"old_{i}.png", image_path=tgt_rel)
+            manifest.update_record(existing.id, "s07_routing", new_status="routed", shard_id="shard_0000", domain="ui_first")
+
+        fresh = manifest.create_record(source_dataset="test_ui", source_file="fresh.png", image_path=tgt_rel)
+        manifest.update_record(fresh.id, "s06_structure", new_status="structured", safety_tier="safe", pii_scrubbed=True)
+        s7_res = asyncio.run(RoutingStage().run(manifest, config, [fresh.id]))
+        assert s7_res.records_processed == 1
+        assert manifest.get_record(fresh.id).shard_id == "shard_0001"
+
+        # Verify S12 extracts nested children elements + falls back to ocr_output bboxes for freeform records
+        config.datasets["crello"] = DatasetSpec(
+            display_name="Crello",
+            source_type="huggingface",
+            repo_id="cyberagent/crello",
+            category="graphic_design",
+            training_eligible=True,
+            synthetic_status="real",
+            provenance_url="https://huggingface.co/datasets/cyberagent/crello",
+            quality_tier="gold",
+            training_targets=["polish_qwen_image21"],
+            license_status="verified",
+            revision="c" * 40,
+        )
+        nested_rec = manifest.create_record(source_dataset="test_ui", source_file="nested.png", image_path=tgt_rel, source_group_id="g_nest")
+        manifest.update_record(
+            nested_rec.id,
+            "s09_heldout",
+            new_status="training_pool",
+            domain="ui_first",
+            scrubbed_image_path=tgt_rel,
+            license_verified=True,
+            pii_scrubbed=True,
+            safety_tier="safe",
+            caption="Dashboard card with child button",
+            structure_output={
+                "elements": [
+                    {
+                        "type": "card",
+                        "bbox": [0.1, 0.1, 0.8, 0.8],
+                        "children": [{"type": "button", "bbox": [0.2, 0.6, 0.4, 0.7]}],
+                    }
+                ],
+                "layout_type": "dashboard",
+                "hierarchy_depth": 2,
+                "background_style": "solid_dark",
+            },
+            encoding_paths={"z_image_latent": "z", "qwen_image_latent": qlat_rel, "control_map": "c", "condition_image": cond_rel},
+            license_output={"repo_id": "example/test-ui", "source_revision": "a" * 40},
+        )
+        ocr_only_rec = manifest.create_record(source_dataset="crello", source_file="poster.png", image_path=tgt_rel, source_group_id="g_crello")
+        manifest.update_record(
+            ocr_only_rec.id,
+            "s09_heldout",
+            new_status="training_pool",
+            domain="ui_first",
+            scrubbed_image_path=tgt_rel,
+            license_verified=True,
+            pii_scrubbed=True,
+            safety_tier="safe",
+            caption="Spring promo banner",
+            structure_output={"elements": [], "layout_type": "freeform", "hierarchy_depth": 0, "background_style": "image"},
+            ocr_output={"text_regions": [{"text": "SPRING SALE", "bbox": [100, 200, 600, 350]}]},
+            encoding_paths={"z_image_latent": "z", "qwen_image_latent": qlat_rel, "control_map": "c", "condition_image": cond_rel},
+            license_output={"repo_id": "cyberagent/crello", "source_revision": "c" * 40},
+        )
+
+        # Holdout one group per dataset so s12 validates source_disjoint train vs heldout separation
+        val_rec = manifest.create_record(source_dataset="test_ui", source_file="v.png", image_path=tgt_rel, source_group_id="g_val")
+        manifest.update_record(val_rec.id, "s09_heldout", new_status="heldout", domain="ui_first")
+
+        config.stages["s10_audit"] = StageConfig(enabled=False, params={})
+        config.stages["s09_heldout"] = StageConfig(enabled=True, params={"source_disjoint": True})
+        config.stages["s12_model_data_export"] = StageConfig(
+            enabled=True, params={"active_targets": ["polish_qwen_image21"]}
+        )
+        asyncio.run(ModelDataExportStage().run(manifest, config, [nested_rec.id, ocr_only_rec.id]))
+        rows = {
+            row["record_id"]: row
+            for line in (config.resolved_paths["model_data_root"] / "polish_qwen_image21" / "manifest.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+            for row in [json.loads(line)]
+        }
+        assert len(rows[nested_rec.id]["expected_regions"]) == 2
+        assert rows[ocr_only_rec.id]["expected_regions"][0]["type"] == "text"
+        assert rows[ocr_only_rec.id]["expected_regions"][0]["bbox"] == [0.1, 0.2, 0.5, 0.15]
+
 

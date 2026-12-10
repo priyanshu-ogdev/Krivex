@@ -126,16 +126,25 @@ def load_heldout_manifest_records(
             split = str(rec.get("split") or "").lower()
             if split not in {"validation", "val", "test", "heldout"}:
                 continue
+            rec_id = str(rec.get("record_id") or rec.get("pair_id") or rec.get("id") or "")
             cond_p = Path(rec.get("condition_image") or "")
             if not cond_p.is_absolute():
                 cond_p = (root / cond_p).resolve()
-            tgt_p = Path(rec.get("target_image") or "")
+            if not cond_p.is_file() and rec_id:
+                pair_cond = (root / "validation" / f"condition_{rec_id}{cond_p.suffix or '.png'}").resolve()
+                if pair_cond.is_file():
+                    cond_p = pair_cond
+            tgt_p = Path(rec.get("target_image") or rec.get("image") or "")
             if not tgt_p.is_absolute():
                 tgt_p = (root / tgt_p).resolve()
+            if not tgt_p.is_file() and rec_id:
+                pair_tgt = (root / "validation" / f"target_{rec_id}{tgt_p.suffix or '.png'}").resolve()
+                if pair_tgt.is_file():
+                    tgt_p = pair_tgt
             if not cond_p.is_file() or not tgt_p.is_file():
                 continue
 
-            rec_id = str(rec.get("record_id") or rec.get("pair_id") or rec.get("id") or cond_p.stem)
+            rec_id = rec_id or cond_p.stem
             regs: list[dict[str, Any]] = list(rec.get("expected_regions") or [])
             txts: list[str] = [str(t) for t in (rec.get("expected_texts") or []) if str(t).strip()]
             locks: list[dict[str, Any]] = list(rec.get("locked_regions") or [])

@@ -67,7 +67,8 @@ class RoutingStage(Stage):
                     "SELECT MAX(CAST(SUBSTR(shard_id, 7) AS INTEGER)) FROM records WHERE shard_id LIKE 'shard_%'"
                 ).fetchone()
                 if max_row and max_row[0] is not None:
-                    existing_routed = int(max_row[0]) + 1
+                    # Advance strictly past any occupied shard slot even on non-unit shard_size resumes.
+                    existing_routed = (int(max_row[0]) + 1) * shard_size
                 else:
                     existing_routed = int(
                         manifest._conn.execute(

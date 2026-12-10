@@ -914,3 +914,61 @@ def test_load_lora_adapter_into_transformer_and_lazy_s08_vae_reuse(
     assert len(idx_data["items"]) == 1
     assert (cache_out.parent / idx_data["items"][0]["shard_rel"]).is_file()
 
+
+def test_verifiable_rewards_dark_wireframe_polarity_and_reordered_ocr(tmp_path: Path) -> None:
+    from krivex_training.polish.verifiable_rewards import (
+        score_layout_and_wireframe_adherence,
+        score_ocr_exactness,
+    )
+
+    # 1. Dark-mode wireframe (#0F172A bg + bright card outline) vs flat dark render vs aligned card render
+    cond_dark = Image.new("RGB", (256, 256), (15, 23, 42))
+    draw_c = ImageDraw.Draw(cond_dark)
+    draw_c.rectangle((32, 32, 224, 160), outline=(226, 232, 240), width=3)
+
+    flat_render = Image.new("RGB", (256, 256), (15, 23, 42))
+    aligned_render = Image.new("RGB", (256, 256), (18, 24, 38))
+    draw_r = ImageDraw.Draw(aligned_render)
+    draw_r.rectangle((32, 32, 224, 160), fill=(30, 41, 59), outline=(255, 255, 255), width=2)
+
+    _, flat_align = score_layout_and_wireframe_adherence(flat_render, cond_image=cond_dark)
+    _, aligned_align = score_layout_and_wireframe_adherence(aligned_render, cond_image=cond_dark)
+    assert aligned_align > 0.70 and flat_align < 0.05
+
+    # 2. Order-invariant OCR matching does not collapse when RapidOCR scans boxes in permuted order
+    dummy_img = Image.new("RGB", (64, 64), (255, 255, 255))
+    score_reordered = score_ocr_exactness(
+        dummy_img,
+        expected_texts=["Sign In", "Email Address", "Password"],
+        ocr_fn=lambda _arr: [("Password", 0.99), ("Sign In", 0.98), ("Email Address", 0.97)],
+    )
+    assert score_reordered >= 0.70
+
+    # 3. run_evaluation resolves validation/{condition,target}_<id>.png from prepare_qwen_pairs manifest copies
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "eval"))
+    from run_evaluation import load_heldout_manifest_records
+
+    pairs_dir = tmp_path / "polish_qwen_image21_pairs"
+    (pairs_dir / "validation").mkdir(parents=True)
+    Image.new("RGB", (64, 64), (240, 240, 240)).save(pairs_dir / "validation" / "condition_val1.png")
+    Image.new("RGB", (64, 64), (20, 40, 60)).save(pairs_dir / "validation" / "target_val1.png")
+    m_path = pairs_dir / "manifest.jsonl"
+    m_path.write_text(
+        json.dumps(
+            {
+                "record_id": "val1",
+                "split": "validation",
+                "condition_image": "conditions/val1.png",
+                "target_image": "targets/val1.png",
+                "caption": "Billing summary card",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    loaded = load_heldout_manifest_records(m_path, limit=10)
+    assert len(loaded["wireframes"]) == 1
+    assert loaded["wireframes"][0].name == "condition_val1.png"
+    assert loaded["targets"][0].name == "target_val1.png"
+
+
