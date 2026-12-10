@@ -146,6 +146,7 @@ stages:
     canny_low_threshold: 50
     canny_high_threshold: 150
     vae_batch_size: 64
+    qwen_vae_batch_size: 12
     encode_zimage_latents: false
     encode_qwen_latents: true
   s08_5_dpo_encoding:

@@ -427,11 +427,23 @@ class ModelEngine:
 
 
     def load_encoders(self, config: PipelineConfig) -> None:
-        """Load all tri-path encoder models."""
+        """Load active tri-path encoder models."""
         import torch
+
+        s08_cfg = config.get_stage("s08_encoding") if hasattr(config, "get_stage") else None
+        encode_zimage = bool(s08_cfg.get("encode_zimage_latents", True)) if hasattr(s08_cfg, "get") else True
+        encode_qwen = bool(s08_cfg.get("encode_qwen_latents", True)) if hasattr(s08_cfg, "get") else True
+        if not encode_zimage and not encode_qwen:
+            encode_zimage = True
 
         for key, spec in config.encoders.items():
             if key in self._encoders:
+                continue
+            if key == "z_image_vae" and not encode_zimage:
+                log.info("encoder_skipped_disabled", key=key, reason="encode_zimage_latents=false")
+                continue
+            if key == "qwen_image_vae" and not encode_qwen:
+                log.info("encoder_skipped_disabled", key=key, reason="encode_qwen_latents=false")
                 continue
 
             log.info("encoder_loading", key=key, model_id=spec.model_id)

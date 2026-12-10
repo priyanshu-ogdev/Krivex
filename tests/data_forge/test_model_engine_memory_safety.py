@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from data_forge.config import PipelineConfig, ModelSpec, EncoderSpec
+from data_forge.config import EncoderSpec, ModelSpec, PipelineConfig, StageConfig
 from data_forge.inference.engine import ModelEngine
 
 
@@ -120,3 +121,45 @@ async def test_session_context_managers_cleanup_on_exception():
             async with ModelEngine.vllm_session(config, "tier1"):
                 raise RuntimeError("Simulated worker crash")
         mock_stop_vllm.assert_called_once()
+
+
+def test_load_encoders_skips_disabled_zimage_vae():
+    """Verify load_encoders skips z_image_vae when encode_zimage_latents=false."""
+    config = PipelineConfig()
+    config.encoders = {
+        "z_image_vae": EncoderSpec(model_id="Tongyi-MAI/Z-Image-Turbo", revision="a" * 40, device="cpu", dtype="float32"),
+        "qwen_image_vae": EncoderSpec(model_id="Qwen/Qwen-Image-2.1", revision="b" * 40, device="cpu", dtype="float32", expected_channels=64, expected_downsample=16),
+    }
+    config.stages["s08_encoding"] = StageConfig(
+        enabled=True,
+        params={"encode_zimage_latents": False, "encode_qwen_latents": True},
+    )
+
+    loaded_models = []
+
+    class _FakeQwenVae:
+        config = SimpleNamespace(z_dim=64, scale_factor_spatial=16)
+
+        def to(self, _dev):
+            return self
+
+        def eval(self):
+            return self
+
+    class _FakeAutoencoderCls:
+        @classmethod
+        def from_pretrained(cls, model_id, **kwargs):
+            loaded_models.append(model_id)
+            return _FakeQwenVae()
+
+    engine = ModelEngine()
+    fake_diffusers = SimpleNamespace(
+        AutoencoderKL=_FakeAutoencoderCls,
+        AutoencoderKLQwenImage21=_FakeAutoencoderCls,
+    )
+    with patch.dict("sys.modules", {"diffusers": fake_diffusers}):
+        engine.load_encoders(config)
+
+    assert loaded_models == ["Qwen/Qwen-Image-2.1"]
+    assert "z_image_vae" not in engine._encoders
+    assert "qwen_image_vae" in engine._encoders

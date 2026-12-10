@@ -40,6 +40,8 @@ believes is complete.
 
 from __future__ import annotations
 
+from typing import Any
+
 from data_forge.manifest import ManifestRecord
 
 # Every record, regardless of domain, needs these two.

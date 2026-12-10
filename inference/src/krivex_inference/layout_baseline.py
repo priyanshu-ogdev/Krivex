@@ -8,6 +8,7 @@ LayoutFlow-style model is trained.
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from krivex_inference.layout_ir import BBox, LayoutIR, LayoutNode, SceneArchetype, project_layout
 

@@ -266,7 +266,7 @@ def _cluster_dataset_groups(
 
         parent = list(range(n))
 
-        def _find(x: int) -> int:
+        def _find(x: int, parent: list[int] = parent) -> int:
             while parent[x] != x:
                 parent[x] = parent[parent[x]]
                 x = parent[x]

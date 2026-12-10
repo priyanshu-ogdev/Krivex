@@ -239,13 +239,13 @@ def _backfill_group_ids(cur: sqlite3.Cursor, conn: sqlite3.Connection, idx_path:
 
             parent = list(range(len(pos_rids)))
 
-            def _find(x: int) -> int:
+            def _find(x: int, parent: list[int] = parent) -> int:
                 while parent[x] != x:
                     parent[x] = parent[parent[x]]
                     x = parent[x]
                 return x
 
-            def _union(a: int, b: int) -> None:
+            def _union(a: int, b: int, parent: list[int] = parent, _find=_find) -> None:
                 ra, rb = _find(a), _find(b)
                 if ra != rb:
                     parent[rb] = ra

@@ -127,7 +127,11 @@ def prepare_qwen_pairs_from_manifest(
         condition = cand_condition.resolve()
         target = cand_target.resolve()
 
-        def _within_allowed(resolved_p: Path, cand_p: Path) -> bool:
+        def _within_allowed(
+            resolved_p: Path,
+            cand_p: Path,
+            allowed_roots: tuple[Path, ...] = allowed_roots,
+        ) -> bool:
             if any(resolved_p == base or base in resolved_p.parents for base in allowed_roots[:1]):
                 return True
             if cand_p.is_symlink() and len(allowed_roots) > 1:

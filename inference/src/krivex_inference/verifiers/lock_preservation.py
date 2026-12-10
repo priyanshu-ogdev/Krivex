@@ -10,6 +10,8 @@ while changing every pixel inside it. The metrics evaluate:
 from __future__ import annotations
 
 import logging
+from typing import Any
+
 import numpy as np
 
 log = logging.getLogger("krivex_inference.verifiers.lock_preservation")
