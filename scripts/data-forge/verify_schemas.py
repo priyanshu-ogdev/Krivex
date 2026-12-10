@@ -14,6 +14,10 @@ import json
 import sys
 from pathlib import Path
 
+_DATA_FORGE_SRC = str(Path(__file__).resolve().parents[2] / "data-forge" / "src")
+if _DATA_FORGE_SRC not in sys.path:
+    sys.path.insert(0, _DATA_FORGE_SRC)
+
 from data_forge.inference.structured_output import (
     AuditOutput,
     CaptionOutput,

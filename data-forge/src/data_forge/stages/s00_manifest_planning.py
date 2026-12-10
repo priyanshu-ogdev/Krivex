@@ -31,6 +31,8 @@ def _production_preflight(config: PipelineConfig) -> list[str]:
     for key, spec in config.datasets.items():
         if not spec.enabled:
             continue
+        if spec.eval_only and spec.training_eligible:
+            blockers.append(f"dataset {key}: eval_only source cannot be marked training_eligible")
         # Evaluation references and annotation repositories have isolated
         # fetch/consumer paths.  Their registry metadata is not a model-data
         # export receipt, so do not apply standalone training-source gates to
@@ -99,7 +101,13 @@ def _production_preflight(config: PipelineConfig) -> list[str]:
             blockers.append("UICrit join requires s01_fetch to be enabled")
 
     active_model_keys = set()
-    if config.get_stage("s04_safety").enabled or config.get_stage("s05_recaption").enabled or config.get_stage("s06_structure").enabled or config.get_stage("s10_audit").enabled:
+    if (
+        config.get_stage("s01_6_preference_pairs").enabled
+        or config.get_stage("s04_safety").enabled
+        or config.get_stage("s05_recaption").enabled
+        or config.get_stage("s06_structure").enabled
+        or config.get_stage("s10_audit").enabled
+    ):
         active_model_keys.add("tier1")
     if config.get_stage("s04_5_escalation").enabled:
         active_model_keys.add("tier2")
@@ -116,16 +124,23 @@ def _production_preflight(config: PipelineConfig) -> list[str]:
             blockers.append(f"model {key}: revision is not a full immutable commit SHA")
 
     if config.get_stage("s08_encoding").enabled:
-        encoder = config.encoders.get("z_image_vae")
-        if encoder is None:
-            blockers.append("encoder z_image_vae: no encoder is configured")
-        elif not isinstance(encoder.revision, str) or not immutable_revision.fullmatch(encoder.revision):
-            blockers.append("encoder z_image_vae: revision is not a full immutable commit SHA")
-        qwen_encoder = config.encoders.get("qwen_image_vae")
-        if qwen_encoder is not None and (
-            not isinstance(qwen_encoder.revision, str) or not immutable_revision.fullmatch(qwen_encoder.revision)
-        ):
-            blockers.append("encoder qwen_image_vae: revision is not a full immutable commit SHA")
+        s08_cfg = config.get_stage("s08_encoding")
+        if bool(s08_cfg.get("encode_zimage_latents", True)):
+            encoder = config.encoders.get("z_image_vae")
+            if encoder is None:
+                blockers.append("encoder z_image_vae: no encoder is configured")
+            elif not isinstance(encoder.revision, str) or not immutable_revision.fullmatch(encoder.revision):
+                blockers.append("encoder z_image_vae: revision is not a full immutable commit SHA")
+        if bool(s08_cfg.get("encode_qwen_latents", False)):
+            qwen_encoder = config.encoders.get("qwen_image_vae")
+            if qwen_encoder is None:
+                blockers.append("encoder qwen_image_vae: no encoder is configured")
+            elif not isinstance(qwen_encoder.revision, str) or not immutable_revision.fullmatch(qwen_encoder.revision):
+                blockers.append("encoder qwen_image_vae: revision is not a full immutable commit SHA")
+
+    from data_forge.orchestrator import validate_stage_ordering
+
+    blockers.extend(f"stage order: {msg}" for msg in validate_stage_ordering())
 
     required_gates = (
         "s03_5_pii_scrub",

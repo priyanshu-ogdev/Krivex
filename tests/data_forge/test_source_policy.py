@@ -233,3 +233,34 @@ def test_uicrit_join_requires_annotation_target_and_fetch_prerequisites() -> Non
     assert "UICrit join requires at least one target image dataset" not in blockers
     assert "UICrit join requires s01_fetch to be enabled" in blockers
     assert any("UICrit join target image datasets are not configured" in blocker for blocker in blockers)
+
+
+def test_preflight_blocks_eval_training_leakage_and_aligns_qwen_encoder_gate() -> None:
+    from data_forge.config import EncoderSpec, StageConfig
+
+    config = PipelineConfig(
+        stages={
+            "s08_encoding": StageConfig(
+                enabled=True,
+                params={"encode_zimage_latents": False, "encode_qwen_latents": True},
+            )
+        },
+        encoders={
+            "qwen_image_vae": EncoderSpec(model_id="Qwen/Qwen-Image-2.1", revision="main"),
+        },
+        datasets={
+            "leaked_eval": DatasetSpec(
+                display_name="Leaked Eval",
+                source_type="huggingface",
+                category="web_ui",
+                eval_only=True,
+                training_eligible=True,
+                revision="a" * 40,
+            )
+        },
+    )
+    blockers = _production_preflight(config)
+    assert any("leaked_eval: eval_only source cannot be marked training_eligible" in b for b in blockers)
+    assert any("encoder qwen_image_vae: revision is not a full immutable commit SHA" in b for b in blockers)
+    assert not any("encoder z_image_vae:" in b for b in blockers)
+
